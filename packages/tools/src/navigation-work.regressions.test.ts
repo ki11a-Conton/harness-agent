@@ -108,6 +108,47 @@ describe("R3 navigation: global traversal stop", () => {
   });
 });
 
+describe("grep_search scoped file globs", () => {
+  it.each([
+    ["src/**/*.ts", ["src/core/entry.ts", "src/entry.ts"]],
+    ["src\\**\\*.ts", ["src/core/entry.ts", "src/entry.ts"]],
+    ["**/src/*.ts", ["lib/src/entry.ts", "src/entry.ts"]],
+    ["s?c/*/*.ts", ["src/core/entry.ts"]],
+    ["./*.ts", ["entry.ts"]],
+    ["*.ts", ["entry.ts", "lib/src/entry.ts", "src-old/entry.ts", "src/core/entry.ts", "src/entry.ts"]],
+    ["src**.ts", []],
+  ] as const)("matches %s relative to the selected directory", async (fileGlob, expected) => {
+    for (const file of ["entry.ts", "src/entry.ts", "src/core/entry.ts", "src/skip.md",
+      "lib/src/entry.ts", "src-old/entry.ts", "src/dist/ignored.ts"]) await write(`pkg/${file}`);
+    await write("src/entry.ts");
+    const result = await run("grep_search", { pattern: "needle", path: "pkg", fileGlob, includeSummary: true });
+    expect(result.status).toBe("success");
+    expect(result.output).toMatchObject({ summary: { complete: true, scannedFiles: expected.length } });
+    const { hits } = result.output as { hits: { file: string }[] };
+    expect(hits.map(hit => hit.file).sort()).toEqual(expected.map(file => `pkg/${file}`));
+  });
+
+  it("only enumerates directories compatible with the literal prefix", async () => {
+    await write("pkg/modules/app/src/entry.ts");
+    await write("pkg/modules-alt/app/src/entry.ts");
+    await write("pkg/modules/app-old/src/entry.ts");
+    const reads = vi.spyOn(fs, "readdir");
+    const result = await run("grep_search", { pattern: "needle", path: "pkg", fileGlob: "modules/app/*/*.ts", literal: true });
+    expect(result.output).toMatchObject([{ file: "pkg/modules/app/src/entry.ts" }]);
+    expect(reads.mock.calls.map(([dir]) => relative(root, String(dir)).split("\\").join("/")))
+      .toEqual(["pkg", "pkg/modules", "pkg/modules/app", "pkg/modules/app/src"]);
+  });
+
+  it("anchors explicit file selections at their parent and never enumerates siblings", async () => {
+    await write("pkg/src/entry.ts"); await write("pkg/src/other.ts");
+    const reads = vi.spyOn(fs, "readdir");
+    const args = { pattern: "needle", path: "pkg/src/entry.ts", literal: true };
+    expect((await run("grep_search", { ...args, fileGlob: "./entry.ts" })).output).toMatchObject([{ file: "pkg/src/entry.ts" }]);
+    expect((await run("grep_search", { ...args, fileGlob: "src/entry.ts" })).output).toEqual([]);
+    expect(reads).not.toHaveBeenCalled();
+  });
+});
+
 describe("grep_search per-file match budgets", () => {
   it.each([true, false])("samples distinct files and reports only proven omissions, literal=%s", async literal => {
     await write("src/dense.ts", "target a\r\ncontext a\r\ntarget b\r\ncontext b\r\ntarget c\r\n");

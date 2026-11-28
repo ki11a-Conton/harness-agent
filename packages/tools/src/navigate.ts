@@ -19,8 +19,8 @@
  * oversized files. They are read-only.
  */
 import { promises as fs, type Dirent } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { matchGlob } from "@ar/security";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { matchGlob, normalizePath } from "@ar/security";
 import { IndexedSourceError, readIndexedSource } from "./indexed-source-reader.js";
 import { RegexScanner, SymbolRegexScanner } from "./regex-scanner.js";
 import { GREP_CONTEXT_HIT_BYTES, type GrepContext } from "./grep-context.js";
@@ -124,7 +124,7 @@ export interface GrepFilesInput {
   relPath?: string;
   caseSensitive?: boolean;
   literal?: boolean;
-  /** Restrict to file basenames matching this glob (e.g. "*.ts"). */
+  /** Match basenames (e.g. "*.ts") or paths relative to the selection (e.g. "src/*.ts"). */
   fileGlob?: string | null;
   maxHits?: number;
   maxHitsPerFile?: number;
@@ -143,6 +143,7 @@ export async function walkFiles(
   signal?: AbortSignal,
   onUnreadableDirectory?: (path: string) => void,
   ignoredDirectories: ReadonlySet<string> = SKIP_DIRS,
+  includeDirectory?: (relativeDirectory: string) => boolean,
 ): Promise<void> {
   // Keep the public void result; the private recursive result propagates a
   // callback's stop through every ancestor, including later sibling subtrees.
@@ -160,12 +161,12 @@ export async function walkFiles(
     if (onDir) onDir(entries.map((e) => e.name), join(root, relDir), relDir);
     for (const e of entries) {
       signal?.throwIfAborted();
+      const child = relDir === "." ? e.name : `${relDir}/${e.name}`;
       if (e.isDirectory()) {
-        if (ignoredDirectories.has(e.name)) continue;
-        if (!(await visit(relDir === "." ? e.name : `${relDir}/${e.name}`))) return false;
+        if (ignoredDirectories.has(e.name) || includeDirectory?.(child) === false) continue;
+        if (!(await visit(child))) return false;
       } else if (e.isFile()) {
-        const relFile = relDir === "." ? e.name : `${relDir}/${e.name}`;
-        if ((await onFile(join(root, relFile), relFile)) === false) return false;
+        if ((await onFile(join(root, child), child)) === false) return false;
       }
     }
     return true;
@@ -190,13 +191,24 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
     signal?.throwIfAborted();
     if (!scope) { summary.complete = false; summary.unavailableScope = true; return hits; }
     const read = createSearchReader(scope.root, signal, summary);
+    const fileGlob = normalizePath(input.fileGlob ?? "");
+    const matchesPath = fileGlob.includes("/");
+    const scopeOffset = scope.relPath === "." ? 0 : scope.relPath.length + 1;
+    const dotPrefix = fileGlob.startsWith("./") ? "./" : "";
+    // Only complete literal directory segments can rule out a subtree.
+    const literalStart = fileGlob.slice(dotPrefix.length).split(/[*?]/u, 1)[0]!;
+    const directoryPrefix = literalStart.slice(0, literalStart.lastIndexOf("/") + 1);
+    const includeDirectory = directoryPrefix ? (relDir: string) => {
+      const dir = normalizePath(relDir.slice(scopeOffset)) + "/";
+      return directoryPrefix.startsWith(dir) || dir.startsWith(directoryPrefix);
+    } : undefined;
     let scanner: RegexScanner | undefined;
     const searchFile = async (abs: string, relFile: string): Promise<boolean | void> => {
       signal?.throwIfAborted();
       if (hits.length >= (input.maxHits ?? 200)) return false;
-      if (input.fileGlob) {
-        const candidate = relFile.split("/").pop()!;
-        if (!matchGlob(input.fileGlob!, candidate)) return;
+      if (fileGlob) {
+        const candidate = matchesPath && scope.type === "directory" ? relFile.slice(scopeOffset) : basename(abs);
+        if (!matchGlob(fileGlob, dotPrefix + candidate)) return;
       }
       const text = await read(abs);
       if (text === undefined) return;
@@ -264,7 +276,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
       if (scope.type === "file") await searchFile(scope.path, scope.relPath);
       else await walkFiles(scope.root, scope.relPath, searchFile, undefined, signal, () => {
         summary.unreadableDirectories++; summary.complete = false;
-      });
+      }, SKIP_DIRS, includeDirectory);
       signal?.throwIfAborted();
       return hits;
     } finally {

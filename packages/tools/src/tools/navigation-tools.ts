@@ -35,7 +35,7 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
   inputSchema: z.object({
     pattern: z.string().min(1).max(8192),
     path: z.string().optional(),
-    fileGlob: z.string().nullish(),
+    fileGlob: z.string().nullish().describe("Filter by basename (*.ts at any depth) or by path (src/**/*.ts relative to the selected directory, or to the parent of a selected file). Supports *, ** and ?."),
     caseSensitive: z.boolean().optional(),
     literal: z.boolean().optional().describe("Search the exact fixed string rather than regex; use for source text containing regex metacharacters."),
     maxResults: z.number().int().positive().max(5000).optional(),
