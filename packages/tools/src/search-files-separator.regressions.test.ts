@@ -19,6 +19,10 @@ afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
 it.each([
   [".", "src/*.ts", ["src/a.ts"]],
+  [".", "./src/*.ts", ["src/a.ts"]],
+  ["src", "./*.ts", ["src/a.ts"]],
+  ["src", ".\\nested\\*.ts", ["src/nested/b.ts"]],
+  ["src", "./**/*.ts", ["src/a.ts", "src/nested/b.ts"]],
   [".", "src\\*.ts", ["src/a.ts"]],
   [".", "src/**/*.ts", ["src/a.ts", "src/nested/b.ts"]],
   [".", "src\\**\\*.ts", ["src/a.ts", "src/nested/b.ts"]],

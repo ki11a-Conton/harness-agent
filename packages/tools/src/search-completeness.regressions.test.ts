@@ -82,6 +82,68 @@ describe("search_files model-visible completeness", () => {
     const legacy = await invoke("search_files", { pattern: "*.ts", path: "src", maxResults: 1 });
     expect(legacy.status).toBe("success"); expect(legacy.output).toEqual(["src/a.ts"]);
   });
+  it.each(["EACCES", "EPERM", "ENOENT", "ENOTDIR", "ESTALE"])("retains readable paths after a child listing fails with %s", async code => {
+    await fs.mkdir(join(root, "unavailable")); await fs.mkdir(join(root, "src"));
+    await fs.writeFile(join(root, "src", "visible.ts"), "readable");
+    const actual = fs.readdir.bind(fs);
+    vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      if (String(args[0]) === join(root, "unavailable")) throw Object.assign(new Error("child listing failed"), { code });
+      return actual(...args);
+    }) as typeof fs.readdir);
+    const invoke = setup();
+    const result = await invoke("search_files", { pattern: "*.ts", includeSummary: true });
+    expect(result.status).toBe("success");
+    expect(result.output).toEqual({ hits: ["src/visible.ts"], summary: { complete: false, limitReached: false, unreadableDirectories: 1 } });
+    expect(result.metadata).toMatchObject({ complete: false, unreadableDirectories: 1 });
+    expect((await invoke("search_files", { pattern: "*.ts" })).status).toBe("failed");
+    expect((await invoke("search_files", { pattern: "*.ts", path: "unavailable", includeSummary: true })).status).toBe("failed");
+  });
+
+  it.each([
+    ["./*.ts", ["top.ts"]],
+    ["s?c/*.ts", ["src/child.ts", "src/deepmatch.ts"]],
+    ["src/deep*/**/*.ts", ["src/deep/match.ts"]],
+    ["src/deep**/match.ts", ["src/deep/match.ts", "src/deepmatch.ts"]],
+  ] as const)("skips unreadable directories that cannot contain a match for %s", async (pattern, expected) => {
+    await fs.mkdir(join(root, "unrelated"));
+    await fs.mkdir(join(root, "src", "deep"), { recursive: true });
+    for (const name of ["top.ts", "src/child.ts", "src/deep/match.ts", "src/deepmatch.ts"]) {
+      await fs.writeFile(join(root, name), "source");
+    }
+    const actual = fs.readdir.bind(fs);
+    const reads = vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      if (String(args[0]) === join(root, "unrelated")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return actual(...args);
+    }) as typeof fs.readdir);
+    const result = await setup()("search_files", { pattern, includeSummary: true });
+    expect(result.status).toBe("success");
+    expect(result.output).toMatchObject({ summary: { complete: true, limitReached: false } });
+    const { hits } = result.output as { hits: string[] };
+    expect([...hits].sort()).toEqual(expected);
+    const directories = reads.mock.calls.map(([path]) => String(path));
+    expect(directories).not.toContain(join(root, "unrelated"));
+    if (pattern === "./*.ts") expect(directories).toEqual([root]);
+  });
+
+  it("still fails on process-wide errors and honours abort during a failed child read", async () => {
+    await fs.mkdir(join(root, "child"));
+    const ac = new AbortController();
+    const actual = fs.readdir.bind(fs);
+    let cancelling = false;
+    vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      if (String(args[0]) === join(root, "child")) {
+        if (cancelling) ac.abort();
+        throw Object.assign(new Error("cannot list child"), { code: cancelling ? "ENOENT" : "EMFILE" });
+      }
+      return actual(...args);
+    }) as typeof fs.readdir);
+    const invoke = setup(ac.signal);
+    const args = { pattern: "*.ts", includeSummary: true };
+    expect((await invoke("search_files", args)).status).toBe("failed");
+    cancelling = true;
+    expect((await invoke("search_files", args)).status).toBe("cancelled");
+  });
+
   it("can prove a completed empty scan", async () => {
     await fs.writeFile(join(root, "a.ts"), "a");
     const result = await setup()("search_files", { pattern: "*.py", includeSummary: true });
