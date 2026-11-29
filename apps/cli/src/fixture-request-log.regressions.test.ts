@@ -1,4 +1,4 @@
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -32,7 +32,9 @@ it('rejects corrupt completed records and propagates filesystem errors', async (
   const file = join(root, 'requests.jsonl');
   await writeFile(file, '{"call":1}\nnot-json\n{"pending"');
   await expect(readFixtureRequests(root)).rejects.toThrow(SyntaxError);
-  await expect(readFixtureRequests(file)).rejects.toThrow();
+  await rm(file);
+  await mkdir(file);
+  await expect(readFixtureRequests(root)).rejects.toMatchObject({ code: 'EISDIR' });
 });
 
 it('serializes simultaneous multi-chunk requests in arrival order', async () => {

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { allocateWebStartupFixture, WebStartupExit } from './web-startup-fixture.mjs';
+import { allocateHostStartupFixture, allocateWebStartupFixture, HostStartupExit, WebStartupExit } from './web-startup-fixture.mjs';
 
 const cli = fileURLToPath(new URL('../../../apps/cli/dist/main.js', import.meta.url));
 const web = fileURLToPath(new URL('../../../apps/web/dist/main.js', import.meta.url));
@@ -17,7 +17,7 @@ export async function runCodingAcceptance(outputDir = '.ci/coding-acceptance', e
   const root = await mkdtemp(join(tmpdir(), 'harness-real-coding-'));
   const output = resolve(outputDir); await mkdir(output, { recursive: true });
   const requests = []; const assertions = []; let scenario = 'coding'; let stage = 0;
-  const check = (name, condition) => { assert.ok(condition, name); assertions.push(name); };
+  const check = (name, condition, detail) => { assert.ok(condition, detail ? name + "\n" + detail : name); assertions.push(name); };
   const tool = (name, args) => ({ role: 'assistant', content: null, tool_calls: [{ index: 0, id: `coding_${scenario}_${stage}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
   const text = content => ({ role: 'assistant', content });
   const server = createServer(async (req, res) => {
@@ -73,16 +73,19 @@ export async function runCodingAcceptance(outputDir = '.ci/coding-acceptance', e
   }
   const runs = {};
   try {
-    const project = join(root, 'project with space'); const data = join(root, 'data');
+    const project = join(root, 'project with space');
     await mkdir(join(project, 'src'), { recursive: true }); await mkdir(join(project, 'test'));
     await writeFile(join(project, 'package.json'), JSON.stringify({ scripts: { test: 'node --test test/math.test.cjs' } }));
     await writeFile(join(project, 'src/math.cjs'), 'module.exports.add = (a, b) => { return a - b; };\n');
     await writeFile(join(project, 'test/math.test.cjs'), "const {test}=require('node:test');const assert=require('node:assert/strict');const {add}=require('../src/math.cjs');test('EXPECTED_SUM_42',()=>assert.equal(add(19,23),42));\n");
     check('temporary real Git repository initialized', (await command('git', ['init', '-q'], project)).code === 0);
     check('repository files staged for independent diff', (await command('git', ['add', '.'], project)).code === 0);
-    runs.coding = await command(process.execPath, [cli, '--data-dir', data, 'run', project, 'Fix addition and verify.', '--verify', 'node --test test/math.test.cjs'], root, { input: 'allow\n'.repeat(5) });
-    await writeFile(join(output, 'coding-run.json'), JSON.stringify(runs.coding, null, 2));
-    check('real CLI exits successfully', runs.coding.code === 0);
+    const { dataDir: data } = await allocateHostStartupFixture(async dataDir => {
+      runs.coding = await command(process.execPath, [cli, '--data-dir', dataDir, 'run', project, 'Fix addition and verify.', '--verify', 'node --test test/math.test.cjs'], root, { input: 'allow\n'.repeat(5) });
+      await writeFile(join(output, 'coding-run.json'), JSON.stringify(runs.coding, null, 2));
+      if (runs.coding.code !== 0 && !runs.coding.stdout && requests.length === 0) throw new HostStartupExit('CLI', runs.coding);
+    }, join(root, 'data'), attempt => join(root, 'data-' + attempt), true);
+    check('real CLI exits successfully', runs.coding.code === 0, runs.coding.stderr.slice(-4000));
     check('final verification gate actually passed', runs.coding.stdout.includes('verification: passed'));
     check('CLI reports verified_complete rather than relying on assistant text', runs.coding.stdout.includes('grade: verified_complete'));
     check('five separate operations were explicitly approved', (runs.coding.stderr.match(/allowed for this call/g) ?? []).length === 5);
