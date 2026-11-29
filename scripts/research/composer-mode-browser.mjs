@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Native Goal/Plan menu -> actual Host -> durable projections and loopback HTTP.
  * No RPC mutations, route interception, forced clicks, or paid models. */
+import { readFixtureRequests } from './fixture-request-log.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -55,8 +56,7 @@ async function read(endpoint, args = {}) {
 const state = () => read('session/projections', { request: { sessionId } });
 const goal = () => read('goals/get', { agentId: sessionId });
 const frames = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-const requests = async () => (await readFile(join(evidence, 'requests.jsonl'), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; }))
-  .split('\n').filter(Boolean).map(line => JSON.parse(line));
+const requests = () => readFixtureRequests(evidence);
 async function acknowledged(action) {
   const receipt = rpc.waitForResult('commands/execute', 30000); await action();
   const result = await receipt; if (result.error) throw result.error; assert.equal(result.result.ok, true, JSON.stringify(result));

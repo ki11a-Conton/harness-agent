@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Native model form -> production settings -> real loopback HTTP. No UI/RPC mocks. */
+import { readFixtureRequests } from './fixture-request-log.mjs';
 import assert from 'node:assert/strict';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -38,8 +39,7 @@ async function read(endpoint, args = {}) {
 }
 const settings = async () => (await read('settings/describe')).namespaces;
 const profile = async () => (await settings()).find(item => item.ns === 'llm-pi-ai').value.providers['ui-reasoning'];
-const requests = async () => (await readFile(join(evidence, 'requests.jsonl'), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; }))
-  .split('\n').filter(Boolean).map(line => JSON.parse(line));
+const requests = () => readFixtureRequests(evidence);
 async function pageOf(options) {
   const context = await browser.newContext(options), page = await context.newPage(); active = page; pages.push({ page, context });
   observations.set(page, observeProductionRpc(page, origin));

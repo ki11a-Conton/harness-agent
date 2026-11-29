@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Real UI -> native RPC -> actual selected-model HTTP. No browser or RPC mocks. */
+import { readFixtureRequests } from './fixture-request-log.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -41,7 +42,7 @@ async function read(endpoint, args = {}) {
     body: JSON.stringify({ endpoint, args, requestId: randomUUID() }), signal: AbortSignal.timeout(10000) });
   const body = await response.json(); assert.equal(body.ok, true, JSON.stringify(body.error)); return body.value;
 }
-async function requests() { return (await readFile(join(evidence, 'requests.jsonl'), 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; })).split('\n').filter(Boolean).map(row => JSON.parse(row)); }
+const requests = () => readFixtureRequests(evidence);
 async function sidebar() {
   if (await button(/^(Settings|设置)$/).isVisible()) return;
   await button(/^(Open sidebar|打开侧边栏)$/).click(); await button(/^(Settings|设置)$/).waitFor();

@@ -7,6 +7,7 @@ import { resolve, dirname, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
+import { createFixtureRequestWriter } from './fixture-request-log.mjs';
 import { verifyPortable } from "../release/portable-lib.mjs";
 import { prepareFreshFixture, readFixtureDirectory, rememberFixtureDirectory } from "./fixture-availability.mjs";
 
@@ -27,6 +28,7 @@ for (const [name, content] of [["README.md", "# Browser fixture\n"], ["demo.js",
     if (error.code !== "ENOENT") throw error; await writeFile(resolve(cwd, name), content);
   }
 }
+const recordRequest = createFixtureRequestWriter(evidence);
 let calls = 0;
 if (values['managed-commands']) {
   await writeFile(resolve(cwd, 'managed-check.cjs'), "const fs=require('node:fs');const cancel=process.argv[2]==='cancel';fs.appendFileSync('managed-starts.txt',process.argv[2]+'\\n');fs.writeFileSync('managed-start-'+process.argv[2],String(process.pid));console.log('MANAGED_READY');setTimeout(()=>{fs.writeFileSync(cancel?'managed-late.txt':'managed-done.txt','ACTUAL_MANAGED_OK');console.log('MANAGED_DONE')},cancel?8000:2200);\n");
@@ -49,9 +51,9 @@ async function serve(req, res) {
   let raw = ""; for await (const chunk of req) { raw += chunk; if (raw.length > 2_000_000) throw new Error("Fixture request too large"); }
   const request = JSON.parse(raw), call = ++calls;
   const compaction = request.messages.some(message => message.role === "system" && String(message.content).includes("CONTEXT CHECKPOINT COMPACTION"));
-  await appendFile(resolve(evidence, "requests.jsonl"), JSON.stringify({ launchId, call, model: request.model,
+  await recordRequest({ launchId, call, model: request.model,
     messages: request.messages, purpose: compaction ? "compaction" : "coding", maxTokens: request.max_tokens ?? request.max_completion_tokens,
-    tools: request.tools?.map(tool => tool.function.name), ...(request.reasoning_effort === undefined ? {} : { reasoningEffort: request.reasoning_effort }) }) + "\n");
+    tools: request.tools?.map(tool => tool.function.name), ...(request.reasoning_effort === undefined ? {} : { reasoningEffort: request.reasoning_effort }) });
   const userIndex = request.messages.findLastIndex(message => message.role === "user");
   const text = String(request.messages[userIndex]?.content ?? "");
   if (compaction) {

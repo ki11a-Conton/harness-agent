@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** PR15 real UI -> production host -> loopback HTTP -> durable tools.
  * No RPC mutations outside UI, interception, DOM replacement, or paid models. */
+import { readFixtureRequests } from './fixture-request-log.mjs';
 import assert from 'node:assert/strict';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
@@ -45,7 +46,7 @@ async function enterPlan() {
   await button('Plan mode on, press to turn off').waitFor();
   await until(async () => (await read('session/projections', { request: { sessionId: id } })).values.plan.active, 'Plan mode not persisted');
 }
-const requests = async () => (await readFile(join(evidence, 'requests.jsonl'), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; })).split('\n').filter(Boolean).map(line => JSON.parse(line));
+const requests = () => readFixtureRequests(evidence);
 async function until(action, label, ms = 15000) {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (await action()) return; await page.waitForTimeout(80); }

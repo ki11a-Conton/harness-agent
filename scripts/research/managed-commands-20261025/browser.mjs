@@ -1,4 +1,5 @@
 // Actual native UI on a production Web host and loopback HTTP provider.
+import { readFixtureRequests } from '../fixture-request-log.mjs';
 import assert from "node:assert/strict";
 import { readFile, writeFile, mkdir, readdir } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
@@ -71,11 +72,7 @@ const exists = async (name) =>
     if (e.code === "ENOENT") return undefined;
     throw e;
   });
-const requests = async () =>
-  (await readFile(join(evidence, "requests.jsonl"), "utf8").catch(() => ""))
-    .split("\n")
-    .filter(Boolean)
-    .map(JSON.parse);
+const requests = () => readFixtureRequests(evidence);
 const read = async (endpoint, args) => {
   assert(["session/projections", "session/list", "session/codingStatus"].includes(endpoint));
   const response = await fetch(origin + "/api/deepseek/call", {

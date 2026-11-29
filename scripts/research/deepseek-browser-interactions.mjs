@@ -6,6 +6,7 @@
  * silently exercise a paid endpoint. A PASS covers the named assertion only;
  * BLOCKED and SKIPPED are retained and never counted as full UI parity.
  */
+import { readFixtureRequests } from './fixture-request-log.mjs';
 import assert from "node:assert/strict";
 import { observeProductionRpc } from "./deepseek-browser-observe.mjs";
 import { mkdir, readFile, writeFile, stat } from "node:fs/promises";
@@ -44,10 +45,7 @@ await mkdir(output, { recursive: true });
 const results = [];
 const chosen = values.cases ? new Set(values.cases.split(",")) : undefined;
 class Blocked extends Error {}
-async function modelRequests() {
-  try { return (await readFile(path.join(path.resolve(values["fixture-evidence"]), "requests.jsonl"), "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line)); }
-  catch (error) { if (error.code === "ENOENT") return []; throw error; }
-}
+const modelRequests = () => readFixtureRequests(path.resolve(values['fixture-evidence']));
 async function fixtureJournal(sessionId) {
   assert(/^session_[\w-]+$/.test(sessionId), "Unexpected native session identity");
   const data = path.resolve(fixture.cwd, "../data");
