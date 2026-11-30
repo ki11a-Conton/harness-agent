@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isNodeErrorCode } from "@ar/contracts";
-import { discoverCommands, summarize } from "@ar/tools";
+import { discoverCommands, selectDiscoveredCommands, summarize, type VerificationPlanInput } from "@ar/tools";
 
 /** Persisted hints from the old discovery ordering can omit root tests.
  *  This generation identifies the corrected bounded entrypoint selection. */
@@ -24,6 +24,7 @@ export interface CommandHints {
   /** Summary lines suitable for importantFacts / context injection. */
   summary: Partial<Record<string, string>>;
   discoveredAt: number;
+  verificationCommands?: NonNullable<VerificationPlanInput["commands"]>;
 }
 
 export interface CommandDiscoveryServiceDeps {
@@ -48,21 +49,35 @@ export class CommandDiscoveryService {
     if (opts.refresh) this.hintsByRoot.delete(cwd);
     let result;
     try {
-      result = await discoverCommands(cwd);
+      result = await discoverCommands(cwd, { includeInvocations: true });
     } catch {
       return undefined; // non-repo cwd / unreadable → no hints
     }
     if (result.discovered.length === 0) return undefined;
+    const summary = summarize(result.discovered);
+    // The verifier runs in cwd. A child package script can name a different
+    // file or binary with the same relative name, so it is only a tool hint.
+    const eligible = result.discovered.filter(row => row.source !== "package.json" || row.file === "package.json");
+    const selected = selectDiscoveredCommands(eligible);
+    const verificationCommands: NonNullable<CommandHints["verificationCommands"]> = {};
+    for (const kind of ["test", "typecheck", "build"] as const) {
+      const row = selected[kind];
+      if (!row) continue;
+      const invocation = row.invocation;
+      verificationCommands[kind] = invocation ? { command: invocation.command, args: invocation.args } : row.command;
+    }
     const hints: CommandHints = {
       discoveryVersion: COMMAND_DISCOVERY_VERSION,
       cwd,
-      commands: summarize(result.discovered) as Record<string, string>,
-      summary: summarize(result.discovered),
+      commands: summary,
+      summary,
+      verificationCommands,
       discoveredAt: this.now(),
     };
     this.hintsByRoot.set(cwd, hints);
     // P14-6: persistence is best-effort — a failure is reported, never silent.
-    await (cached !== undefined && JSON.stringify(cached.commands) === JSON.stringify(hints.commands)
+    await (cached !== undefined && JSON.stringify(cached.commands) === JSON.stringify(hints.commands) &&
+      JSON.stringify(cached.verificationCommands) === JSON.stringify(hints.verificationCommands)
       ? Promise.resolve() : this.persist(hints)).catch((err) =>
       process.stderr.write(`[degraded] command-discovery.persist: ${err instanceof Error ? err.message : String(err)}\n`),
     );

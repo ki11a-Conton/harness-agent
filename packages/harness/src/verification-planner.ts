@@ -7,8 +7,8 @@ import type { CommandHints } from "./command-discovery-service.js";
  *
  * When a task declares no verification specs, the runtime asks this planner to
  * derive them from the change set and the discovered workspace commands
- * (P7-6 / discover_commands): original repo test → typecheck → build. A recipe
- * does not justify appending changed paths or guessing a package cwd.
+ * (P7-6 / discover_commands): original repo test → typecheck → build. Root package scripts can carry the package manager and its exact arguments.
+ * Raw recipes keep their original form.
  * No commands discovered → an honest empty
  * plan (verification is never invented; the TaskVerifier fails closed).
  */
@@ -26,7 +26,7 @@ export function createVerificationPlanner(
     const plan = buildVerificationPlan({
       root: cwd,
       filesChanged: changedPaths,
-      ...(hints !== undefined ? { commands: hints.commands } : {}),
+      ...(hints !== undefined ? { commands: hints.verificationCommands ?? hints.commands } : {}),
     });
     return planToVerificationSpecs(plan);
   };

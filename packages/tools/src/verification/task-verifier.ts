@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
@@ -76,11 +77,17 @@ export class TaskVerifier implements Verifier {
     };
   }
 
+  private commandRef(spec: Extract<VerificationSpec, { kind: "command" }>): string {
+    if (spec.args === undefined) return spec.command;
+    const argsDigest = createHash("sha256").update(JSON.stringify(spec.args)).digest("hex");
+    return `${spec.command}:argv:${argsDigest}`;
+  }
+
   private async runCheck(spec: VerificationSpec, context: VerificationContext) {
     // P8-2: every step is observable with a stable ref; started fires before
     // the work, completed carries the outcome. Subagent testsRun references
     // these refs.
-    const ref = `verification.step:${spec.kind}:${"command" in spec ? spec.command : "path" in spec ? spec.path : "statement" in spec ? spec.statement : "?"}`;
+    const ref = `verification.step:${spec.kind}:${"command" in spec ? this.commandRef(spec) : "path" in spec ? spec.path : "statement" in spec ? spec.statement : "?"}`;
     this.onStep?.({
       ref,
       phase: "started",
@@ -188,7 +195,7 @@ export class TaskVerifier implements Verifier {
         const result = await context.executeCommand(spec);
         const passed = result.status === "success" && result.output?.exitCode === 0 && context.signal?.aborted !== true;
         return {
-          id: `command:${spec.command}`, kind: "command" as const, description, passed,
+          id: `command:${this.commandRef(spec)}`, kind: "command" as const, description, passed,
           ...(result.output !== undefined ? { evidence: { type: "test" as const, description: `exit code ${result.output.exitCode} in ${result.output.durationMs}ms`, source: spec.command, timestamp: Date.now() } } : {}),
           ...(!passed ? { error: this.err("VERIFICATION_FAILED", result.error?.message ?? `command ${result.status}; no successful exit observed`) } : {}),
         };
@@ -227,7 +234,7 @@ export class TaskVerifier implements Verifier {
               signal: context.signal,
             });
       return {
-        id: `command:${spec.command}`,
+        id: `command:${this.commandRef(spec)}`,
         kind: "command",
         description,
         passed: outcome.status === "success",
@@ -243,7 +250,7 @@ export class TaskVerifier implements Verifier {
       };
     } catch (err) {
       return {
-        id: `command:${spec.command}`,
+        id: `command:${this.commandRef(spec)}`,
         kind: "command",
         description,
         passed: false,

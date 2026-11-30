@@ -413,13 +413,19 @@ function compareDiscovered(a: DiscoveredCommand, b: DiscoveredCommand): number {
     || compareText(a.command, b.command);
 }
 
+/** Keep the source of the strongest command per kind for callers that execute it. */
+export function selectDiscoveredCommands(discovered: DiscoveredCommand[]): Partial<Record<DiscoveredKind, DiscoveredCommand>> {
+  const best: Partial<Record<DiscoveredKind, DiscoveredCommand>> = {};
+  for (const command of [...discovered].sort(compareDiscovered)) best[command.kind] ??= command;
+  return best;
+}
+
 /** Pick the single strongest command per kind. */
 export function summarize(discovered: DiscoveredCommand[]): Partial<Record<DiscoveredKind, string>> {
+  const selected = selectDiscoveredCommands(discovered);
   const best: Partial<Record<DiscoveredKind, string>> = {};
   for (const kind of KINDS) {
-    const pick = discovered
-      .filter((d) => d.kind === kind)
-      .sort(compareDiscovered)[0];
+    const pick = selected[kind];
     if (pick) best[kind] = pick.command;
   }
   return best;

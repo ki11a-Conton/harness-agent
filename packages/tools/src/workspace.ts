@@ -104,7 +104,7 @@ export async function loadWorkspacePatterns(root: string): Promise<string[]> {
     }
   }
 
-  return dedupe(patterns.map((p) => p.trim()).filter(Boolean));
+  return dedupe(patterns.filter((p) => typeof p === "string").map((p) => p.trim()).filter(Boolean));
 }
 
 function pushItem(trimmed: string, out: string[]): void {
@@ -116,7 +116,9 @@ function pushItem(trimmed: string, out: string[]): void {
 
 /** Convert a single glob pattern into a matching function over dir strings. */
 function globMatcher(pattern: string): (dir: string) => boolean {
-  const parts = pattern.split("/");
+  const normalized = pattern.replace(/^(?:\.\/)+/u, "").replace(/\/+$/u, "");
+  if (normalized === "**") return () => true;
+  const parts = normalized.split("/");
   let out = "^";
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]!;

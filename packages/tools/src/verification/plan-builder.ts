@@ -14,6 +14,7 @@ import type { VerificationSpec } from "@ar/contracts";
 export interface VerificationPlanStep {
   kind: "command";
   command: string;
+  args?: string[];
   /** Host metadata; command specs execute in the verification context cwd.
    *  Discovered recipes never infer a package working directory. */
   cwd?: string;
@@ -30,8 +31,8 @@ export interface VerificationPlan {
 export interface VerificationPlanInput {
   root: string;
   filesChanged: readonly string[];
-  /** kind → command (from command discovery: test/typecheck/build/...). */
-  commands?: Record<string, string>;
+  /** Shell recipes or a package invocation with explicit arguments. */
+  commands?: Record<string, string | { command: string; args: string[] }>;
 }
 
 /**
@@ -44,19 +45,24 @@ export function buildVerificationPlan(input: VerificationPlanInput): Verificatio
   const typecheckCommand = input.commands?.["typecheck"];
   const buildCommand = input.commands?.["build"];
 
+  function add(entry: string | { command: string; args: string[] }, required: boolean): void {
+    const invocation = typeof entry === "string" ? { command: entry } : entry;
+    steps.push({ kind: "command", ...invocation, required });
+  }
+
   if (testCommand !== undefined) {
-    steps.push({ kind: "command", command: testCommand, required: true });
+    add(testCommand, true);
     rationale.push("repository test suite — original discovered entrypoint");
   } else {
     rationale.push("no test command discovered — no test step planned");
   }
 
   if (typecheckCommand !== undefined) {
-    steps.push({ kind: "command", command: typecheckCommand, required: false });
+    add(typecheckCommand, false);
     rationale.push("repository typecheck");
   }
   if (buildCommand !== undefined) {
-    steps.push({ kind: "command", command: buildCommand, required: false });
+    add(buildCommand, false);
     rationale.push("repository build");
   }
 
@@ -78,6 +84,7 @@ export function planToVerificationSpecs(plan: VerificationPlan): VerificationSpe
     .map((step) => ({
       kind: "command" as const,
       command: step.command,
-      description: `planned: ${step.command}`,
+      ...(step.args === undefined ? {} : { args: step.args }),
+      description: `planned: ${[step.command, ...(step.args ?? [])].join(" ")}`,
     }));
 }

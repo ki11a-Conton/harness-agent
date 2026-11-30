@@ -25,6 +25,11 @@ describe("P2-30+ matchGlobDirs glob matching", () => {
     expect(matchGlobDirs(["**/core"], dirs)).toEqual(["libs/core"]);
   });
 
+  it("accepts root-prefixed and directory-suffixed workspace globs", () => {
+    expect(matchGlobDirs(["./packages/*/", "!./packages/util/"], dirs)).toEqual(["packages/app"]);
+    expect(matchGlobDirs(["./**/"], dirs)).toEqual([...dirs].sort());
+  });
+
   it("applies `!` negation after a positive pattern", () => {
     const got = matchGlobDirs(["packages/*", "!packages/util"], dirs);
     expect(got).toEqual(["packages/app"]);
@@ -74,6 +79,17 @@ describe("P2-30+ workspace loading & resolution", () => {
     // `!packages/skip` excludes it; `other` is outside any positive pattern
     expect(res.members).not.toContain("packages/skip");
     expect(res.members).not.toContain("other");
+  });
+
+  it("keeps usable workspace entries when a manifest also contains non-strings", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ar-workspace-patterns-"));
+    try {
+      writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["./apps/*/", null, 4] }));
+      const result = await resolveWorkspace(root, ["apps/cli", "libs/core"]);
+      expect(result.members).toEqual(["apps/cli"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("listDirs skips VCS/dependency dirs and yields repo-relative dirs", async () => {

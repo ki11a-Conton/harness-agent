@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -105,6 +105,50 @@ describe("T1: automatic verification preserves project command semantics", () =>
     const result = await run(cwd, [{ kind: "command", command: process.execPath, args: ["check.cjs", value] }]);
     expect(result.outcome.terminationReason).toBe("verified_complete");
     await expect(access(join(cwd, "injected.txt"))).rejects.toThrow();
+  });
+
+  it.each([0, 7])("uses the root package lifecycle in automatic verification (pretest exit %i)", async code => {
+    const cwd = await fixture({ pretest: "node pretest.cjs", test: "node actual.cjs" }, {
+      "pretest.cjs": `require("node:fs").writeFileSync("pretest-ran", "hook"); process.exit(${code});`,
+      "actual.cjs": 'require("node:fs").writeFileSync("test-ran", "body");',
+    });
+    const manifest = join(cwd, "package.json");
+    const data = JSON.parse(await readFile(manifest, "utf8"));
+    await writeFile(manifest, JSON.stringify({ ...data, packageManager: "npm@10.0.0" }));
+    const result = await run(cwd);
+    expect(result.outcome.terminationReason).toBe(code === 0 ? "verified_complete" : "verification_failed");
+    expect(await readFile(join(cwd, "pretest-ran"), "utf8")).toBe("hook");
+    const body = readFile(join(cwd, "test-ran"), "utf8");
+    if (code === 0) await expect(body).resolves.toBe("body");
+    else await expect(body).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("reports distinct verification steps when multiple root scripts use the same package manager", async () => {
+    const cwd = await fixture({ test: "node test.cjs", typecheck: "node typecheck.cjs" }, {
+      "test.cjs": "process.exit(0);",
+      "typecheck.cjs": "process.exit(9);",
+      "package-lock.json": JSON.stringify({ lockfileVersion: 3 }),
+    });
+    const result = await run(cwd);
+    expect(result.outcome.terminationReason).toBe("verification_failed");
+    const steps = result.events.filter(event => event.type === "verification.step_completed");
+    // A failed turn can have several verification attempts.
+    const latest = steps.slice(-2);
+    expect(new Set(latest.map(event => event.payload.ref)).size).toBe(2);
+    expect(latest.map(event => [event.payload.description, event.payload.passed])).toEqual(
+      expect.arrayContaining([["planned: npm run test", true], ["planned: npm run typecheck", false]]),
+    );
+  });
+
+  it("does not count a root file executed by a child package's relative recipe as verification", async () => {
+    const cwd = await fixture({}, {
+      "check.cjs": 'require("node:fs").writeFileSync("wrong-test-ran", "root");',
+      "packages/app/package.json": JSON.stringify({ scripts: { test: "node check.cjs" } }),
+      "packages/app/check.cjs": "process.exit(7);",
+    });
+    const result = await run(cwd);
+    expect(result.outcome.terminationReason).toBe("verification_failed");
+    await expect(readFile(join(cwd, "wrong-test-ran"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("keeps empty auto verification fail-closed", async () => {
