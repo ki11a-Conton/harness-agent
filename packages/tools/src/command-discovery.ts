@@ -31,8 +31,8 @@ export interface DiscoveredCommand {
   confidence: "high" | "medium" | "low";
   /** Actual package.json script key, never inferred from command text. */
   scriptName?: string;
-  /** Model-facing exec parameters for a package script with a known manager. */
-  invocation?: { command: PackageManager; args: string[]; cwd: string };
+  /** Model-facing exec parameters for a known package script or Make target. */
+  invocation?: { command: PackageManager | "make"; args: string[]; cwd: string };
 }
 
 export interface CommandDiscoveryResult {
@@ -161,7 +161,7 @@ function findPackageManifests(files: string[], memberDirs: Set<string> | null): 
   return ["package.json", ...nested];
 }
 
-function parseMakefile(text: string, file: string): DiscoveredCommand[] {
+function parseMakefile(text: string, file: string, cwd?: string): DiscoveredCommand[] {
   const out: DiscoveredCommand[] = [];
   const targetRe = /^\s*([a-zA-Z0-9_.][\w./-]*)\s*:\s*(?:[^=].*)?$/gm;
   let m: RegExpExecArray | null;
@@ -176,7 +176,10 @@ function parseMakefile(text: string, file: string): DiscoveredCommand[] {
     const kind = kindOfMakeLabel(t.label);
     if (!kind) continue;
     const recipe = recipeFor(text, t.line);
-    out.push({ kind, command: recipe || `make ${t.name}`, source: "Makefile", file, confidence: recipe ? "high" : "medium" });
+    out.push({
+      kind, command: recipe || `make ${t.name}`, source: "Makefile", file, confidence: recipe ? "high" : "medium",
+      ...(cwd === undefined ? {} : { invocation: { command: "make", args: ["-f", file, t.name], cwd } }),
+    });
   }
   return out.slice(0, 12);
 }
@@ -358,7 +361,7 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
       discovered.push({ kind: "test", command: "cargo test", source: "Cargo.toml", file: c, confidence: "high" });
       discovered.push({ kind: "check", command: "cargo check", source: "Cargo.toml", file: c, confidence: "medium" });
     } else if (c === "Makefile") {
-      for (const d of parseMakefile(text, c)) discovered.push(d);
+      for (const d of parseMakefile(text, c, options.includeInvocations ? resolve(root) : undefined)) discovered.push(d);
     } else {
       for (const d of parseGuidance(text, c)) discovered.push(d);
     }

@@ -151,6 +151,18 @@ describe("T1: automatic verification preserves project command semantics", () =>
     await expect(readFile(join(cwd, "wrong-test-ran"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it.skipIf(process.platform === "win32")("runs the full Makefile target before grading verification", async () => {
+    const cwd = await fixture({}, {
+      Makefile: "test: prepare\n\tnode first.cjs\n\tnode fail.cjs\nprepare:\n\tnode prepare.cjs\n",
+      "prepare.cjs": 'require("node:fs").writeFileSync("make-prepared", "dependency");',
+      "first.cjs": "process.exit(0);",
+      "fail.cjs": "process.exit(9);",
+    });
+    const result = await run(cwd);
+    expect(result.outcome.terminationReason).toBe("verification_failed");
+    expect(await readFile(join(cwd, "make-prepared"), "utf8")).toBe("dependency");
+  });
+
   it("keeps empty auto verification fail-closed", async () => {
     expect((await run(await fixture({}))).outcome.terminationReason).toBe("verification_failed");
   });

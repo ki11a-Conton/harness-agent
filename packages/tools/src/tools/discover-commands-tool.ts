@@ -18,13 +18,13 @@ export interface DiscoverCommandsToolInput {
 
 const inputSchema = z.object({
   path: z.string().min(1).optional(),
-  includeInvocations: z.boolean().optional().describe("Add invocation {command,args,cwd} to package scripts when repository metadata identifies their package manager. Pass an appropriate invocation to exec to preserve the package directory and script lifecycle."),
+  includeInvocations: z.boolean().optional().describe("Add invocation {command,args,cwd} for Makefile targets and package scripts with a known package manager. Pass an appropriate invocation to exec to preserve target dependencies or the script lifecycle."),
 });
 
 export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, CommandDiscoveryResult & { summary: Partial<Record<string, string>> }> = {
   name: "discover_commands",
   description:
-    "Discover the real test/build/lint/typecheck/check commands from the repo (package.json, pyproject.toml, Cargo.toml, Makefile, CI workflows, AGENTS.md). Returns tagged discoveries and a strongest-per-kind summary. Set includeInvocations=true for ready-to-use exec arguments for supported package scripts.",
+    "Discover the real test/build/lint/typecheck/check commands from the repo (package.json, pyproject.toml, Cargo.toml, Makefile, CI workflows, AGENTS.md). Returns tagged discoveries and a strongest-per-kind summary. Set includeInvocations=true for ready-to-use exec arguments for supported package scripts and Makefile targets.",
   inputSchema,
   risk: "readonly",
   metadata: {
