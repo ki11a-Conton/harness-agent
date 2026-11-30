@@ -9,7 +9,7 @@ const nativeGuidance: Record<string, string[]> = {
   repo_tree: ["Use a bounded directory view to orient in an unfamiliar repository."],
   symbol_search: ["Use mode:syntax for TS/JS, Python, Rust and Go definitions and candidate references; narrow path and verify matches in source. Other languages retain lexical search."],
   repo_map: ["Use query for task-related files, symbols and candidate reference relationships; maxCodeTokens bounds that section. When the target area is known, set queryPath to its workspace file/subdirectory so the scan budget reaches relevant code. Set maxFiles separately to bound the global overview. This scopes only the code section; a scoped fingerprint is not a whole-repository fingerprint. Verify candidates before editing."],
-  discover_commands: ["Read the project's declared check/build/test commands before choosing verification."],
+  discover_commands: ["Before choosing verification, request includeInvocations=true to find package scripts and their working directories. When a suitable script has invocation, pass it to exec as command, args and cwd."],
   env_snapshot: ["Confirm the actual platform and workspace; do not guess available capabilities."],
   exec: ["Prefer command plus args for portable execution. Inspect real exit status and diagnostics; a successful dispatch is not a successful check."],
   update_plan: ["Track substantial work with short steps and a concrete completion check; skip unnecessary plans for simple tasks."],

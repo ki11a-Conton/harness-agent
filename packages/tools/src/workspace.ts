@@ -32,6 +32,14 @@ const SKIP_DIRS = new Set([
   ".next",
 ]);
 
+export const LOCKFILE_TO_MANAGER = [
+  ["pnpm-lock.yaml", "pnpm"],
+  ["yarn.lock", "yarn"],
+  ["bun.lock", "bun"],
+  ["bun.lockb", "bun"],
+  ["package-lock.json", "npm"],
+] as const;
+
 export interface WorkspaceSettings {
   /** Glob patterns exactly as declared (positive + `!` negations). */
   patterns: string[];

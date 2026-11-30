@@ -16,9 +16,9 @@ import { classifyCommand } from "./command-classifier.js";
  * so the full loop can retain the strongest discovered commands without guessing.
  */
 import { promises as fs } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type { WorkingState } from "@ar/contracts";
-import { listDirs, resolveWorkspace } from "./workspace.js";
+import { listDirs, LOCKFILE_TO_MANAGER, resolveWorkspace } from "./workspace.js";
 
 export type DiscoveredKind = "test" | "build" | "lint" | "typecheck" | "check" | "verify";
 export type DiscoverySource = "package.json" | "pyproject" | "Cargo.toml" | "Makefile" | "CI" | "AGENTS.md";
@@ -31,6 +31,8 @@ export interface DiscoveredCommand {
   confidence: "high" | "medium" | "low";
   /** Actual package.json script key, never inferred from command text. */
   scriptName?: string;
+  /** Model-facing exec parameters for a package script with a known manager. */
+  invocation?: { command: PackageManager; args: string[]; cwd: string };
 }
 
 export interface CommandDiscoveryResult {
@@ -97,26 +99,51 @@ async function readIfExists(root: string, rel: string): Promise<string | null> {
   }
 }
 
-function parsePackageJson(rel: string, text: string, out: DiscoveredCommand[]): void {
-  let m: { scripts?: Record<string, string> };
+type PackageManager = (typeof LOCKFILE_TO_MANAGER)[number][1];
+interface PackageManifest {
+  scripts?: Record<string, unknown>;
+  packageManager?: unknown;
+}
+interface CommandDiscoveryOptions { includeInvocations?: boolean }
+
+function parsePackageJson(text: string): PackageManifest | null {
   try {
-    m = JSON.parse(text);
+    const manifest: unknown = JSON.parse(text);
+    return manifest !== null && typeof manifest === "object" ? manifest : null;
   } catch {
-    return;
+    return null;
   }
-  const scripts = m.scripts ?? {};
-  for (const name of Object.keys(scripts)) {
-    const cmd = scripts[name];
+}
+
+/** undefined permits workspace inheritance. null means conflicting or
+ * unsupported local evidence, so the parent cannot choose for this package. */
+function packageManagerFor(
+  manifest: PackageManifest, dir: string, files: ReadonlySet<string>,
+): PackageManager | null | undefined {
+  if (manifest.packageManager !== undefined) {
+    if (typeof manifest.packageManager !== "string") return null;
+    const declared = /^(npm|pnpm|yarn|bun)@\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/u.exec(manifest.packageManager)?.[1];
+    return (declared ?? null) as PackageManager | null;
+  }
+  const local = new Set(LOCKFILE_TO_MANAGER
+    .filter(([file]) => files.has(dir === "." ? file : dir + "/" + file))
+    .map(([, command]) => command));
+  if (local.size > 1) return null;
+  return local.values().next().value;
+}
+
+function collectPackageScripts(
+  rel: string, manifest: PackageManifest, out: DiscoveredCommand[],
+  runner?: { command: PackageManager; cwd: string },
+): void {
+  for (const [name, cmd] of Object.entries(manifest.scripts ?? {})) {
     if (typeof cmd !== "string" || cmd.length === 0) continue;
-    let kind: DiscoveredKind | null = null;
-    for (const [re, k] of SCRIPT_KIND_ORDER) {
-      if (re.test(name)) {
-        kind = k;
-        break;
-      }
-    }
+    const kind = SCRIPT_KIND_ORDER.find(([pattern]) => pattern.test(name))?.[1];
     if (!kind) continue;
-    out.push({ kind, command: cmd, source: "package.json", file: rel, confidence: "high", scriptName: name });
+    const invocation = runner && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u.test(name)
+      ? { ...runner, args: ["run", name] } : undefined;
+    out.push({ kind, command: cmd, source: "package.json", file: rel, confidence: "high", scriptName: name,
+      ...(invocation ? { invocation } : {}) });
   }
 }
 
@@ -282,7 +309,7 @@ export function parseCiRuns(text: string, file: string): DiscoveredCommand[] {
   return out;
 }
 
-async function discoverFromFiles(root: string): Promise<CommandDiscoveryResult> {
+async function discoverFromFiles(root: string, options: CommandDiscoveryOptions): Promise<CommandDiscoveryResult> {
   const discovered: DiscoveredCommand[] = [];
   const sourceFilesChecked: string[] = [];
   const files = await listFiles(root);
@@ -295,11 +322,19 @@ async function discoverFromFiles(root: string): Promise<CommandDiscoveryResult> 
   const memberDirs = ws.explicit ? new Set(ws.members) : null;
 
   const manifests = findPackageManifests(files, memberDirs);
+  const invocationFiles = options.includeInvocations ? new Set(files) : undefined;
+  let workspaceManager: PackageManager | null | undefined;
   for (const rel of manifests) {
     const text = await readIfExists(root, rel);
     if (text === null) continue;
     sourceFilesChecked.push(rel);
-    parsePackageJson(rel, text, discovered);
+    const manifest = parsePackageJson(text);
+    if (!manifest) continue;
+    const dir = dirname(rel).split(sep).join("/");
+    const local = invocationFiles && packageManagerFor(manifest, dir, invocationFiles);
+    if (dir === "." && ws.explicit) workspaceManager = local;
+    const manager = local === undefined ? workspaceManager : local;
+    collectPackageScripts(rel, manifest, discovered, manager ? { command: manager, cwd: resolve(root, dir) } : undefined);
   }
 
   const top = ["pyproject.toml", "Cargo.toml", "Makefile", "AGENTS.md", "CLAUDE.md"];
@@ -408,6 +443,6 @@ export function mergeIntoWorkingState(state: WorkingState, result: CommandDiscov
   }
 }
 
-export async function discoverCommands(root: string): Promise<CommandDiscoveryResult> {
-  return discoverFromFiles(root);
+export async function discoverCommands(root: string, options: CommandDiscoveryOptions = {}): Promise<CommandDiscoveryResult> {
+  return discoverFromFiles(root, options);
 }

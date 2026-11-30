@@ -13,16 +13,18 @@ import { discoverCommands, summarize, type CommandDiscoveryResult } from "../com
 
 export interface DiscoverCommandsToolInput {
   path?: string;
+  includeInvocations?: boolean;
 }
 
 const inputSchema = z.object({
   path: z.string().min(1).optional(),
+  includeInvocations: z.boolean().optional().describe("Add invocation {command,args,cwd} to package scripts when repository metadata identifies their package manager. Pass an appropriate invocation to exec to preserve the package directory and script lifecycle."),
 });
 
 export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, CommandDiscoveryResult & { summary: Partial<Record<string, string>> }> = {
   name: "discover_commands",
   description:
-    "Discover the real test/build/lint/typecheck/check commands from the repo (package.json, pyproject.toml, Cargo.toml, Makefile, CI workflows, AGENTS.md). Returns tagged discoveries + a strongest-per-kind summary.",
+    "Discover the real test/build/lint/typecheck/check commands from the repo (package.json, pyproject.toml, Cargo.toml, Makefile, CI workflows, AGENTS.md). Returns tagged discoveries and a strongest-per-kind summary. Set includeInvocations=true for ready-to-use exec arguments for supported package scripts.",
   inputSchema,
   risk: "readonly",
   metadata: {
@@ -39,7 +41,7 @@ export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, Com
   async execute(input: DiscoverCommandsToolInput, context: ToolExecutionContext): Promise<ToolResult<CommandDiscoveryResult & { summary: Partial<Record<string, string>> }>> {
     try {
       const root = resolve(context.cwd, input.path ?? ".");
-      const result = await discoverCommands(root);
+      const result = await discoverCommands(root, { includeInvocations: input.includeInvocations === true });
       return {
         status: "success",
         output: { ...result, summary: summarize(result.discovered) },

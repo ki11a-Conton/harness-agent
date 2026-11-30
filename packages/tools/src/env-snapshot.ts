@@ -19,6 +19,7 @@ import { promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
 import { isNodeErrorCode } from "@ar/contracts";
 import type { WorkingState } from "@ar/contracts";
+import { LOCKFILE_TO_MANAGER } from "./workspace.js";
 import { ProcessExecutor } from "./process/executor.js";
 
 export interface RuntimeVersion {
@@ -77,14 +78,6 @@ const RUNTIME_PROBES: ReadonlyArray<{ name: string; args: string[] }> = [
 
 const SENSITIVE_ENV_RE =
   /token|secret|pass(word|phrase)?|api[_-]?key|auth|credential|cookie|private[_-]?key|aws[_-]?secret|bearer|signing[_-]?key|ssh[_-]?key/i;
-
-const LOCKFILE_TO_MANAGER: ReadonlyArray<[string, string]> = [
-  ["pnpm-lock.yaml", "pnpm"],
-  ["yarn.lock", "yarn"],
-  ["bun.lock", "bun"],
-  ["bun.lockb", "bun"],
-  ["package-lock.json", "npm"],
-];
 
 export interface EnvSnapshotOptions {
   cwd: string;

@@ -191,3 +191,48 @@ describe("P2-30+ workspace-scoped command discovery", () => {
     expect(pkgs.some((d) => d.file.includes("vendor"))).toBe(false);
   });
 });
+
+describe("package script invocations", () => {
+  it("provides the declared runner and cwd for scoped packages without changing legacy discovery", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ar-script-invocations-"));
+    const put = (dir: string, packageManager?: string) => {
+      mkdirSync(join(root, dir), { recursive: true });
+      writeFileSync(join(root, dir, "package.json"), JSON.stringify({
+        packageManager,
+        ...(dir === "." ? { workspaces: ["modules/*"] } : {}),
+        scripts: { test: "node check.cjs", "test:unit": "node unit.cjs", "test:--help": "node help.cjs" },
+      }));
+    };
+    try {
+      put(".", "pnpm@11.21.0");
+      put("modules/space package");
+      put("modules/npm", "npm@11.0.0");
+      put("modules/bun", "bun@1.4.2-beta.0");
+      put("modules/locked");
+      writeFileSync(join(root, "modules/locked/yarn.lock"), "");
+      put("modules/ambiguous");
+      writeFileSync(join(root, "modules/ambiguous/yarn.lock"), "");
+      writeFileSync(join(root, "modules/ambiguous/bun.lock"), "");
+      put("modules/unsupported", "other@1.0.0");
+      writeFileSync(join(root, "package-lock.json"), "");
+      const result = await discoverCommands(root, { includeInvocations: true });
+      const find = (file: string, scriptName = "test") => result.discovered.find(row => row.file === file && row.scriptName === scriptName);
+      expect(find("package.json")).toMatchObject({ command: "node check.cjs", invocation: { command: "pnpm", args: ["run", "test"], cwd: root } });
+      expect(find("modules/space package/package.json", "test:unit")?.invocation).toEqual({
+        command: "pnpm", args: ["run", "test:unit"], cwd: join(root, "modules/space package"),
+      });
+      expect(find("modules/npm/package.json")?.invocation?.command).toBe("npm");
+      expect(find("modules/bun/package.json")?.invocation?.command).toBe("bun");
+      expect(find("modules/locked/package.json")?.invocation?.command).toBe("yarn");
+      expect(find("modules/ambiguous/package.json")?.invocation).toBeUndefined();
+      expect(find("modules/unsupported/package.json")?.invocation).toBeUndefined();
+      expect(find("package.json", "test:--help")?.invocation?.args).toEqual(["run", "test:--help"]);
+      expect(summarize(result.discovered)).toEqual(summarize((await discoverCommands(root)).discovered));
+      expect((await discoverCommands(root)).discovered.every(row => !Object.hasOwn(row, "invocation"))).toBe(true);
+      const scoped = await discoverCommands(join(root, "modules", "space package"), { includeInvocations: true });
+      expect(scoped.discovered.every(row => row.invocation === undefined)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
