@@ -163,6 +163,36 @@ describe("T1: automatic verification preserves project command semantics", () =>
     expect(await readFile(join(cwd, "make-prepared"), "utf8")).toBe("dependency");
   });
 
+  it.each([
+    ["working directory", "      - working-directory: packages/app\n        run: node test.cjs\n"],
+    ["multi-command step", "      - run: node test.cjs && node fail.cjs\n"],
+  ])("keeps CI %s commands as hints without executing fragments as verification", async (_name, step) => {
+    const cwd = await fixture({}, {
+      ".github/workflows/ci.yml": "jobs:\n  check:\n    steps:\n" + step,
+      "test.cjs": 'require("node:fs").writeFileSync("unexpected-marker", "root");',
+      "fail.cjs": "process.exit(7);",
+      "packages/app/test.cjs": "process.exit(9);",
+    });
+    expect((await discoverCommands(cwd)).discovered).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: "CI", command: "node test.cjs" }),
+    ]));
+    const result = await run(cwd);
+    expect(result.outcome.terminationReason).toBe("verification_failed");
+    await expect(access(join(cwd, "unexpected-marker"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps example commands in repo guidance available to the agent without autonomous verification", async () => {
+    const cwd = await fixture({}, {
+      "AGENTS.md": "Run `npm run test:smoke --prefix fixtures` when working on the smoke fixture.\n",
+      "fixtures/package.json": JSON.stringify({ scripts: { "test:smoke": "node smoke.cjs" } }),
+      "fixtures/smoke.cjs": 'require("node:fs").writeFileSync("example-ran", "example");',
+    });
+    expect((await discoverCommands(cwd)).discovered.some(row => row.source === "AGENTS.md")).toBe(true);
+    const result = await run(cwd);
+    expect(result.outcome.terminationReason).toBe("verification_failed");
+    await expect(access(join(cwd, "fixtures", "example-ran"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("keeps empty auto verification fail-closed", async () => {
     expect((await run(await fixture({}))).outcome.terminationReason).toBe("verification_failed");
   });

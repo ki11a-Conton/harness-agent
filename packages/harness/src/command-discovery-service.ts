@@ -1,7 +1,8 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { appendDurable, withLock } from "@ar/store-integrity";
 import { isNodeErrorCode } from "@ar/contracts";
-import { discoverCommands, selectDiscoveredCommands, summarize, type VerificationPlanInput } from "@ar/tools";
+import { discoverCommands, isCommandDiscoverySource, selectDiscoveredCommands, summarize, type VerificationPlanInput } from "@ar/tools";
 
 /** Persisted hints from the old discovery ordering can omit root tests.
  *  This generation identifies the corrected bounded entrypoint selection. */
@@ -27,37 +28,53 @@ export interface CommandHints {
   verificationCommands?: NonNullable<VerificationPlanInput["commands"]>;
 }
 
+type PersistedCommandHints = CommandHints & { invalidated?: true };
+
 export interface CommandDiscoveryServiceDeps {
   dataDir?: string;
   now?: () => number;
 }
 
 export class CommandDiscoveryService {
-  private readonly dataDir?: string;
+  private readonly hintsFile?: string;
   private readonly now: () => number;
   private readonly hintsByRoot = new Map<string, CommandHints>();
 
   constructor(deps: CommandDiscoveryServiceDeps = {}) {
-    this.dataDir = deps.dataDir;
+    this.hintsFile = deps.dataDir === undefined ? undefined : resolve(deps.dataDir, "command-hints.jsonl");
     this.now = deps.now ?? Date.now;
   }
 
   /** Discover once per workspace root; subsequent calls are cache hits. */
   async maybeDiscover(cwd: string, opts: { refresh?: boolean } = {}): Promise<CommandHints | undefined> {
+    return withLock(`command-discovery:${cwd}`, () => this.discover(cwd, opts.refresh ?? false));
+  }
+
+  private async discover(cwd: string, refresh: boolean): Promise<CommandHints | undefined> {
     const cached = this.hintsByRoot.get(cwd);
-    if (cached !== undefined && !opts.refresh) return cached;
-    if (opts.refresh) this.hintsByRoot.delete(cwd);
+    if (cached !== undefined && !refresh) return cached;
     let result;
     try {
       result = await discoverCommands(cwd, { includeInvocations: true });
     } catch {
       return undefined; // non-repo cwd / unreadable → no hints
     }
-    if (result.discovered.length === 0) return undefined;
+    if (result.discovered.length === 0) {
+      if (cached !== undefined && result.traversal === undefined) {
+        this.hintsByRoot.delete(cwd);
+        await this.persist({
+          discoveryVersion: COMMAND_DISCOVERY_VERSION, cwd, commands: {}, summary: {},
+          discoveredAt: this.now(), invalidated: true,
+        });
+      }
+      return undefined;
+    }
     const summary = summarize(result.discovered);
-    // The verifier runs in cwd. A child package script can name a different
-    // file or binary with the same relative name, so it is only a tool hint.
-    const eligible = result.discovered.filter(row => row.source !== "package.json" || row.file === "package.json");
+    // Verification executes in the session cwd. CI snippets can depend on
+    // setup, shell, or another cwd. Prose can mention optional examples.
+    const eligible = result.discovered.filter(row =>
+      row.source !== "CI" && row.source !== "AGENTS.md" && (row.source !== "package.json" || row.file === "package.json"),
+    );
     const selected = selectDiscoveredCommands(eligible);
     const verificationCommands: NonNullable<CommandHints["verificationCommands"]> = {};
     for (const kind of ["test", "typecheck", "build"] as const) {
@@ -76,18 +93,22 @@ export class CommandDiscoveryService {
     };
     this.hintsByRoot.set(cwd, hints);
     // P14-6: persistence is best-effort — a failure is reported, never silent.
-    await (cached !== undefined && JSON.stringify(cached.commands) === JSON.stringify(hints.commands) &&
-      JSON.stringify(cached.verificationCommands) === JSON.stringify(hints.verificationCommands)
-      ? Promise.resolve() : this.persist(hints)).catch((err) =>
-      process.stderr.write(`[degraded] command-discovery.persist: ${err instanceof Error ? err.message : String(err)}\n`),
-    );
+    if (JSON.stringify(cached?.commands) !== JSON.stringify(hints.commands) ||
+      JSON.stringify(cached?.verificationCommands) !== JSON.stringify(hints.verificationCommands)) {
+      await this.persist(hints);
+    }
     return hints;
   }
 
-  /** P7-6: fire on the first code-changing turn (filesChanged non-empty). */
+  /** Discover after the first change, and refresh when a source has changed. */
   async onCodeChange(cwd: string, filesChanged: readonly string[]): Promise<CommandHints | undefined> {
-    if (filesChanged.length === 0 || this.hintsByRoot.has(cwd)) return this.hintsByRoot.get(cwd);
-    return this.maybeDiscover(cwd);
+    if (filesChanged.length === 0) return this.hintsByRoot.get(cwd);
+    const refresh = filesChanged.some(file => {
+      const path = relative(cwd, resolve(cwd, file));
+      if (isAbsolute(path) || path === ".." || path.startsWith(".." + sep)) return false;
+      return isCommandDiscoverySource(path.split(sep).join("/"));
+    });
+    return this.maybeDiscover(cwd, { refresh });
   }
 
   hints(cwd: string): CommandHints | undefined {
@@ -104,19 +125,21 @@ export class CommandDiscoveryService {
     return facts;
   }
 
-  private async persist(hints: CommandHints): Promise<void> {
-    if (this.dataDir === undefined) return;
-    const file = join(this.dataDir, "command-hints.jsonl");
-    await mkdir(this.dataDir, { recursive: true });
-    await writeFile(file, JSON.stringify(hints) + "\n", { encoding: "utf8", flag: "a" });
+  private async persist(hints: PersistedCommandHints): Promise<void> {
+    const file = this.hintsFile;
+    if (file === undefined) return;
+    await withLock(`command-hints:${file}`, () => appendDurable(file, JSON.stringify(hints) + "\n")).catch((err) =>
+      process.stderr.write(`[degraded] command-discovery.persist: ${err instanceof Error ? err.message : String(err)}\n`),
+    );
   }
 
   /** Load hints persisted by an earlier process (startup warm-up). */
   async loadPersisted(): Promise<void> {
-    if (this.dataDir === undefined) return;
+    const file = this.hintsFile;
+    if (file === undefined) return;
     let content: string;
     try {
-      content = await readFile(join(this.dataDir, "command-hints.jsonl"), "utf8");
+      content = await withLock(`command-hints:${file}`, () => readFile(file, "utf8"));
     } catch (err) {
       // P14-6: first-run ENOENT is expected — other read failures propagate.
       if (!isNodeErrorCode(err, "ENOENT")) throw err;
@@ -125,11 +148,12 @@ export class CommandDiscoveryService {
     for (const line of content.split("\n")) {
       if (line.trim() === "") continue;
       try {
-        const hints = JSON.parse(line) as CommandHints;
+        const hints = JSON.parse(line) as PersistedCommandHints;
         // Old hints bypass fresh discovery indefinitely. Skip only incompatible
         // generations; maybeDiscover retains its existing lazy cache policy.
         if (hints.discoveryVersion !== COMMAND_DISCOVERY_VERSION) continue;
-        this.hintsByRoot.set(hints.cwd, hints);
+        if (hints.invalidated) this.hintsByRoot.delete(hints.cwd);
+        else this.hintsByRoot.set(hints.cwd, hints);
       } catch (err) {
         // P14-6: corrupt line — skipped but reported, never silent.
         process.stderr.write(`[degraded] command-discovery.corrupt-line: ${err instanceof Error ? err.message : String(err)}\n`);

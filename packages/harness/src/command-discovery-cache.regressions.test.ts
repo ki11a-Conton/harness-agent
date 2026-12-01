@@ -43,6 +43,40 @@ describe("T1: invalidate only incompatible persisted discovery generations", () 
     expect((await readFile(join(dataDir, "command-hints.jsonl"), "utf8")).trim().split("\n")).toHaveLength(1);
   });
 
+  it("refreshes known command sources when a turn modifies them", async () => {
+    const { root, dataDir } = await fixture();
+    const service = new CommandDiscoveryService({ dataDir });
+    expect((await service.onCodeChange(root, ["src/initial.ts"]))?.commands.test).toContain("process.exit(11)");
+    const manifest = join(root, "package.json");
+    await writeFile(manifest, JSON.stringify({ scripts: { test: "node updated-test.cjs" } }));
+    expect((await service.onCodeChange(root, ["src/unchanged-discovery.ts"]))?.commands.test).toContain("process.exit(11)");
+    expect((await service.onCodeChange(root, [manifest]))?.commands.test).toBe("node updated-test.cjs");
+    await writeFile(manifest, "{}");
+    expect(await service.onCodeChange(root, ["package.json"])).toBeUndefined();
+    const reopened = new CommandDiscoveryService({ dataDir });
+    await reopened.loadPersisted();
+    expect(reopened.hints(root)).toBeUndefined();
+  });
+
+  it("keeps removed commands out of the cache after restart and accepts new declarations later", async () => {
+    const { root, dataDir } = await fixture();
+    const service = new CommandDiscoveryService({ dataDir });
+    expect((await service.maybeDiscover(root))?.commands.test).toContain("process.exit(11)");
+    await writeFile(join(root, "package.json"), "{}");
+    expect(await service.maybeDiscover(root, { refresh: true })).toBeUndefined();
+    expect(service.hints(root)).toBeUndefined();
+
+    const resumed = new CommandDiscoveryService({ dataDir });
+    await resumed.loadPersisted();
+    expect(resumed.hints(root)).toBeUndefined();
+    await writeFile(join(root, "package.json"), JSON.stringify({ scripts: { test: "node fresh.cjs" } }));
+    expect((await resumed.maybeDiscover(root))?.commands.test).toBe("node fresh.cjs");
+
+    const reopened = new CommandDiscoveryService({ dataDir });
+    await reopened.loadPersisted();
+    expect(reopened.hints(root)?.commands.test).toBe("node fresh.cjs");
+  });
+
   it("does not let an incompatible later row replace a valid cached generation", async () => {
     const { root, dataDir } = await fixture();
     const current = { discoveryVersion: "root-entrypoints-v1", cwd: root, commands: { test: "current" }, summary: { test: "current" }, discoveredAt: 1000 };

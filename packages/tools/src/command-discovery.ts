@@ -47,6 +47,17 @@ const KINDS: DiscoveredKind[] = ["test", "build", "lint", "typecheck", "check", 
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".DS_Store", "dist", "build", "coverage", ".next", "target"]);
 const MAX_DISCOVERED = 60;
+const ROOT_COMMAND_FILES = ["pyproject.toml", "Cargo.toml", "Makefile", "AGENTS.md", "CLAUDE.md"];
+const WORKFLOW_PATH = /^\.github\/workflows\/[^/]+\.ya?ml$/u;
+const ROOT_DISCOVERY_FILES = new Set(["pnpm-workspace.yaml", ...ROOT_COMMAND_FILES, ...LOCKFILE_TO_MANAGER.map(([file]) => file)]);
+
+/** Sources whose edits can change cached command discovery. Accepts a path
+ * already made relative to the workspace with slash separators. */
+export function isCommandDiscoverySource(file: string): boolean {
+  return file === "package.json" || file.endsWith("/package.json") ||
+    ROOT_DISCOVERY_FILES.has(file) || WORKFLOW_PATH.test(file);
+}
+
 
 const SCRIPT_KIND_ORDER: Array<[RegExp, DiscoveredKind]> = [
   [/^test(?:$|[:\-])/, "test"],
@@ -346,8 +357,7 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     collectPackageScripts(file, manifest, discovered, manager ? { command: manager, cwd: resolve(root, dir) } : undefined);
   }
 
-  const top = ["pyproject.toml", "Cargo.toml", "Makefile", "AGENTS.md", "CLAUDE.md"];
-  for (const c of top) {
+  for (const c of ROOT_COMMAND_FILES) {
     if (!files.includes(c)) continue;
     sourceFilesChecked.push(c);
     const text = await readIfExists(root, c, signal);
@@ -374,7 +384,7 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
   }
 
   const ciFiles = files
-    .filter((f) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f))
+    .filter((f) => WORKFLOW_PATH.test(f))
     .sort()
     .slice(0, 5);
   for (const rel of ciFiles) {
