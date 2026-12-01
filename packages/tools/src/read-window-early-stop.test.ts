@@ -163,3 +163,52 @@ it("cancels after an actual window read and closes the owned file without return
   expect(meter.handles).toHaveLength(1);
   expect(meter.handles[0]?.fd).toBe(-1);
 });
+
+it("exposes a bounded prefix for an oversized first line without scanning its tail in window mode", async () => {
+  const prefix = "X".repeat(1022);
+  const line = prefix + "🙂" + "x".repeat(2 * 1024 * 1024);
+  const file = "small\r\n" + line + "\r\nend";
+  await fs.writeFile(join(cwd, "target.txt"), file);
+  const args = { offset: 2, limit: 1, maxBytes: 4096 };
+  const meter = measureReads();
+  const window = await invoke({ ...args, scan: "window" });
+  expect(window.output).toMatchObject({ content: "", endLine: 1, firstLineExceedsLimit: true,
+    firstLinePreview: { text: prefix }, scanComplete: false });
+  expect(window.output).not.toHaveProperty("firstLinePreview.rawLineBytes");
+  expect(window.output).not.toHaveProperty("nextOffset");
+  expect(meter.bytes()).toBeLessThanOrEqual(65536);
+  const versioned = await invoke({ ...args, versioned: true });
+  const preview = { text: prefix, rawLineBytes: Buffer.byteLength(line) };
+  expect(versioned.output).toMatchObject({ content: "", firstLinePreview: preview, totalLines: 3,
+    sha256: createHash("sha256").update(file).digest("hex") });
+  expect(versioned.output).toHaveProperty("hint", expect.not.stringContaining("increase maxBytes"));
+  expect(readWindow(file, 2, 1, 4096).firstLinePreview).toEqual(preview);
+});
+
+it.each([
+  { line: "甲🙂z", cap: 3, prefix: "甲" },
+  { line: "🙂end", cap: 2, prefix: "" },
+  { line: "hi\r", cap: 2, prefix: "hi" },
+  { line: "\ufefftag", cap: 4, prefix: "\ufefft" },
+])("bounds the diagnostic prefix at whole characters for $line", async ({ line, cap, prefix }) => {
+  const file = line + "\r\n";
+  await fs.writeFile(join(cwd, "target.txt"), file);
+  const expected = { text: prefix, rawLineBytes: Buffer.byteLength(line) };
+  expect(readWindow(file, 1, 1, cap).firstLinePreview).toEqual(expected);
+  expect((await invoke({ limit: 1, maxBytes: cap, scan: "window" })).output).toMatchObject({
+    content: "", firstLinePreview: expected,
+  });
+});
+
+it("counts invalid UTF-8 source bytes separately from the decoded preview budget", async () => {
+  await fs.writeFile(join(cwd, "target.txt"), Buffer.from([97, 0xff, 98, 13, 10]));
+  const result = await invoke({ versioned: true, limit: 1, maxBytes: 3 });
+  expect(result.output).toMatchObject({ content: "", firstLinePreview: { text: "a", rawLineBytes: 3 } });
+});
+
+it("omits a preview when the page returned a whole line", async () => {
+  await fs.writeFile(join(cwd, "target.txt"), "ok\r\n" + "long".repeat(100));
+  const result = await invoke({ versioned: true, limit: 2, maxBytes: 8 });
+  expect(result.output).toMatchObject({ content: "ok", nextOffset: 2 });
+  expect(result.output).not.toHaveProperty("firstLinePreview");
+});

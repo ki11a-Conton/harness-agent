@@ -2,7 +2,7 @@ import { z } from "zod";
 import { errorInfo } from "@ar/contracts";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { fileSha256, FileOperationCancelled, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
-import { readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
+import { MAX_READ_PAGE_BYTES, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
 import type { FileHandle } from "node:fs/promises";
 
 export interface ReadFileInput {
@@ -50,11 +50,11 @@ async function readFullFile(handle: FileHandle, signal: AbortSignal): Promise<Bu
 /** read_file: filesystem read tool (VS-001). Enforced via orchestrator sandbox. */
 export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   name: "read_file",
-  description: "Read a text file. Set versioned=true to return content and a raw-byte sha256 for a conditional edit/write. Set scan=window for read-only orientation: stop after the requested page and continuation are known. Window mode omits whole-file counts when scanComplete=false, and cannot be used with versioned=true. Optional offset (1-based), limit (max 2000), or maxBytes (max 1048576) selects a complete-line page. Versioned pages hash the entire file. With no pagination or window mode, return the full file up to 16MiB. First-line byte overflow requires a larger maxBytes or an approved exec, not repeating the same offset.",
+  description: "Read a text file. Set versioned=true to return content and a raw-byte sha256 for a conditional edit/write. Set scan=window for read-only orientation: stop after the requested page and continuation are known. Window mode omits whole-file counts when scanComplete=false, and cannot be used with versioned=true. Optional offset (1-based), limit (max 2000), or maxBytes (max 1048576) selects a complete-line page. Versioned pages hash the entire file. With no pagination or window mode, return the full file up to 16MiB. If the first line exceeds the page budget, content stays empty and firstLinePreview.text shows its prefix (up to 1024 UTF-8 bytes within maxBytes). firstLinePreview.rawLineBytes is available when the line end was observed. Follow the hint for more text.",
   inputSchema: z.object({ path: z.string().min(1), versioned: z.boolean().optional(),
     offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     limit: z.number().int().positive().max(2000).optional(),
-    maxBytes: z.number().int().positive().max(1048576).optional(),
+    maxBytes: z.number().int().positive().max(MAX_READ_PAGE_BYTES).optional(),
     scan: z.enum(["window"]).optional().describe("Stop once the requested lines and continuation are known. Omit for versioned=true or exact whole-file line counts."),
   }),
   risk: "readonly",

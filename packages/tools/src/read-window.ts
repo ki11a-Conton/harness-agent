@@ -10,8 +10,12 @@
  */
 import { createHash } from "node:crypto";
 import type { FileHandle } from "node:fs/promises";
+import { utf8Prefix } from "./process/utf8-output.js";
+
+const MAX_LINE_PREVIEW_BYTES = 1024;
 export const DEFAULT_READ_LINES = 2000;
 export const DEFAULT_READ_BYTES = 50 * 1024;
+export const MAX_READ_PAGE_BYTES = 1024 * 1024;
 
 export interface ReadPage {
   startLine: number;
@@ -20,6 +24,9 @@ export interface ReadPage {
   truncatedBy?: "lines" | "bytes";
   nextOffset?: number;
   firstLineExceedsLimit?: boolean;
+  /** A clipped prefix of the first requested line. The raw byte count excludes
+   * its separator and is available once the reader has seen the end of the line. */
+  firstLinePreview?: { text: string; rawLineBytes?: number };
   hint?: string;
   content: string;
 }
@@ -36,10 +43,15 @@ export type ScannedReadWindow =
 /** A line's separator only enters the page if the following line fits. */
 class PageLines {
   readonly chunks: string[] = [];
+  firstLinePreview?: ReadPage["firstLinePreview"];
   private bytes = 0;
   private separator = "";
 
   constructor(readonly maxBytes: number) {}
+
+  get previewBudget(): number {
+    return Math.min(this.maxBytes, MAX_LINE_PREVIEW_BYTES);
+  }
 
   get remainingLineBytes(): number {
     return this.maxBytes - this.bytes - this.separator.length;
@@ -49,7 +61,10 @@ class PageLines {
     const crlf = followedByLf && raw.endsWith("\r");
     const line = crlf ? raw.slice(0, -1) : raw;
     const bytes = Buffer.byteLength(line);
-    if (bytes > this.remainingLineBytes) return false;
+    if (bytes > this.remainingLineBytes) {
+      if (this.chunks.length === 0) this.firstLinePreview = { text: utf8Prefix(line, this.previewBudget), rawLineBytes: bytes };
+      return false;
+    }
     this.chunks.push(this.separator + line);
     this.bytes += this.separator.length + bytes;
     this.separator = crlf ? "\r\n" : "\n";
@@ -62,14 +77,17 @@ function windowResult(page: PageLines, offset: number, totalLines: number | unde
   const next = offset + selected.length;
   const truncated = totalLines === undefined || next <= totalLines;
   const firstLineExceedsLimit = exceeded && selected.length === 0;
+  const canIncrease = maxBytes < MAX_READ_PAGE_BYTES && (page.firstLinePreview?.rawLineBytes ?? 0) <= MAX_READ_PAGE_BYTES;
   return {
     startLine: offset, endLine: selected.length ? next - 1 : offset - 1,
     ...(totalLines === undefined ? {} : { totalLines }),
     truncated,
     ...(truncated ? { truncatedBy: exceeded ? "bytes" as const : "lines" as const } : {}),
     ...(truncated && !firstLineExceedsLimit ? { nextOffset: next } : {}),
-    ...(firstLineExceedsLimit ? { firstLineExceedsLimit: true,
-      hint: `Line ${offset} exceeds maxBytes=${maxBytes}; increase maxBytes (up to 1048576), or inspect it with an approved exec. No partial line was returned.` } : {}),
+    ...(firstLineExceedsLimit ? { firstLineExceedsLimit: true, firstLinePreview: page.firstLinePreview,
+      hint: `Line ${offset} exceeds maxBytes=${maxBytes}. firstLinePreview.text is a partial prefix. `
+        + (canIncrease ? `For more text increase maxBytes (up to ${MAX_READ_PAGE_BYTES}), or inspect it with an approved exec.`
+          : "For more text inspect the line with an approved exec.") } : {}),
     content: selected.join(""),
   };
 }
@@ -102,6 +120,7 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const selected = new PageLines(maxBytes);
   let currentLine = 1, totalBytes = 0, lineBytes = 0;
+  let lastLineByte: number | undefined;
   let parts: Buffer[] = [];
   let exceeded = false, endedWithNewline = false;
   const unfinishedPage = (): ScannedReadWindow => ({
@@ -110,11 +129,24 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
   });
 
   const capture = (part: Buffer): void => {
-    if (!part.length || currentLine < offset || selected.chunks.length >= limit || exceeded) return;
+    if (!part.length || currentLine < offset || selected.chunks.length >= limit || (exceeded && currentLine !== offset)) return;
     lineBytes += part.length;
+    lastLineByte = part[part.length - 1];
+    if (exceeded) return;
     // At the cap, a final CR can still be the first byte of a CRLF split across reads.
-    const possibleCr = part[part.length - 1] === 13 ? 1 : 0;
-    if (lineBytes - possibleCr > selected.remainingLineBytes) { exceeded = true; parts = []; return; }
+    const possibleCr = lastLineByte === 13 ? 1 : 0;
+    if (lineBytes - possibleCr > selected.remainingLineBytes) {
+      if (currentLine === offset) {
+        // Retain at most three lookahead bytes so decoding at the output cap
+        // can distinguish an incomplete code point from an invalid sequence.
+        parts.push(part);
+        const prefix = Buffer.concat(parts, Math.min(lineBytes, selected.previewBudget + 3));
+        selected.firstLinePreview = { text: utf8Prefix(prefix.toString("utf8"), selected.previewBudget) };
+      }
+      exceeded = true;
+      parts = [];
+      return;
+    }
     parts.push(Buffer.from(part));
   };
   const completeLine = (followedByLf: boolean): void => {
@@ -122,7 +154,10 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
       // Decoding invalid UTF-8 may expand its byte count. Check the rendered line too.
       exceeded = !selected.append(Buffer.concat(parts).toString("utf8"), followedByLf);
     }
-    parts = []; lineBytes = 0; currentLine++;
+    if (currentLine === offset && selected.firstLinePreview) {
+      selected.firstLinePreview.rawLineBytes = lineBytes - (followedByLf && lastLineByte === 13 ? 1 : 0);
+    }
+    parts = []; lineBytes = 0; lastLineByte = undefined; currentLine++;
   };
   for (;;) {
     options.signal.throwIfAborted();
@@ -139,8 +174,11 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
       const newline = chunk.indexOf(10, position);
       const end = newline < 0 ? chunk.length : newline;
       capture(chunk.subarray(position, end));
-      if (earlyStop && exceeded) return unfinishedPage();
-      if (newline < 0) { endedWithNewline = false; break; }
+      if (newline < 0) {
+        if (earlyStop && exceeded) return unfinishedPage();
+        endedWithNewline = false;
+        break;
+      }
       completeLine(true);
       if (earlyStop && exceeded) return unfinishedPage();
       endedWithNewline = true; position = newline + 1;
