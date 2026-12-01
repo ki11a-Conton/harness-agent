@@ -24,7 +24,7 @@ const inputSchema = z.object({
 export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, CommandDiscoveryResult & { summary: Partial<Record<string, string>> }> = {
   name: "discover_commands",
   description:
-    "Discover the real test/build/lint/typecheck/check commands from the repo (package.json, pyproject.toml, Cargo.toml, Makefile, CI workflows, AGENTS.md). Returns tagged discoveries and a strongest-per-kind summary. Set includeInvocations=true for ready-to-use exec arguments for supported package scripts and Makefile targets.",
+    "Discover the real test/build/lint/typecheck/check commands from the repo (package.json, pyproject.toml, Cargo.toml, Makefile, CI workflows, AGENTS.md). Returns tagged discoveries and a strongest-per-kind summary. Set includeInvocations=true for ready-to-use exec arguments for supported package scripts and Makefile targets. When present, traversal.complete=false indicates that directory enumeration was incomplete.",
   inputSchema,
   risk: "readonly",
   metadata: {
@@ -41,13 +41,15 @@ export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, Com
   async execute(input: DiscoverCommandsToolInput, context: ToolExecutionContext): Promise<ToolResult<CommandDiscoveryResult & { summary: Partial<Record<string, string>> }>> {
     try {
       const root = resolve(context.cwd, input.path ?? ".");
-      const result = await discoverCommands(root, { includeInvocations: input.includeInvocations === true });
+      const result = await discoverCommands(root, { includeInvocations: input.includeInvocations === true, signal: context.signal });
+      context.signal.throwIfAborted();
       return {
         status: "success",
         output: { ...result, summary: summarize(result.discovered) },
         evidence: [{ type: "file", description: `discover_commands: ${result.discovered.length} command(s) from ${result.sourceFilesChecked.length} source(s)`, source: result.root, timestamp: Date.now() }],
       };
     } catch (err) {
+      if (context.signal.aborted) return { status: "cancelled" };
       return {
         status: "failed",
         error: errorInfo("PROCESS_ERROR", err instanceof Error ? err.message : String(err)),

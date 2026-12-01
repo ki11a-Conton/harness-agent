@@ -32,6 +32,12 @@ const SKIP_DIRS = new Set([
   ".next",
 ]);
 
+/** An enumerated manifest is a workspace candidate only if its directory
+ * would be visited by listDirs, including its ancestors. */
+export function isWorkspaceCandidateDirectory(path: string): boolean {
+  return path.split("/").every(part => !SKIP_DIRS.has(part));
+}
+
 export const LOCKFILE_TO_MANAGER = [
   ["pnpm-lock.yaml", "pnpm"],
   ["yarn.lock", "yarn"],
@@ -58,12 +64,19 @@ interface RawPattern {
 }
 
 /** Load the workspaces patterns from pnpm-workspace.yaml + package.json. */
-export async function loadWorkspacePatterns(root: string): Promise<string[]> {
+export async function loadWorkspacePatterns(root: string, signal?: AbortSignal): Promise<string[]> {
   const patterns: string[] = [];
+  const read = async (name: string) => {
+    signal?.throwIfAborted();
+    const contents = await fs.readFile(join(root, name), { encoding: "utf8", signal }).catch(() => {
+      signal?.throwIfAborted();
+      return "";
+    });
+    signal?.throwIfAborted();
+    return contents;
+  };
 
-  const pnpmYaml = await fs
-    .readFile(join(root, "pnpm-workspace.yaml"), "utf8")
-    .catch(() => "");
+  const pnpmYaml = await read("pnpm-workspace.yaml");
   if (pnpmYaml) {
     const lines = pnpmYaml.split("\n");
     let inPackages = false;
@@ -88,7 +101,7 @@ export async function loadWorkspacePatterns(root: string): Promise<string[]> {
     }
   }
 
-  const pkg = await fs.readFile(join(root, "package.json"), "utf8").catch(() => "");
+  const pkg = await read("package.json");
   if (pkg) {
     try {
       const parsed = JSON.parse(pkg) as {
@@ -179,15 +192,18 @@ export function matchGlobDirs(patterns: string[], candidateDirs: string[]): stri
 }
 
 /** Collect repo-relative directory paths (excluding VCS / dependency dirs). */
-export async function listDirs(root: string): Promise<string[]> {
+export async function listDirs(root: string, signal?: AbortSignal): Promise<string[]> {
   const out: string[] = [];
   async function walk(dir: string, rel: string): Promise<void> {
+    signal?.throwIfAborted();
     let entries;
     try {
       entries = await fs.readdir(join(root, dir), { withFileTypes: true });
     } catch {
+      signal?.throwIfAborted();
       return;
     }
+    signal?.throwIfAborted();
     if (rel !== "") out.push(rel);
     for (const e of entries) {
       if (!e.isDirectory() || SKIP_DIRS.has(e.name)) continue;
@@ -203,13 +219,14 @@ export async function listDirs(root: string): Promise<string[]> {
 export async function resolveWorkspace(
   root: string,
   candidateDirs?: string[],
+  signal?: AbortSignal,
 ): Promise<WorkspaceSettings> {
   const abs = resolve(root);
-  const patterns = await loadWorkspacePatterns(abs);
+  const patterns = await loadWorkspacePatterns(abs, signal);
   if (patterns.length === 0) {
     return { patterns: [], members: [], explicit: false, candidateDirs: candidateDirs ?? [] };
   }
-  const dirs = candidateDirs ?? (await listDirs(abs));
+  const dirs = candidateDirs ?? (await listDirs(abs, signal));
   return { patterns, members: matchGlobDirs(patterns, dirs), explicit: true, candidateDirs: dirs };
 }
 

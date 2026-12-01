@@ -18,7 +18,7 @@ import { classifyCommand } from "./command-classifier.js";
 import { promises as fs } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type { WorkingState } from "@ar/contracts";
-import { listDirs, LOCKFILE_TO_MANAGER, resolveWorkspace } from "./workspace.js";
+import { isWorkspaceCandidateDirectory, LOCKFILE_TO_MANAGER, resolveWorkspace } from "./workspace.js";
 
 export type DiscoveredKind = "test" | "build" | "lint" | "typecheck" | "check" | "verify";
 export type DiscoverySource = "package.json" | "pyproject" | "Cargo.toml" | "Makefile" | "CI" | "AGENTS.md";
@@ -39,6 +39,8 @@ export interface CommandDiscoveryResult {
   root: string;
   discovered: DiscoveredCommand[];
   sourceFilesChecked: string[];
+  /** Directory enumeration did not visit every reachable subtree/file. */
+  traversal?: { complete: false; unreadableDirectories: number; fileLimitReached: boolean };
 }
 
 const KINDS: DiscoveredKind[] = ["test", "build", "lint", "typecheck", "check", "verify"];
@@ -64,39 +66,51 @@ function classify(cmd: string): { kind: DiscoveredKind; confidence: "high" | "me
   return { kind: result.category as DiscoveredKind, confidence: result.confidence as "high" | "medium" };
 }
 
-/** Walk a repo directory returning repo-relative file paths, skipping dep dirs. */
-async function listFiles(root: string, max = 20_000): Promise<string[]> {
-  const out: string[] = [];
-  async function walk(dir: string, rel: string): Promise<void> {
-    if (out.length >= max) return;
+/** Walk a repo directory returning repo-relative file paths. */
+async function listFiles(root: string, signal?: AbortSignal) {
+  const files: string[] = [];
+  const maxFiles = 20_000;
+  let unreadableDirectories = 0;
+  let fileLimitReached = false;
+  async function walk(rel: string): Promise<void> {
+    signal?.throwIfAborted();
     let entries;
     try {
-      entries = await fs.readdir(join(root, dir), { withFileTypes: true });
-    } catch {
+      entries = await fs.readdir(join(root, rel), { withFileTypes: true });
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (rel === "") throw err;
+      unreadableDirectories++;
       return;
     }
-    for (const e of entries) {
-      if (out.length >= max) return;
-      const subRel = rel ? `${rel}/${e.name}` : e.name;
-      const subDir = dir ? `${dir}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        if (SKIP_DIRS.has(e.name)) continue;
-        await walk(subDir, subRel);
-      } else if (e.isFile() || e.isSymbolicLink()) {
-        out.push(subRel);
+    signal?.throwIfAborted();
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      if (files.length >= maxFiles) {
+        fileLimitReached = true;
+        return;
+      }
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        await walk(child);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        files.push(child);
       }
     }
   }
-  await walk("", "");
-  return out;
+  await walk("");
+  return { files, unreadableDirectories, fileLimitReached };
 }
 
-async function readIfExists(root: string, rel: string): Promise<string | null> {
-  try {
-    return await fs.readFile(join(root, rel), "utf8");
-  } catch {
+async function readIfExists(root: string, rel: string, signal?: AbortSignal): Promise<string | null> {
+  signal?.throwIfAborted();
+  const text = await fs.readFile(join(root, rel), { encoding: "utf8", signal }).catch(() => {
+    signal?.throwIfAborted();
     return null;
-  }
+  });
+  signal?.throwIfAborted();
+  return text;
 }
 
 type PackageManager = (typeof LOCKFILE_TO_MANAGER)[number][1];
@@ -104,7 +118,7 @@ interface PackageManifest {
   scripts?: Record<string, unknown>;
   packageManager?: unknown;
 }
-interface CommandDiscoveryOptions { includeInvocations?: boolean }
+interface CommandDiscoveryOptions { includeInvocations?: boolean; signal?: AbortSignal }
 
 function parsePackageJson(text: string): PackageManifest | null {
   try {
@@ -147,18 +161,11 @@ function collectPackageScripts(
   }
 }
 
-function findPackageManifests(files: string[], memberDirs: Set<string> | null): string[] {
-  // root manifest first, then nested package.json (workspaces), honoring the
-  // declared workspace member set when the repo scopes packages explicitly.
+function findPackageManifests(files: string[]): Array<{ file: string; dir: string }> {
   const nested = files
-    .filter((f) => f.endsWith("/package.json") && !f.startsWith("node_modules") && !f.startsWith(".git"))
-    .filter((f) => {
-      if (!memberDirs) return true;
-      const dir = f.slice(0, f.length - "/package.json".length);
-      return dir === "" || memberDirs.has(dir);
-    })
+    .filter((file) => file.endsWith("/package.json") && !file.startsWith("node_modules") && !file.startsWith(".git"))
     .sort();
-  return ["package.json", ...nested];
+  return ["package.json", ...nested].map(file => ({ file, dir: dirname(file).split(sep).join("/") }));
 }
 
 function parseMakefile(text: string, file: string, cwd?: string): DiscoveredCommand[] {
@@ -315,36 +322,35 @@ export function parseCiRuns(text: string, file: string): DiscoveredCommand[] {
 async function discoverFromFiles(root: string, options: CommandDiscoveryOptions): Promise<CommandDiscoveryResult> {
   const discovered: DiscoveredCommand[] = [];
   const sourceFilesChecked: string[] = [];
-  const files = await listFiles(root);
+  const { signal } = options;
+  const { files, unreadableDirectories, fileLimitReached } = await listFiles(root, signal);
 
-  // P2-30+: monorepo workspace glob awareness — when the repo declares
-  // workspaces (pnpm-workspace.yaml / package.json#workspaces), restrict nested
-  // package boundaries to concrete member dirs.
-  const dirs = await listDirs(root);
-  const ws = await resolveWorkspace(root, dirs);
+  // The only workspace candidates command discovery can use are parents of
+  // manifests already found in this scan. Reuse them instead of walking twice.
+  const manifests = findPackageManifests(files);
+  const dirs = manifests.slice(1).map(row => row.dir).filter(isWorkspaceCandidateDirectory);
+  const ws = await resolveWorkspace(root, dirs, signal);
   const memberDirs = ws.explicit ? new Set(ws.members) : null;
-
-  const manifests = findPackageManifests(files, memberDirs);
   const invocationFiles = options.includeInvocations ? new Set(files) : undefined;
   let workspaceManager: PackageManager | null | undefined;
-  for (const rel of manifests) {
-    const text = await readIfExists(root, rel);
+  for (const { file, dir } of manifests) {
+    if (dir !== "." && memberDirs && !memberDirs.has(dir)) continue;
+    const text = await readIfExists(root, file, signal);
     if (text === null) continue;
-    sourceFilesChecked.push(rel);
+    sourceFilesChecked.push(file);
     const manifest = parsePackageJson(text);
     if (!manifest) continue;
-    const dir = dirname(rel).split(sep).join("/");
     const local = invocationFiles && packageManagerFor(manifest, dir, invocationFiles);
     if (dir === "." && ws.explicit) workspaceManager = local;
     const manager = local === undefined ? workspaceManager : local;
-    collectPackageScripts(rel, manifest, discovered, manager ? { command: manager, cwd: resolve(root, dir) } : undefined);
+    collectPackageScripts(file, manifest, discovered, manager ? { command: manager, cwd: resolve(root, dir) } : undefined);
   }
 
   const top = ["pyproject.toml", "Cargo.toml", "Makefile", "AGENTS.md", "CLAUDE.md"];
   for (const c of top) {
     if (!files.includes(c)) continue;
     sourceFilesChecked.push(c);
-    const text = await readIfExists(root, c);
+    const text = await readIfExists(root, c, signal);
     if (text === null) continue;
     if (c === "pyproject.toml") {
       if (/\[tool\.poetry\]/m.test(text)) {
@@ -373,11 +379,12 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     .slice(0, 5);
   for (const rel of ciFiles) {
     sourceFilesChecked.push(rel);
-    const text = await readIfExists(root, rel);
+    const text = await readIfExists(root, rel, signal);
     if (text === null) continue;
     for (const d of parseCiRuns(text, rel)) discovered.push(d);
   }
 
+  signal?.throwIfAborted();
   discovered.sort(compareDiscovered);
   // Root main entrypoints must survive the bound even when a repository has
   // more than 60 workspace or variant commands. The reserved set has at most
@@ -387,7 +394,12 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     if (retained.size >= MAX_DISCOVERED) break;
     retained.add(command);
   }
-  return { root: resolve(root), discovered: [...retained].sort(compareDiscovered), sourceFilesChecked };
+  return {
+    root: resolve(root),
+    discovered: [...retained].sort(compareDiscovered),
+    sourceFilesChecked,
+    ...(unreadableDirectories || fileLimitReached ? { traversal: { complete: false, unreadableDirectories, fileLimitReached } } : {}),
+  };
 }
 
 function confidenceRank(d: DiscoveredCommand): number {

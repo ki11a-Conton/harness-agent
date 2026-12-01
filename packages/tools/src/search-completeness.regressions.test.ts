@@ -8,13 +8,14 @@ import { ToolRegistry } from "./registry.js";
 import { ToolOrchestrator } from "./orchestrator.js";
 import { repoTree } from "./navigate.js";
 import { repoTreeTool } from "./tools/navigation-tools.js";
+import { discoverCommandsTool } from "./tools/discover-commands-tool.js";
 import { searchFilesTool } from "./tools/search-files.js";
 
 let root: string;
 beforeEach(async () => { root = await fs.mkdtemp(join(tmpdir(), "ar-search-completeness-")); });
 afterEach(async () => { vi.restoreAllMocks(); syncBuiltinESMExports(); await fs.rm(root, { recursive: true, force: true }); });
 function setup(signal = new AbortController().signal, allow = true) {
-  const registry = new ToolRegistry(); registry.register(repoTreeTool); registry.register(searchFilesTool);
+  const registry = new ToolRegistry(); registry.register(repoTreeTool); registry.register(searchFilesTool); registry.register(discoverCommandsTool);
   const orch = new ToolOrchestrator({ registry, workspaceRoot: root });
   const context: ToolExecutionContext = {
     cwd: root, sessionId: newSessionId(), turnId: newTurnId(), agentId: newAgentId(), signal,
@@ -156,5 +157,94 @@ describe("search_files model-visible completeness", () => {
     const ac = new AbortController(); ac.abort();
     expect((await setup(ac.signal)(name, args)).status).toBe("cancelled");
     expect(reads).not.toHaveBeenCalled();
+  });
+});
+
+describe("discover_commands traversal", () => {
+  it("scans each directory once and retains only declared workspace packages", async () => {
+    for (const dir of ["packages/app", "packages/.venv/stub", "other"]) {
+      await fs.mkdir(join(root, dir), { recursive: true });
+      await fs.writeFile(join(root, dir, "package.json"), JSON.stringify({ scripts: { test: "node test.cjs" } }));
+    }
+    await fs.writeFile(join(root, "package.json"), JSON.stringify({ packageManager: "npm@10.0.0", workspaces: ["packages/**"] }));
+    const reads = vi.spyOn(fs, "readdir");
+    const result = await setup()("discover_commands", { includeInvocations: true });
+    expect(result.status).toBe("success");
+    expect(result.output).toMatchObject({ discovered: [{ file: "packages/app/package.json", invocation: { command: "npm" } }] });
+    const seen = reads.mock.calls.map(([dir]) => String(dir));
+    expect(seen).toHaveLength(6);
+    expect(new Set(seen).size).toBe(seen.length);
+  });
+
+  it.each([false, true])("stops without evidence after cancellation inside a directory read (read failed=%s)", async fail => {
+    await fs.mkdir(join(root, "src"));
+    await fs.writeFile(join(root, "package.json"), JSON.stringify({ scripts: { test: "node check.cjs" } }));
+    const controller = new AbortController();
+    const actual = fs.readdir.bind(fs);
+    const reads = vi.spyOn(fs, "readdir").mockImplementationOnce((async (...args: Parameters<typeof fs.readdir>) => {
+      controller.abort();
+      if (fail) throw Object.assign(new Error("interrupted"), { code: "EACCES" });
+      return actual(...args);
+    }) as typeof fs.readdir);
+    const manifests = vi.spyOn(fs, "readFile");
+    const result = await setup(controller.signal)("discover_commands", {});
+    expect(result.status).toBe("cancelled");
+    expect(result.output).toBeUndefined();
+    expect(result.evidence).toBeUndefined();
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(manifests).not.toHaveBeenCalled();
+  });
+
+  it("stops reading manifests when cancelled during metadata loading", async () => {
+    await fs.writeFile(join(root, "package.json"), JSON.stringify({ scripts: { test: "node check.cjs" } }));
+    const controller = new AbortController();
+    const actual = fs.readFile.bind(fs);
+    const reads = vi.spyOn(fs, "readFile").mockImplementationOnce((async (...args: Parameters<typeof fs.readFile>) => {
+      controller.abort();
+      return actual(...args);
+    }) as typeof fs.readFile);
+    const result = await setup(controller.signal)("discover_commands", {});
+    expect(result.status).toBe("cancelled");
+    expect(result.evidence).toBeUndefined();
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("distinguishes an unavailable root from a readable empty scope", async () => {
+    const invoke = setup();
+    const missing = await invoke("discover_commands", { path: "missing" });
+    expect(missing.status).toBe("failed");
+    expect(missing.evidence).toBeUndefined();
+    const empty = await invoke("discover_commands", {});
+    expect(empty.status).toBe("success");
+    expect(empty.output).toMatchObject({ discovered: [], summary: {} });
+  });
+
+  it("reports the file ceiling alongside discoveries from the root manifest", async () => {
+    await fs.writeFile(join(root, "package.json"), JSON.stringify({ scripts: { test: "node check.cjs" } }));
+    const [manifest] = await fs.readdir(root, { withFileTypes: true });
+    // Simulate a large directory listing without provisioning 20k fixture files.
+    vi.spyOn(fs, "readdir").mockResolvedValueOnce(Array(20_001).fill(manifest));
+    const result = await setup()("discover_commands", {});
+    expect(result.status).toBe("success");
+    expect(result.output).toMatchObject({
+      summary: { test: "node check.cjs" },
+      traversal: { complete: false, unreadableDirectories: 0, fileLimitReached: true },
+    });
+  });
+
+  it("retains readable discoveries and reports omitted directories", async () => {
+    await fs.mkdir(join(root, "blocked"));
+    await fs.writeFile(join(root, "package.json"), JSON.stringify({ scripts: { test: "node check.cjs" } }));
+    const actual = fs.readdir.bind(fs);
+    vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      if (String(args[0]) === join(root, "blocked")) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      return actual(...args);
+    }) as typeof fs.readdir);
+    const result = await setup()("discover_commands", {});
+    expect(result.status).toBe("success");
+    expect(result.output).toMatchObject({
+      summary: { test: "node check.cjs" },
+      traversal: { complete: false, unreadableDirectories: 1, fileLimitReached: false },
+    });
   });
 });

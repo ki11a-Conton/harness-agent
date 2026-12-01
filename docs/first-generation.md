@@ -67,7 +67,7 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 
 已知源码目录时，可用 `{"pattern":"createSession","path":"apps/cli","fileGlob":"src/**/*.ts"}` 搜索该包的 `src` 目录及其子目录。返回的文件路径相对于工作区，可以直接传给 `read_file`。单独使用 `*.ts` 会匹配选定目录内任意深度的 TypeScript 文件。路径过滤参考了 [OpenCode](https://github.com/anomalyco/opencode/blob/f3b5e9fa0ae7fac2c5516ccb3481ecc3b3d15831/packages/core/src/ripgrep.ts#L253) 和 [Cline](https://github.com/cline/cline/blob/0e7e0099cdcf5349bebc2cf86b9b5fd64650b736/src/services/ripgrep/index.ts#L109) 的搜索实现。
 
-用 `discover_commands` 的 `includeInvocations: true` 查找包级测试、构建或类型检查。对能从 `packageManager`、锁文件或已声明的工作区确定包管理器的脚本，结果包含可传给 `exec` 的 `invocation`，其中带有包目录 `cwd` 及拆开的命令和参数。通过包管理器运行脚本可以保留适用的生命周期钩子和工具路径。独立扫描子目录时，会使用扫描范围内的包管理器信息。
+用 `discover_commands` 的 `includeInvocations: true` 查找包级测试、构建或类型检查。对能从 `packageManager`、锁文件或已声明的工作区确定包管理器的脚本，结果包含可传给 `exec` 的 `invocation`，其中带有包目录 `cwd` 及拆开的命令和参数。通过包管理器运行脚本可以保留适用的生命周期钩子和工具路径。独立扫描子目录时，会使用扫描范围内的包管理器信息。目录不可读或枚举达到文件上限时，结果会保留已找到的命令，并用 `traversal.complete: false` 说明目录枚举未完成。指定的搜索根目录不可用时，工具会报告失败。
 
 配置了任务验收且未给出检查命令时，Harness 会在能确定包管理器时通过它运行工作区根包脚本，保留生命周期钩子。Makefile 验收会执行完整目标及其依赖。自动验收会跳过依赖子包目录的脚本。用 `discover_commands` 可以获取这类脚本的对应工作目录。
 
