@@ -193,3 +193,69 @@ it.each([
   expect(writes.count).toBe(1);
   expect(await readFile(f.path, "utf8")).toBe(expected);
 });
+
+it("commits repeated anchors on their selected starting lines in one authorized batch", async () => {
+  const before = "\ufeffhead\r\n  return 1;\r\n  return 1;\n  return 1;\r\n";
+  const expected = "\ufeffhead\r\n  return 10;\r\n  return 1;\n  return 30;\r\n";
+  const f = await fixture(before);
+  const registry = new ToolRegistry();
+  registry.register(editFileTool);
+  const orch = new ToolOrchestrator({ registry, workspaceRoot: f.root });
+  const r = await orch.execute({
+    id: newToolCallId(), sessionId: f.context.sessionId, turnId: f.context.turnId, agentId: f.context.agentId,
+    call: { id: newToolCallId(), name: "edit_file", args: {
+      path: f.path, expectedSha256: f.expectedSha256, edits: [
+        { oldText: "return 1;", newText: "return 30;", startLine: 4 },
+        { oldText: "return 1;", newText: "return 10;", startLine: 2 },
+      ],
+    } },
+  }, f.context);
+  expect(r.status).toBe("success");
+  expect(r.output).toMatchObject({ replacements: 2, sha256: hash(expected) });
+  expect(await readFile(f.path)).toEqual(Buffer.from(expected));
+  expect(writes.count).toBe(1);
+});
+
+it("checks a multiline anchor's first line and renders its replacement with local EOL", () => {
+  const source = "A\r\nB\r\nA\nB\n";
+  const result = applyBatchReplace(source, [{ oldText: "A\nB", newText: "one\ntwo", startLine: 3 }]);
+  expect(result).toMatchObject({ ok: true, content: "A\r\nB\r\none\ntwo\n", count: 1 });
+});
+
+it.each([
+  { label: "ambiguous on the selected line", source: "a b\na a\n", job: { oldText: "a", newText: "X", startLine: 2 }, reason: "ambiguous at line 2, column 1 and line 2, column 3" },
+  { label: "unique anchor only on another line", source: "a\nb\n", job: { oldText: "a", newText: "X", startLine: 2 }, reason: "on line 2" },
+  { label: "beyond EOF", source: "a\nb", job: { oldText: "a", newText: "X", startLine: Number.MAX_SAFE_INTEGER }, reason: "outside the original snapshot" },
+])("keeps the whole batch unchanged for $label", async ({ source, job, reason }) => {
+  const f = await fixture(source);
+  const r = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, edits: [job] }, f.context);
+  expect(r.status).toBe("failed");
+  expect(r.error?.message).toContain(reason);
+  expect(await readFile(f.path, "utf8")).toBe(source);
+  expect(writes.count).toBe(0);
+});
+
+it("keeps overlap checks after starting lines disambiguate the matches", () => {
+  const result = applyBatchReplace("x\ny\nx\ny\n", [
+    { oldText: "x\ny", newText: "X", startLine: 3 }, { oldText: "y", newText: "Y", startLine: 4 },
+  ]);
+  expect(result).toMatchObject({ ok: false, error: expect.stringContaining("overlap"), content: "x\ny\nx\ny\n" });
+});
+
+it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("rejects an invalid batch startLine %d", startLine => {
+  const edits = [{ oldText: "a", newText: "b", startLine }];
+  expect(editFileTool.inputSchema.safeParse({ path: "x", edits }).success).toBe(false);
+  expect(applyBatchReplace("a", edits)).toMatchObject({ ok: false, content: "a" });
+});
+
+it("never uses line selection to bypass the original file hash", async () => {
+  const f = await fixture("repeat\nrepeat\n");
+  await writeFile(f.path, "inserted\nrepeat\nrepeat\n");
+  const result = await editFileTool.execute({
+    path: f.path, expectedSha256: f.expectedSha256, edits: [{ oldText: "repeat", newText: "changed", startLine: 2 }],
+  }, f.context);
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toMatch(/stale|version/i);
+  expect(writes.count).toBe(0);
+  expect(await readFile(f.path, "utf8")).toBe("inserted\nrepeat\nrepeat\n");
+});

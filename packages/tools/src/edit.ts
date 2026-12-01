@@ -74,9 +74,9 @@ function lfView(content: string): { text: string; originalOffset: (index: number
 /** Locate the first two candidate starts for an actionable error. Offsets are
  * in the LF view without the BOM. Columns use 1-based UTF-16 code units, as
  * grep_search does. Only scan line boundaries when reporting a conflict. */
-function duplicateAnchor(text: string, anchor: string, first: number, bomLength: number): string | undefined {
+function duplicateAnchor(text: string, anchor: string, first: number, bomLength: number, lastStart = Infinity): string | undefined {
   const second = text.indexOf(anchor, first + 1);
-  if (second < 0) return;
+  if (second < 0 || second > lastStart) return;
   let line = 1, lineStart = 0;
   let newline = text.indexOf("\n");
   function location(offset: number): string {
@@ -210,9 +210,30 @@ export function applyReplace(
   return { ok: true, content: chunks.join(""), count, matched };
 }
 
-/** A group of unique, disjoint anchors in ONE original file snapshot. */
-export interface TextEdit { oldText: string; newText: string }
+/** A replacement anchored in the original file snapshot. */
+export interface TextEdit {
+  oldText: string;
+  newText: string;
+  /** If set, the exact anchor must start on this 1-based source line. */
+  startLine?: number;
+}
 export const MAX_BATCH_EDITS = 64;
+
+/** Locate only the requested lines in a single forward scan. */
+function selectedLineOffsets(text: string, lines: Set<number>): Map<number, number> {
+  const offsets = new Map<number, number>();
+  let line = 1, offset = 0;
+  for (const target of [...lines].sort((a, b) => a - b)) {
+    while (line < target) {
+      const end = text.indexOf("\n", offset);
+      if (end < 0) return offsets;
+      offset = end + 1;
+      line++;
+    }
+    offsets.set(target, offset);
+  }
+  return offsets;
+}
 
 /** Snapshot matching and overlap rejection adapted from pi's
  * applyEditsToNormalizedContent (Copyright 2025 Mario Zechner, MIT).
@@ -224,24 +245,48 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
   if (!Array.isArray(edits) || edits.length === 0 || edits.length > MAX_BATCH_EDITS) {
     return fail(`edits must contain 1..${MAX_BATCH_EDITS} replacements`);
   }
-  const bom = content.startsWith("\ufeff") ? "\ufeff" : "";
-  const body = content.slice(bom.length);
-  const view = lfView(body);
-  const planned: { start: number; end: number; text: string; editIndex: number }[] = [];
+  const lines = new Set<number>();
   for (const [editIndex, edit] of edits.entries()) {
     if (!edit || typeof edit.oldText !== "string" || typeof edit.newText !== "string" || !edit.oldText.length) {
       return fail(`edits[${editIndex}] requires nonempty oldText and string newText`);
     }
+    if (edit.startLine !== undefined) {
+      if (!Number.isSafeInteger(edit.startLine) || edit.startLine < 1) {
+        return fail(`edits[${editIndex}].startLine must be a positive safe integer`);
+      }
+      lines.add(edit.startLine);
+    }
+  }
+  const bom = content.startsWith("\ufeff") ? "\ufeff" : "";
+  const body = content.slice(bom.length);
+  const view = lfView(body);
+  const offsets = selectedLineOffsets(view.text, lines);
+  const planned: { start: number; end: number; text: string; editIndex: number }[] = [];
+  for (const [editIndex, edit] of edits.entries()) {
     const includesBom = bom.length > 0 && edit.oldText.startsWith(bom);
     const anchor = edit.oldText.slice(includesBom ? bom.length : 0).replace(/\r\n/g, "\n");
     if (!anchor) return fail(`edits[${editIndex}] has an empty anchor after BOM removal`);
-    const first = view.text.indexOf(anchor);
-    if (first < 0 || (includesBom && first !== 0)) {
+    let firstOffset = 0;
+    let lastStart = Infinity;
+    if (edit.startLine !== undefined) {
+      const offset = offsets.get(edit.startLine);
+      if (offset === undefined || offset === view.text.length) {
+        return fail(`edits[${editIndex}].startLine ${edit.startLine} is outside the original snapshot`);
+      }
+      firstOffset = offset;
+      const nextNewline = view.text.indexOf("\n", offset);
+      lastStart = nextNewline === -1 ? view.text.length : nextNewline;
+    }
+    const first = view.text.indexOf(anchor, firstOffset);
+    if (first < 0 || first > lastStart || (includesBom && first !== 0)) {
+      if (edit.startLine !== undefined) {
+        return fail(`edits[${editIndex}] anchor not found on line ${edit.startLine} in the original snapshot`);
+      }
       return { ...fail(`edits[${editIndex}] anchor not found in the original snapshot`),
         reread: indentationReadWindow(view.text, anchor, includesBom) };
     }
     if (!includesBom) {
-      const error = duplicateAnchor(view.text, anchor, first, bom.length);
+      const error = duplicateAnchor(view.text, anchor, first, bom.length, lastStart);
       if (error) return fail(`edits[${editIndex}] ${error}`);
     }
     const start = view.originalOffset(first), end = view.originalOffset(first + anchor.length);

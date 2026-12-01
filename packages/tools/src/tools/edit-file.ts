@@ -10,7 +10,7 @@ import {
 
 export interface EditFileInput {
   path: string;
-  /** Batch mode: unique disjoint anchors in one original snapshot; requires expectedSha256. */
+  /** Batch mode: disjoint anchors in one original snapshot; requires expectedSha256. */
   edits?: readonly TextEdit[];
   /** Text-anchor mode: the substring to replace. Omit in line-range mode. */
   oldText?: string;
@@ -47,7 +47,11 @@ export interface EditFileOutput {
 
 const fileSchema = z.object({
   path: z.string().min(1),
-  edits: z.array(z.object({ oldText: z.string().min(1), newText: z.string() })).min(1).max(MAX_BATCH_EDITS).optional(),
+  edits: z.array(z.object({
+    oldText: z.string().min(1),
+    newText: z.string(),
+    startLine: z.number().int().positive().optional().describe("Only accept an exact anchor starting on this 1-based line of the original file. The anchor must be unique on that line."),
+  })).min(1).max(MAX_BATCH_EDITS).optional(),
   oldText: z.string().optional(),
   newText: z.string().optional(),
   replaceAll: z.boolean().optional(),
@@ -74,7 +78,7 @@ const fileSchema = z.object({
 export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
   name: "edit_file",
   description:
-    "Edit a UTF-8 file by anchor, line range, or edits:[{oldText,newText},...]. Batch mode requires expectedSha256 from versioned read_file or the last successful edit; matches every unique, nonoverlapping anchor against the SAME original snapshot, validates all before a single write, and cannot mix legacy selection/range fields. Keep oldText small but unique; merge overlapping edits. On stale/missing/ambiguous anchors reread and recalculate. Identical final content fails without writing. Existing first/occurrence/all and strict range APIs remain available. Returns a bounded diff preview and sha256 of the written version; a later edit still checks that version.",
+    "Edit a UTF-8 file by anchor, line range, or edits:[{oldText,newText},...]. Batch mode requires expectedSha256 from versioned read_file or the last successful edit; matches nonoverlapping exact anchors against the SAME original snapshot, validates all before a single write, and cannot mix legacy selection/range fields. For repeated anchors, add startLine to the edit to require one unique start on that original line; merge overlapping edits. On stale/missing/ambiguous anchors reread and recalculate. Identical final content fails without writing. Existing first/occurrence/all and strict range APIs remain available. Returns a bounded diff preview and sha256 of the written version; a later edit still checks that version.",
   inputSchema: fileSchema,
   risk: "side_effect",
   metadata: {
@@ -97,8 +101,9 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
       const isRange = input.lineStart !== undefined || input.lineEnd !== undefined || input.replacement !== undefined;
       if (isBatch) {
         if (!Array.isArray(input.edits) || !input.edits.length || input.edits.length > MAX_BATCH_EDITS
-          || input.edits.some(edit => !edit || typeof edit.oldText !== "string" || !edit.oldText.length || typeof edit.newText !== "string")) {
-          return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", `batch edits require 1..${MAX_BATCH_EDITS} nonempty oldText/string newText pairs; no writes made`) };
+          || input.edits.some(edit => !edit || typeof edit.oldText !== "string" || !edit.oldText.length || typeof edit.newText !== "string"
+            || (edit.startLine !== undefined && (!Number.isSafeInteger(edit.startLine) || edit.startLine < 1)))) {
+          return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", `batch edits require 1..${MAX_BATCH_EDITS} nonempty oldText/string newText pairs and optional positive integer startLine values; no writes made`) };
         }
         if (input.expectedSha256 === undefined) {
           return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "batch edits require expectedSha256; read_file with versioned=true and recalculate; no writes made") };
