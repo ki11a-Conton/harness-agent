@@ -156,6 +156,7 @@ function main() {
     'durable terminal outcome serializes competing controller finishes and preserves the winning result');
   required.push(
     'edits eight million short lines and returns a bounded receipt inside a 64MiB Node heap',
+    'edits four million CRLF lines and returns a bounded receipt inside a 64MiB Node heap',
     'a diff preparation failure leaves the real file untouched',
     'the returned version does not authorize overwriting a later external change',
     'a coding turn recovers from no-op feedback and chains actual edit versions with one read',

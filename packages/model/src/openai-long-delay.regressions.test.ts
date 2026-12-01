@@ -27,7 +27,10 @@ async function withRateLimitServer(header: string | undefined, config: Record<st
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("fixture not listening");
   try {
-    const events = await collect(client({ baseUrl: `http://127.0.0.1:${address.port}/v1`, ...config }));
+    // Allow native fetch to initialize and reach the real socket under CI load.
+    // The timeout must then interrupt the long provider backoff.
+    const events = await collect(client({ requestTimeoutMs: 1500, baseUrl: `http://127.0.0.1:${address.port}/v1`, ...config }));
+    expect(events.some(event => event.type === "retry")).toBe(true);
     verify(events, requests);
   } finally {
     server.closeAllConnections();

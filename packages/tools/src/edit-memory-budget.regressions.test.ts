@@ -27,7 +27,7 @@ it("edits an 8MiB ordinary source file in an isolated 128MiB Node heap", async (
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-it.each(["\n", "\r\n"])("edits a dense file with %j separators and returns a bounded receipt inside a 64MiB Node heap", async eol => {
+async function checkDenseEdit(eol: string) {
   const root = await fs.mkdtemp(join(tmpdir(), "ar-edit-short-lines-"));
   const target = join(root, "generated.txt"); const original = "MARKER=1;" + eol.repeat(8_000_000 / eol.length);
   try {
@@ -46,7 +46,10 @@ it.each(["\n", "\r\n"])("edits a dense file with %j separators and returns a bou
     expect(JSON.parse(child.stdout)).toMatchObject({ status: "success", replacements: 1, diff: ["- MARKER=1;" + eol.slice(0, -1), "+ MARKER=2;" + eol.slice(0, -1)] });
     expect(child.stderr).toBe(""); expect(await fs.readFile(target, "utf8")).toBe(original.replace("MARKER=1", "MARKER=2"));
   } finally { await fs.rm(root, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 8 : 0, retryDelay: 50 }); }
-});
+}
+
+it("edits eight million short lines and returns a bounded receipt inside a 64MiB Node heap", () => checkDenseEdit("\n"));
+it("edits four million CRLF lines and returns a bounded receipt inside a 64MiB Node heap", () => checkDenseEdit("\r\n"));
 
 it.each(["line range", "last occurrence", "replace all"] as const)("edits a dense generated file by %s inside a 64 MiB Node heap", async mode => {
   const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "ar-edit-offsets-")));
