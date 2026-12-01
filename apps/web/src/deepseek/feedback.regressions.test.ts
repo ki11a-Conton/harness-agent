@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { ModelProvider, ModelRequest, SessionId } from "@ar/contracts";
 import { createHarness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
@@ -29,13 +29,16 @@ async function setup() {
   const call = (endpoint: string, args: Record<string, unknown>) => service.call(endpoint,
     endpoint.startsWith("messageFeedback/") || endpoint.startsWith("sessionFeedback/") ? { request: args } : args, signal) as Promise<any>;
   async function prompt(sessionId = id, requestId = "first") {
+    const previousId = (await harness.store.listTurns(sessionId)).at(-1)?.id;
     await call("session/prompt", { request: { sessionId, requestId, mode: "queue", content: [{ type: "text", text: "Reply to this coding task" }] } });
-    const deadline = Date.now() + 10000;
-    while ((await harness.store.listTurns(sessionId)).at(-1)?.status !== "completed") {
-      if (Date.now() > deadline) throw new Error("Actual Harness turn did not complete");
-      await new Promise(done => setTimeout(done, 5));
-    }
-    return (await harness.store.listMessages(sessionId)).findLast(message => message.role === "assistant")!.id;
+    const turn = await vi.waitFor(async () => {
+      const latest = (await harness.store.listTurns(sessionId)).at(-1);
+      if (latest?.status !== "completed" || latest.id === previousId) {
+        throw new Error(`Actual Harness turn for ${requestId} did not complete`);
+      }
+      return latest;
+    }, { timeout: 10000, interval: 5 });
+    return (await harness.store.listMessagesByTurn(sessionId, turn.id)).findLast(message => message.role === "assistant")!.id;
   }
   return { cwd, dataDir, harness, host, service, call, prompt, id, requests, signal };
 }

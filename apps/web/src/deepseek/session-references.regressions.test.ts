@@ -28,12 +28,12 @@ async function setup() {
   const call = (endpoint: string, args: Record<string, unknown>) => service.call(endpoint, args, signal) as Promise<any>;
   const create = async () => (await call("session/create", { request: {} })).sessionId as SessionId;
   async function prompt(id: SessionId, text: string, requestId = "once") {
+    const previousId = (await harness.store.listTurns(id)).at(-1)?.id;
     await call("session/prompt", { request: { sessionId: id, requestId, mode: "queue", content: [{ type: "text", text }] } });
-    const deadline = Date.now() + 10000;
-    while ((await harness.store.listTurns(id)).at(-1)?.status !== "completed") {
-      if (Date.now() > deadline) throw Error("Actual referenced turn did not finish");
-      await new Promise(done => setTimeout(done, 5));
-    }
+    await expect.poll(async () => {
+      const latest = (await harness.store.listTurns(id)).at(-1);
+      return latest?.id === previousId ? undefined : latest?.status;
+    }, { timeout: 10000, interval: 5 }).toBe("completed");
   }
   return { harness, host, service, requests, signal, call, create, prompt };
 }
