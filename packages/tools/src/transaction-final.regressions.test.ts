@@ -56,3 +56,73 @@ it("metadata I/O failure is propagated, rather than classified as an absent file
   const txn = new WorkspaceChangeTransaction({ root: workspace }); await expect(txn.snapshot([{ path: "a.txt", content: "new" }])).rejects.toThrow();
   expect(txn.entries()).toEqual([]);
 });
+
+it("applies the last intent for a restaged path and restores its first snapshot", async () => {
+  const { workspace } = await fixture();
+  const path = join(workspace, "item.txt");
+  await fs.writeFile(path, "original");
+  const transaction = new WorkspaceChangeTransaction({ root: workspace });
+  await transaction.snapshot([{ path: "item.txt" }]);
+  await fs.writeFile(path, "intermediate");
+  await transaction.snapshot([{ path: "./item.txt", content: "final" }]);
+  await transaction.commit();
+  expect(await fs.readFile(path, "utf8")).toBe("final");
+  await transaction.rollback();
+  expect(await fs.readFile(path, "utf8")).toBe("original");
+});
+
+it.each(["commit", "rollback"] as const)("orders pending snapshots before %s on the same transaction", async finish => {
+  const { workspace } = await fixture();
+  const transaction = new WorkspaceChangeTransaction({ root: workspace });
+  const completed: string[] = [];
+  const stage = transaction.snapshot([{ path: "pending.txt", content: "ready" }]).then(() => completed.push("snapshot"));
+  const closing = transaction[finish]().then(() => completed.push(finish));
+  await Promise.all([stage, closing]);
+  expect(completed).toEqual(["snapshot", finish]);
+  expect(transaction.entries()).toHaveLength(1);
+  const path = join(workspace, "pending.txt");
+  if (finish === "commit") expect(await fs.readFile(path, "utf8")).toBe("ready");
+  else await expect(fs.stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("an inspected entry cannot change the authoritative rollback bytes", async () => {
+  const { workspace } = await fixture();
+  const path = join(workspace, "item.txt");
+  await fs.writeFile(path, "original");
+  const transaction = new WorkspaceChangeTransaction({ root: workspace });
+  await transaction.snapshot([{ path, content: "after" }]);
+  const before = transaction.entries()[0]!.before;
+  if (before.exists) before.content = "modified inspection";
+  await transaction.commit();
+  await transaction.rollback();
+  expect(await fs.readFile(path, "utf8")).toBe("original");
+});
+
+it.each([
+  ["ascii", "café"], ["latin1", "汉字"], ["hex", "61zz"], ["hex", "612"],
+  ["base64", "YW!Jj"], ["base64url", "abcde"],
+] as const)("refuses a lossy %s intent before staging or changing any file", async (encoding, content) => {
+  const { workspace } = await fixture();
+  const path = join(workspace, "target");
+  await fs.writeFile(path, "original");
+  const transaction = new WorkspaceChangeTransaction({ root: workspace, encoding });
+  await expect(transaction.snapshot([{ path, content }])).rejects.toThrow(/encod/i);
+  expect(transaction.entries()).toEqual([]);
+  expect(await fs.readFile(path, "utf8")).toBe("original");
+});
+
+it.each([
+  ["hex", "Ff00"], ["base64", " /wA=\n"], ["base64url", "_wA"], ["latin1", "café"],
+] as const)("commits and rolls back valid %s content with an exact byte count", async (encoding, content) => {
+  const { workspace } = await fixture();
+  const path = join(workspace, "target");
+  await fs.writeFile(path, Buffer.from([0, 1, 2]));
+  const transaction = new WorkspaceChangeTransaction({ root: workspace, encoding });
+  await transaction.snapshot([{ path, content }]);
+  const expected = Buffer.from(content, encoding);
+  expect(transaction.entries()[0]!.after).toMatchObject({ bytes: expected.length });
+  await transaction.commit();
+  expect(await fs.readFile(path)).toEqual(expected);
+  await transaction.rollback();
+  expect(await fs.readFile(path)).toEqual(Buffer.from([0, 1, 2]));
+});

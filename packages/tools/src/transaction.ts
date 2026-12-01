@@ -107,12 +107,39 @@ export class TransactionApplyError extends Error {
   }
 }
 
+/** Node's encoders accept truncated hex/base64 and narrow non-ASCII code
+ * units silently. The staged size and intended content must describe the
+ * bytes that writeFile will commit. */
+function encodedSize(content: string, encoding: BufferEncoding): number {
+  if (encoding === "utf8" || encoding === "utf-8") {
+    assertWritableUtf8(content);
+    return Buffer.byteLength(content);
+  }
+  const invalid = () => new Error(`transaction cannot losslessly encode the staged content as ${encoding}`);
+  if (encoding === "hex") {
+    if (content.length % 2 !== 0 || /[^0-9a-f]/i.test(content)) throw invalid();
+    return content.length / 2;
+  }
+  if (encoding === "base64" || encoding === "base64url") {
+    const compact = content.replace(/[ \t\r\n\f\v]/g, "");
+    if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(compact)) throw invalid();
+    const padding = compact.indexOf("=");
+    const symbols = padding < 0 ? compact.length : padding;
+    if (symbols % 4 === 1 || (padding >= 0 && compact.length % 4 !== 0)) throw invalid();
+    return Math.floor(symbols * 3 / 4);
+  }
+  const bytes = Buffer.from(content, encoding);
+  if (bytes.toString(encoding) !== content) throw invalid();
+  return bytes.length;
+}
+
 export class WorkspaceChangeTransaction {
   private readonly root: string;
   private readonly rootLabel: string;
   private readonly encoding: BufferEncoding;
   private readonly canonicalRoot: string;
-  private changes: StagedChange[] = [];
+  private readonly changes: StagedChange[] = [];
+  private pending: Promise<void> = Promise.resolve();
   private _state: TransactionState = "open";
 
   constructor(opts: WorkspaceChangeTransactionOptions) {
@@ -131,7 +158,16 @@ export class WorkspaceChangeTransaction {
   }
 
   entries(): readonly StagedChange[] {
-    return this.changes;
+    return this.changes.map(change => ({ ...change, before: { ...change.before }, after: { ...change.after } }));
+  }
+
+  // Serialize lifecycle calls before choosing path locks. Otherwise a commit
+  // can choose an empty or incomplete lock set while a snapshot is in flight.
+  private inOrder<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.pending.then(operation);
+    // A failed operation still releases the next caller.
+    this.pending = next.then(() => undefined, () => undefined);
+    return next;
   }
 
   /** Resolve a maybe-relative path against root and verify containment. */
@@ -199,16 +235,17 @@ export class WorkspaceChangeTransaction {
    * Throws if staging after the transaction was committed / rolled back.
    */
   async snapshot(plans: readonly ChangePlan[]): Promise<this> {
+    const captured = plans.map(plan => ({ ...plan }));
+    return this.inOrder(() => this.stage(captured));
+  }
+
+  private async stage(plans: readonly ChangePlan[]): Promise<this> {
     this.assertOpen();
     return withFileLocks(plans.map((plan) => this.resolveInside(plan.path)), undefined, async () => {
-      this.assertOpen();
-      // Reject an unencodable batch before staging any entry or committing bytes.
-      if (this.encoding === "utf8" || this.encoding === "utf-8") {
-        for (const plan of plans) if (plan.content !== undefined) assertWritableUtf8(plan.content);
-      }
       const staged: StagedChange[] = [];
       for (const plan of plans) {
         const abs = this.resolveInside(plan.path);
+        const bytes = plan.content === undefined ? 0 : encodedSize(plan.content, this.encoding);
         const before = await this.readSnapshot(abs);
         const kind: ChangeKind =
           !before.exists && plan.content !== undefined
@@ -221,7 +258,7 @@ export class WorkspaceChangeTransaction {
         const after: FileSnapshot =
           plan.content === undefined
             ? { exists: false }
-            : { exists: true, content: plan.content, bytes: Buffer.byteLength(plan.content, this.encoding), ...(before.exists ? { mode: before.mode } : {}) };
+            : { exists: true, content: plan.content, bytes, ...(before.exists ? { mode: before.mode } : {}) };
         // Deletes that target a path which does not exist are no-ops; still record
         // them so rollback remains consistent (it restores "absent" → nothing).
         staged.push({ path: plan.path, absolutePath: abs, kind, before, after });
@@ -233,30 +270,39 @@ export class WorkspaceChangeTransaction {
 
   /**
    * Apply every staged change. All-or-nothing: files are written via a temp
-   * file + atomic rename; deletes happen only after all writes succeed. If any
-   * operation fails, already-applied changes are rolled back and a
+   * file + atomic rename. Deletes follow independent writes and precede later
+   * writes to the same path. On failure, applied changes are rolled back and a
    * TransactionApplyError (carrying the applied set) is thrown.
    */
   async commit(): Promise<TransactionCommitResult> {
+    return this.inOrder(() => this.applyChanges());
+  }
+
+  private async applyChanges(): Promise<TransactionCommitResult> {
     this.assertOpen();
     // Keep the intended-after / authoritative-before contract: acquiring the
     // cooperative locks does not make the snapshot an implicit CAS condition.
     return withFileLocks(this.changes.map((change) => change.absolutePath), undefined, async () => {
-      this.assertOpen();
-      const applied: string[] = [];
+      const applied: StagedChange[] = [];
       try {
-        // 1. Write/overwrite/create all non-delete changes first.
-        for (const c of this.changes) {
-          if (!c.after.exists) continue;
-          await this.writeAtomic(c.absolutePath, c.after.content, c.after.mode);
-          applied.push(c.absolutePath);
+        // Defer deletes until independent writes succeed. A later write to a
+        // potentially equivalent name must follow its delete. Folding here
+        // affects order only: each operation still uses its actual path.
+        const deletedPaths = new Set<string>();
+        const writes: StagedChange[] = [], deferred: StagedChange[] = [];
+        for (const change of this.changes) {
+          const key = change.absolutePath.normalize("NFD").toLowerCase();
+          if (!change.after.exists) deletedPaths.add(key);
+          const group = deletedPaths.has(key) ? deferred : writes;
+          group.push(change);
         }
-        // 2. Apply deletes after all content is in place.
-        for (const c of this.changes) {
-          if (c.kind === "delete") {
-            await fs.rm(await this.checkedPath(c.absolutePath), { force: true });
-            applied.push(c.absolutePath);
+        for (const change of [...writes, ...deferred]) {
+          if (change.after.exists) {
+            await this.writeAtomic(change.absolutePath, change.after.content, change.after.mode);
+          } else {
+            await fs.rm(await this.checkedPath(change.absolutePath), { force: true });
           }
+          applied.push(change);
         }
       } catch (err) {
         // Best-effort: undo what we already applied, then rethrow.
@@ -264,34 +310,35 @@ export class WorkspaceChangeTransaction {
         this._state = "open";
         throw new TransactionApplyError(
           `commit failed after ${applied.length} applied file(s)${rollbackErr ? `; rollback error: ${rollbackErr}` : ""}: ${err instanceof Error ? err.message : String(err)}`,
-          applied,
+          applied.map(change => change.absolutePath),
         );
       }
       this._state = "committed";
-      return { state: this._state, applied };
+      return { state: this._state, applied: applied.map(change => change.absolutePath) };
     });
   }
 
   /** Revert every staged path to its before-state. Safe to call while open. */
   async rollback(): Promise<void> {
+    return this.inOrder(() => this.revertChanges());
+  }
+
+  private async revertChanges(): Promise<void> {
     if (this._state === "rolled_back") return;
     return withFileLocks(this.changes.map((change) => change.absolutePath), undefined, async () => {
-      if (this._state === "rolled_back") return;
-      const err = await this.tryRollbackApplied(this.changes.map((c) => c.absolutePath));
+      const err = await this.tryRollbackApplied(this.changes);
       if (err) throw err;
       this._state = "rolled_back";
     });
   }
 
-  private async tryRollbackApplied(applied: string[]): Promise<Error | null> {
+  private async tryRollbackApplied(applied: readonly StagedChange[]): Promise<Error | null> {
     let firstErr: Error | null = null;
-    for (const c of [...this.changes].reverse()) {
-      if (applied.includes(c.absolutePath)) {
-        try {
-          await this.restore(c.before, c.absolutePath);
-        } catch (e) {
-          if (!firstErr) firstErr = e instanceof Error ? e : new Error(String(e));
-        }
+    for (const change of [...applied].reverse()) {
+      try {
+        await this.restore(change.before, change.absolutePath);
+      } catch (e) {
+        if (!firstErr) firstErr = e instanceof Error ? e : new Error(String(e));
       }
     }
     return firstErr;

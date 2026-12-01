@@ -45,28 +45,35 @@ export interface ApplyResult {
 
 /** Match CRLF and LF in one view while retaining original offsets.
  * No other Unicode or punctuation normalization is performed. */
-function lfView(content: string): { text: string; originalOffset: (index: number) => number } {
-  let next = content.indexOf("\r\n");
-  // Most source files already use LF. Do not allocate two per-character
-  // arrays to edit a small anchor in a large file.
-  if (next < 0) return { text: content, originalOffset: index => index };
-  const boundaries: number[] = [];
-  do {
-    // A normalized boundary AFTER this LF includes the removed CR. The
-    // boundary before it still points at the original CR, as in the old map.
-    boundaries.push(next - boundaries.length + 1);
-    next = content.indexOf("\r\n", next + 2);
-  } while (next >= 0);
+function lfView(content: string): { text: string; nextOriginalOffset: (index: number) => number } {
+  let nextCr = content.indexOf("\r\n");
+  if (nextCr < 0) return { text: content, nextOriginalOffset: index => index };
+
+  // Drop only the CR from each pair. Join bounded groups so a dense file
+  // does not keep millions of substrings or replacement ropes alive.
+  const chunks: string[] = [], spans: string[] = [];
+  let start = 0;
+  for (let cr = nextCr; cr >= 0; cr = content.indexOf("\r\n", cr + 2)) {
+    spans.push(content.slice(start, cr));
+    start = cr + 1;
+    if (spans.length === 4096) {
+      chunks.push(spans.join(""));
+      spans.length = 0;
+    }
+  }
+  spans.push(content.slice(start));
+  chunks.push(spans.join(""));
+  let removed = 0;
   return {
-    text: content.replace(/\r\n/g, "\n"),
-    originalOffset(index) {
-      let low = 0, high = boundaries.length;
-      while (low < high) {
-        const middle = low + Math.floor((high - low) / 2);
-        if (boundaries[middle]! <= index) low = middle + 1;
-        else high = middle;
+    text: chunks.join(""),
+    // Both edit paths request disjoint spans in ascending order. At the LF
+    // itself the original boundary precedes CR; just past LF it includes CR.
+    nextOriginalOffset(index) {
+      while (nextCr >= 0 && nextCr - removed < index) {
+        removed++;
+        nextCr = content.indexOf("\r\n", nextCr + 2);
       }
-      return index + low;
+      return index + removed;
     },
   };
 }
@@ -177,8 +184,8 @@ export function applyReplace(
     index = options.requireUnique || includesBom ? -1 : view.text.indexOf(anchor, index + anchor.length)) {
     matched++;
     if (!options.replaceAll && matched !== occurrence) continue;
-    const start = view.originalOffset(index);
-    const end = view.originalOffset(index + anchor.length);
+    const start = view.nextOriginalOffset(index);
+    const end = view.nextOriginalOffset(index + anchor.length);
     // Match starts advance monotonically. Reuse the rendered replacement
     // until the original line changes, even for many matches on a single line.
     if (hasLineBreak && start > lineEnd) {
@@ -289,9 +296,8 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
       const error = duplicateAnchor(view.text, anchor, first, bom.length, lastStart);
       if (error) return fail(`edits[${editIndex}] ${error}`);
     }
-    const start = view.originalOffset(first), end = view.originalOffset(first + anchor.length);
     const text = includesBom && edit.newText.startsWith(bom) ? edit.newText.slice(bom.length) : edit.newText;
-    planned.push({ start, end, text: replacementEol(text, localEol(body, start)), editIndex });
+    planned.push({ start: first, end: first + anchor.length, text, editIndex });
   }
   planned.sort((a, b) => a.start - b.start);
   for (let i = 1; i < planned.length; i++) {
@@ -300,7 +306,12 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
   }
   const parts = [bom];
   let cursor = 0;
-  for (const edit of planned) { parts.push(body.slice(cursor, edit.start), edit.text); cursor = edit.end; }
+  for (const edit of planned) {
+    const start = view.nextOriginalOffset(edit.start);
+    const replacement = edit.text.includes("\n") ? replacementEol(edit.text, localEol(body, start)) : edit.text;
+    parts.push(body.slice(cursor, start), replacement);
+    cursor = view.nextOriginalOffset(edit.end);
+  }
   parts.push(body.slice(cursor));
   const next = parts.join("");
   if (next === content) return fail("batch replacements produced no change");
