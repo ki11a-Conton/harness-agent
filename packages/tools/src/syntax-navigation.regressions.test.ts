@@ -112,3 +112,19 @@ it("preserves cancellation when the requested syntax scope does not exist", asyn
   const signal = AbortSignal.abort(new Error("navigation cancelled"));
   await expect(buildSyntaxIndex(root, "missing.ts", signal)).rejects.toBe(signal.reason);
 });
+
+it("indexes children of a re-included directory and keeps ancestor file exclusions and sibling scopes independent", async () => {
+  await writeFile(join(root, ".gitignore"), "src/gen/*\n*.generated.ts\n");
+  await mkdir(join(root, "src", "gen", "keep"), { recursive: true });
+  await mkdir(join(root, "src", "gen", "omit"), { recursive: true });
+  await writeFile(join(root, "src", ".gitignore"), "!gen/keep/\n");
+  for (const name of ["keep/view.ts", "keep/skip.generated.ts", "omit/view.ts"]) {
+    await writeFile(join(root, "src", "gen", name), "export const Widget = 1;");
+  }
+  for (const scope of [".", "src", "src/gen/keep", "src/gen/keep/view.ts"]) {
+    expect((await search("Widget", scope)).hits.map(hit => hit.file)).toEqual(["src/gen/keep/view.ts"]);
+  }
+  for (const scope of ["src/gen/omit", "src/gen/omit/view.ts", "src/gen/keep/skip.generated.ts"]) {
+    expect((await search("Widget", scope)).hits).toHaveLength(0);
+  }
+});

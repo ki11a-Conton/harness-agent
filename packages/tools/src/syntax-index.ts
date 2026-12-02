@@ -142,6 +142,8 @@ async function boundedRead(path: string, limit = MAX_BYTES, expected?: string, s
 export interface SyntaxFile { file: string; sha256: string; language: string; tags: SyntaxTag[] }
 export interface SyntaxIndex { files: SyntaxFile[]; complete: boolean; skippedFiles: number; fingerprint: string; indexer: "tree-sitter-wasm-v1" }
 
+interface IgnoreLayer { base: string; matcher: Ignore }
+
 /** Explicitly scoped traversal; symlinks and ignored directories are never
  * enumerated. Each query hashes bounded source bytes, so same-size/mtime edits
  * invalidate parsed tags immediately. AST references remain candidates, not LSP. */
@@ -154,17 +156,30 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   if (!scope) return { ...result, complete: false };
   const realRoot = await realpath(scope.root);
   const expectedPath = (name: string) => resolve(realRoot, relative(scope.root, name));
-  const rules: { base: string; matcher: Ignore }[] = [];
-  const addIgnore = async (directory: string) => {
+  const enterDirectory = async (directory: string, inherited: IgnoreLayer[]): Promise<IgnoreLayer[] | undefined> => {
+    const rules = inherited.map(rule => {
+      const rel = slash(relative(rule.base, directory));
+      if (!rel || !rule.matcher.ignores(rel + "/")) return rule;
+      // A deeper rule re-included this directory. The ignore library also
+      // checks parents, so carry that admission into this layer for its children.
+      // This matcher lives only in this subtree. A depth pattern admits exactly
+      // the current parent here, including names with literal glob characters.
+      const allowParent = "!" + "/*".repeat(rel.split("/").length) + "/";
+      return { base: rule.base, matcher: ignore().add(rule.matcher).add(allowParent) };
+    });
     try {
       const name = join(directory, ".gitignore"); const stat = await lstat(name);
-      if (!stat.isFile() || stat.isSymbolicLink()) return false;
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
       const bytes = await boundedRead(name, 64 * 1024, expectedPath(name), signal);
-      if (!bytes) return false;
-      rules.push({ base: directory, matcher: ignore().add(bytes.toString("utf8")) }); return true;
-    } catch (error) { if (signal?.aborted) throw error; return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+      if (!bytes) return;
+      rules.push({ base: directory, matcher: ignore().add(bytes.toString("utf8")) });
+      return rules;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? rules : undefined;
+    }
   };
-  const ignored = (name: string, directory: boolean) => {
+  const ignored = (name: string, directory: boolean, rules: IgnoreLayer[]) => {
     let excluded = false;
     for (const rule of rules) {
       const rel = slash(relative(rule.base, name));
@@ -176,35 +191,35 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   };
   const ancestors: string[] = [];
   for (let parent = scope.type === "file" ? dirname(scope.path) : scope.path; parent !== scope.root; parent = dirname(parent)) ancestors.unshift(parent);
-  if (!await addIgnore(scope.root)) return { ...result, complete: false };
+  let rules = await enterDirectory(scope.root, []);
+  if (!rules) return { ...result, complete: false };
   for (const parent of ancestors) {
     signal?.throwIfAborted();
     // As in a walk from the root, an excluded directory is never entered
     // and its own ignore rules cannot re-include its descendants.
-    if (ignored(parent, true)) return { ...result, fingerprint: hash("[]") };
-    if (!await addIgnore(parent)) return { ...result, complete: false };
+    if (ignored(parent, true, rules)) return { ...result, fingerprint: hash("[]") };
+    rules = await enterDirectory(parent, rules);
+    if (!rules) return { ...result, complete: false };
   }
   let bytesTotal = 0, entriesVisited = 0, tagsTotal = 0;
   const deadline = performance.now() + 10000;
-  const visit = async (name: string, depth = 0): Promise<void> => {
+  const visit = async (name: string, inherited: IgnoreLayer[], depth = 0): Promise<void> => {
     signal?.throwIfAborted();
     if (result.files.length >= maxFiles || bytesTotal >= 16 * 1024 * 1024 || tagsTotal >= 100000 || entriesVisited++ >= 50000 || depth > 64 || performance.now() > deadline) { result.complete = false; return; }
     let stat;
     try { stat = await lstat(name); } catch { result.complete = false; return; }
-    if (stat.isSymbolicLink() || ignored(name, stat.isDirectory())) return;
+    if (stat.isSymbolicLink() || ignored(name, stat.isDirectory(), inherited)) return;
     if (stat.isDirectory()) {
-      const saved = rules.length;
-      if (name !== scope.path && name !== scope.root && !await addIgnore(name)) { result.complete = false; return; }
-      if (!samePath(await realpath(name), expectedPath(name))) { rules.length = saved; result.complete = false; return; }
+      const local = name === scope.path ? inherited : await enterDirectory(name, inherited);
+      if (!local || !samePath(await realpath(name), expectedPath(name))) { result.complete = false; return; }
       try {
         const entries = (await readdir(name, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name, "en"));
         if (!samePath(await realpath(name), expectedPath(name))) { result.complete = false; return; }
         for (const entry of entries) {
           if (result.files.length >= maxFiles || tagsTotal >= 100000 || performance.now() > deadline) { result.complete = false; break; }
-          if (!entry.isSymbolicLink() && !skipped.has(entry.name)) await visit(join(name, entry.name), depth + 1);
+          if (!entry.isSymbolicLink() && !skipped.has(entry.name)) await visit(join(name, entry.name), local, depth + 1);
         }
       } catch (error) { if (signal?.aborted) throw error; result.complete = false; }
-      finally { rules.length = saved; }
       return;
     }
     const language = extensions[extname(name)]; if (!stat.isFile() || !language) return;
@@ -221,7 +236,7 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
         tags: parsed.tags.map(tag => ({ ...tag })) });
     } catch (error) { if (signal?.aborted) throw error; result.skippedFiles++; result.complete = false; }
   };
-  await visit(scope.path);
+  await visit(scope.path, rules);
   signal?.throwIfAborted();
   result.fingerprint = hash(JSON.stringify(result.files.map(file => [file.file, file.sha256])));
   return result;
