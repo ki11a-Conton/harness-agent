@@ -3,7 +3,7 @@ import { Worker } from "node:worker_threads";
 /** Total time budget per grep operation, including all selected files. */
 export const REGEX_SEARCH_BUDGET_MS = 5000;
 
-interface MatchPosition { line: number; column: number }
+export interface GrepMatchPosition { line: number; column: number; matchLength: number }
 interface PendingScan<T> { resolve: (matches: T) => void; reject: (error: Error) => void }
 export interface SymbolMatch { line: number; kind: string; name: string; text: string }
 
@@ -50,8 +50,8 @@ parentPort.on("message", ({ text, maxHits }) => {
   if (lines.at(-1) === "") lines.pop();
   const matches = [];
   for (let i = 0; i < lines.length && matches.length < maxHits; i++) {
-    const column = lines[i].search(expression);
-    if (column >= 0) matches.push({ line: i + 1, column: column + 1 });
+    const match = expression.exec(lines[i]);
+    if (match) matches.push({ line: i + 1, column: match.index + 1, matchLength: match[0].length });
   }
   parentPort.postMessage(matches);
 });
@@ -113,7 +113,7 @@ class RegexComputeWorker<T> {
   }
 }
 
-export class RegexScanner extends RegexComputeWorker<MatchPosition[]> {
+export class RegexScanner extends RegexComputeWorker<GrepMatchPosition[]> {
   constructor(pattern: string, caseSensitive: boolean, signal?: AbortSignal, budgetMs = REGEX_SEARCH_BUDGET_MS) {
     super({ mode: "grep", pattern, caseSensitive }, signal, budgetMs);
   }

@@ -63,6 +63,8 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 
 要找某段代码分布在哪些文件，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"maxResults":6,"maxResultsPerFile":1}`。这会返回最多 6 个文件的首个匹配行，同时给出 `summary`。随后把 `path` 缩到目标文件并去掉单文件上限，即可查看那里的其他匹配。每文件取样可能需要读取更多文件。
 
+搜索超长行时，`truncated: true` 表示返回的是摘录。`column` 是匹配起点，`matchEndColumn` 是匹配终点（不含），`textStartColumn` 是摘录起点。三者都按原行从 1 开始的 UTF-16 列计算。若 `matchEndColumn <= textStartColumn + text.length`，可用 `text.slice(column - textStartColumn, matchEndColumn - textStartColumn)` 取出完整命中。更长的匹配可按返回的文件和行号重读。[设计与源码对照](research/grep-match-excerpts.md)
+
 只有实际看到额外匹配时，工具才将该文件计入 `summary.filesLimitedByPerFileCap` 并将 `complete` 置为 `false`。刚好达到单文件上限且扫描完毕时，结果仍可完整。达到全局上限会立即停止，沿用原有的 `limitReached` 语义。每文件上限参考 Gemini CLI，截断判定参考 Pi。[Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/2fd679bbfb4d2005031d9bef810afa6c1740bef6/packages/core/src/tools/grep.ts#L452) · [Pi](https://github.com/earendil-works/pi/blob/47a73ff97d9c35c4a3268c4545755ae16bee3bd8/packages/coding-agent/src/core/tools/grep.ts#L212)
 
 已知源码目录时，可用 `{"pattern":"createSession","path":"apps/cli","fileGlob":"src/**/*.ts"}` 搜索该包的 `src` 目录及其子目录。返回的文件路径相对于工作区，可以直接传给 `read_file`。单独使用 `*.ts` 会匹配选定目录内任意深度的 TypeScript 文件。路径过滤参考了 [OpenCode](https://github.com/anomalyco/opencode/blob/f3b5e9fa0ae7fac2c5516ccb3481ecc3b3d15831/packages/core/src/ripgrep.ts#L253) 和 [Cline](https://github.com/cline/cline/blob/0e7e0099cdcf5349bebc2cf86b9b5fd64650b736/src/services/ripgrep/index.ts#L109) 的搜索实现。

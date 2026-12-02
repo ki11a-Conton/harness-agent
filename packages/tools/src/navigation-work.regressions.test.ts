@@ -474,3 +474,46 @@ describe("grep source line boundaries", () => {
     expect(result.output).toMatchObject({ hits: [{ line: 1 }], context: [{ line: 2, text: "" }] });
   });
 });
+
+describe("long-line grep excerpts", () => {
+  const name = "wide.txt";
+  type Excerpt = { text: string; column: number; textStartColumn: number; matchEndColumn: number };
+  it.each([true, false])("returns the full matching span when it fits, literal=%s", async literal => {
+    const needle = "BEGIN_" + "数".repeat(1480) + "_END";
+    const line = "🙂".repeat(1401) + needle + "z".repeat(800);
+    await write(name, line + "\r\n");
+    const res = await run("grep_search", { path: name, pattern: literal ? needle : "BEGIN_数+_END", literal, contextLines: 1 });
+    expect(res.status).toBe("success");
+    const { hits } = res.output as { hits: Excerpt[] };
+    expect(hits).toHaveLength(1);
+    const hit = hits[0]!;
+    expect(hit.text).toContain(needle);
+    expect(hit).toMatchObject({ column: 2803, matchEndColumn: 2803 + needle.length, truncated: true });
+    expect(hit.text.length).toBeLessThanOrEqual(2000);
+    expect(hit.text).toBe(line.slice(hit.textStartColumn - 1, hit.textStartColumn - 1 + hit.text.length));
+    expect(hit.text.slice(hit.column - hit.textStartColumn, hit.matchEndColumn - hit.textStartColumn)).toBe(needle);
+    expect(hit.text).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
+
+  it.each([
+    { pattern: "x{2000}", line: "🙂".repeat(1200) + "x".repeat(2000) + "suffix", match: 2000, visible: 2000 },
+    { pattern: "x+", line: "🙂".repeat(1200) + "x".repeat(3200) + "suffix", match: 3200, visible: 2000 },
+    { pattern: "$", line: "🙂".repeat(1200), match: 0, visible: 0 },
+    { pattern: "(?=\\uDE42)", line: "x".repeat(2200) + "🙂tail", match: 0, visible: 0 },
+    { pattern: "\\uDE42y+", line: "x".repeat(2200) + "🙂" + "y".repeat(2400), match: 2401, visible: 1999 },
+  ])("uses original columns for $pattern even at Unicode and empty-span boundaries", async ({ pattern, line, match, visible }) => {
+    await write(name, line);
+    const result = await run("grep_search", { path: name, pattern });
+    expect(result.status).toBe("success");
+    const [hit] = result.output as Excerpt[];
+    const found = new RegExp(pattern, "i").exec(line)!;
+    expect(hit).toMatchObject({ column: found.index + 1, matchEndColumn: found.index + match + 1, truncated: true });
+    const start = hit!.textStartColumn - 1;
+    expect(hit!.text.length).toBeLessThanOrEqual(2000);
+    expect(hit!.text).toBe(line.slice(start, start + hit!.text.length));
+    expect(hit!.text).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(hit!.column).toBeGreaterThanOrEqual(hit!.textStartColumn);
+    expect(hit!.column).toBeLessThanOrEqual(hit!.textStartColumn + hit!.text.length);
+    expect(hit!.text.slice(found.index - start, found.index - start + match)).toBe(found[0].slice(0, visible));
+  });
+});

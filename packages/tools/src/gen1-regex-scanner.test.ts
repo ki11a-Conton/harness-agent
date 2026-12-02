@@ -20,8 +20,8 @@ function scanner(pattern: string, caseSensitive = false, signal?: AbortSignal, b
 describe("Gen1 regex computation isolation", () => {
   it("keeps regex lines, Unicode columns, and case sensitivity compatible", async () => {
     const insensitive = scanner("中文|HELLO");
-    expect(await insensitive.scan("x中文\r\nhello\nnone", 3)).toEqual([{ line: 1, column: 2 }, { line: 2, column: 1 }]);
-    expect(await scanner("HELLO", true).scan("hello\nHELLO", 3)).toEqual([{ line: 2, column: 1 }]);
+    expect(await insensitive.scan("x中文\r\nhello\nnone", 3)).toEqual([{ line: 1, column: 2, matchLength: 2 }, { line: 2, column: 1, matchLength: 5 }]);
+    expect(await scanner("HELLO", true).scan("hello\nHELLO", 3)).toEqual([{ line: 2, column: 1, matchLength: 5 }]);
   });
   it("terminates real exponential backtracking at the total regex deadline", async () => {
     const risky = scanner("(a+)+$", true, undefined, 1000);
@@ -42,8 +42,8 @@ describe("Gen1 regex computation isolation", () => {
   });
   it("shares one total deadline across multiple sequential files rather than resetting it", async () => {
     const ac = new AbortController(), shared = scanner("needle", true, ac.signal, 1000);
-    expect(await shared.scan("needle", 10)).toEqual([{ line: 1, column: 1 }]);
-    expect(await shared.scan("second needle", 10)).toEqual([{ line: 1, column: 8 }]);
+    expect(await shared.scan("needle", 10)).toEqual([{ line: 1, column: 1, matchLength: 6 }]);
+    expect(await shared.scan("second needle", 10)).toEqual([{ line: 1, column: 8, matchLength: 6 }]);
     await new Promise(resolve => setTimeout(resolve, 1050));
     await expect(shared.scan("third needle", 10)).rejects.toThrow("total search budget");
   });

@@ -22,7 +22,7 @@ import { promises as fs, type Dirent } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { matchGlob, normalizePath } from "@ar/security";
 import { IndexedSourceError, readIndexedSource } from "./indexed-source-reader.js";
-import { RegexScanner, SymbolRegexScanner } from "./regex-scanner.js";
+import { RegexScanner, SymbolRegexScanner, type GrepMatchPosition } from "./regex-scanner.js";
 import { GREP_CONTEXT_HIT_BYTES, type GrepContext } from "./grep-context.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".DS_Store", "dist", "build", "coverage"]);
@@ -66,6 +66,35 @@ export interface GrepHit {
   text: string;
   /** Present only when the matching source line exceeds the rendered budget. */
   truncated?: boolean;
+  /** Clipped lines only. Both are 1-based UTF-16 columns in the original line. */
+  textStartColumn?: number;
+  matchEndColumn?: number; // exclusive; may extend beyond the excerpt
+}
+
+function splitsSurrogatePair(line: string, offset: number): boolean {
+  // Decoded UTF-8 contains complete code points, so a low surrogate marks
+  // the only offset where a slice could split a pair.
+  const unit = line.charCodeAt(offset);
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+function renderGrepHit(file: string, line: string, position: GrepMatchPosition): GrepHit {
+  const { column, matchLength } = position;
+  const hit = { file, line: position.line, column };
+  // Even a whole short line can be a slice of a much larger source file.
+  if (line.length <= MAX_LINE) return { ...hit, text: Buffer.from(line, "utf8").toString("utf8") };
+
+  const start = column - 1;
+  const end = start + matchLength;
+  const alignedStart = splitsSurrogatePair(line, start) ? start - 1 : start;
+  const alignedEnd = splitsSurrogatePair(line, end) ? end + 1 : end;
+  const leadingContext = Math.floor(Math.max(0, MAX_LINE - (alignedEnd - alignedStart)) / 2);
+  let begin = Math.max(0, alignedStart - leadingContext);
+  if (splitsSurrogatePair(line, begin)) begin++;
+  let stop = Math.min(line.length, begin + MAX_LINE);
+  if (splitsSurrogatePair(line, stop)) stop--;
+  return { ...hit, text: Buffer.from(line.slice(begin, stop), "utf8").toString("utf8"),
+    truncated: true, textStartColumn: begin + 1, matchEndColumn: end + 1 };
 }
 
 export interface GrepScanSummary {
@@ -219,14 +248,14 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
       const fileLimit = Math.min(remaining, input.maxHitsPerFile ?? remaining);
       // One extra match proves this file was clipped. Never scan past the global stop.
       const scanLimit = Math.min(remaining, fileLimit + 1);
-      let positions: Array<{ line: number; column: number }>;
+      let positions: GrepMatchPosition[];
       if (input.literal) {
         // Escaped fixed strings cannot introduce regex backtracking. Keep the
         // existing JS case-insensitive matching semantics without a worker.
         positions = [];
         for (let i = 0; i < lines.length && positions.length < scanLimit; i++) {
           signal?.throwIfAborted(); const column = lines[i]!.search(re);
-          if (column >= 0) positions.push({ line: i + 1, column: column + 1 });
+          if (column >= 0) positions.push({ line: i + 1, column: column + 1, matchLength: input.pattern.length });
         }
       } else {
         scanner ??= new RegexScanner(input.pattern, input.caseSensitive ?? false, signal);
@@ -241,17 +270,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
       const earlierHits = hits.length;
       for (const position of positions) {
         const line = lines[position.line - 1]!;
-        const m = position.column - 1;
-        const truncated = line.length > MAX_LINE;
-        // Keep the actual match visible even when it occurs near a long line's tail.
-        let begin = truncated ? Math.max(0, m - Math.floor(MAX_LINE / 2)) : 0;
-        if (begin > 0 && /[\uDC00-\uDFFF]/u.test(line[begin]!)) begin--;
-        let end = Math.min(line.length, begin + MAX_LINE);
-        if (end < line.length && /[\uD800-\uDBFF]/u.test(line[end - 1]!)) end--;
-        // Even an entire short line can be a slice of a much larger file.
-        const text = Buffer.from(line.slice(begin, end), "utf8").toString("utf8");
-        const hit: GrepHit = { file: relFile, line: position.line, column: position.column,
-          text, ...(truncated ? { truncated: true } : {}) };
+        const hit = renderGrepHit(relFile, line, position);
         if (context !== undefined) {
           hitBytes += Buffer.byteLength(JSON.stringify(hit), "utf8") + 1;
           if (hitBytes > GREP_CONTEXT_HIT_BYTES) {
@@ -259,7 +278,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
             break;
           }
         }
-        if (truncated) summary.truncatedLines++;
+        if (hit.truncated) summary.truncatedLines++;
         hits.push(hit);
       }
       if (context !== undefined) {
