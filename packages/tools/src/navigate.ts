@@ -248,8 +248,10 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
         if (begin > 0 && /[\uDC00-\uDFFF]/u.test(line[begin]!)) begin--;
         let end = Math.min(line.length, begin + MAX_LINE);
         if (end < line.length && /[\uD800-\uDBFF]/u.test(line[end - 1]!)) end--;
+        // Even an entire short line can be a slice of a much larger file.
+        const text = Buffer.from(line.slice(begin, end), "utf8").toString("utf8");
         const hit: GrepHit = { file: relFile, line: position.line, column: position.column,
-          text: line.slice(begin, end), ...(truncated ? { truncated: true } : {}) };
+          text, ...(truncated ? { truncated: true } : {}) };
         if (context !== undefined) {
           hitBytes += Buffer.byteLength(JSON.stringify(hit), "utf8") + 1;
           if (hitBytes > GREP_CONTEXT_HIT_BYTES) {

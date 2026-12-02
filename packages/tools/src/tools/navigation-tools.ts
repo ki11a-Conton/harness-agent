@@ -203,7 +203,9 @@ function boundSymbolOutput<T extends { hits: unknown[] }>(output: T, maxResults:
     if (size + next > MAX_SYMBOL_OUTPUT_BYTES) return limited as T & typeof limited;
     hits.push(hit); size += next;
   }
-  if (hits.length >= maxResults) return { ...limited, limitReason: "max_results" } as T & typeof limited;
+  if (hits.length >= maxResults && !("complete" in output && output.complete === true)) {
+    return { ...limited, limitReason: "max_results" } as T & typeof limited;
+  }
   return { ...output, hits } as T;
 }
 

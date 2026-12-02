@@ -31,7 +31,10 @@ export class GrepContext {
       for (let neighbor = start; neighbor <= end; neighbor++) {
         if (hitLines.has(neighbor)) continue;
         const raw = source[neighbor - 1]!;
-        const text = utf8Prefix(raw, CONTEXT_LINE_BYTES);
+        const prefix = utf8Prefix(raw, CONTEXT_LINE_BYTES);
+        // utf8Prefix already detaches clipped text. Detach a whole neighbor
+        // as well so retaining it cannot keep its source file alive.
+        const text = prefix.length === raw.length ? Buffer.from(raw, "utf8").toString("utf8") : prefix;
         const row: GrepContextLine = { file, line: neighbor, text, ...(text.length < raw.length ? { truncated: true } : {}) };
         const bytes = Buffer.byteLength(JSON.stringify(row), "utf8") + 1;
         if (bytes > this.remainingBytes) {

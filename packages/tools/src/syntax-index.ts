@@ -16,13 +16,16 @@ const skipped = new Set([".git", "node_modules", "dist", "build", "out", "covera
 const MAX_BYTES = 512 * 1024;
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const slash = (path: string) => path.replace(/\\/g, "/");
-const init = () => initialization ??= Parser.init({ locateFile: file => join(wasmDir, file) });
+const init = () => initialization ??= Parser.init({ locateFile: file => join(wasmDir, file) }).catch(error => {
+  initialization = undefined;
+  throw error;
+});
 let initialization: Promise<void> | undefined;
 const languages = new Map<string, Promise<LanguageType>>();
 
 export interface SyntaxTag {
   name: string; kind: string; role: "definition" | "import" | "reference";
-  line: number; endLine: number; column: number; text: string;
+  line: number; endLine: number; column: number; text: string; truncated?: true;
 }
 interface ParsedTags { tags: SyntaxTag[]; complete: boolean; bytes: number }
 const cache = new Map<string, ParsedTags>();
@@ -30,39 +33,66 @@ let cachedBytes = 0;
 const declaration = /^(?:function_declaration|generator_function_declaration|method_definition|method_declaration|class_declaration|class_definition|interface_declaration|type_alias_declaration|enum_declaration|variable_declarator|function_definition|assignment|function_item|struct_item|enum_item|trait_item|type_item|const_item|static_item|mod_item|type_spec|var_spec|const_spec)$/;
 const identifier = /^(?:identifier|type_identifier|field_identifier|property_identifier|shorthand_property_identifier_pattern)$/;
 
+/** Keep the location in original UTF-16 columns and the token in the displayed
+ * window. Copy the excerpt so a cached tag cannot pin the whole source. */
+function tagExcerpt(line: string, column: number, nameLength: number): { text: string; truncated?: true } {
+  const cap = 240;
+  const leadingContext = Math.floor((cap - Math.min(nameLength, cap)) / 2);
+  let start = Math.max(0, Math.min(line.length - cap, column - leadingContext));
+  if (start > 0 && /[\uDC00-\uDFFF]/u.test(line[start]!)) start++;
+  let end = Math.min(line.length, start + cap);
+  if (end < line.length && /[\uD800-\uDBFF]/u.test(line[end - 1]!)) end--;
+  const text = Buffer.from(line.slice(start, end).trim(), "utf8").toString("utf8");
+  return line.length > cap ? { text, truncated: true } : { text };
+}
+
 async function parseTags(content: string, language: string, signal?: AbortSignal): Promise<ParsedTags> {
   const key = language + ":" + hash(content);
   const existing = cache.get(key);
   if (existing) { cache.delete(key); cache.set(key, existing); return existing; }
   await init(); signal?.throwIfAborted();
   let pending = languages.get(language);
-  if (!pending) { pending = Language.load(join(wasmDir, `tree-sitter-${language}.wasm`)); languages.set(language, pending); }
+  if (!pending) {
+    pending = Language.load(join(wasmDir, `tree-sitter-${language}.wasm`)).catch(error => {
+      languages.delete(language);
+      throw error;
+    });
+    languages.set(language, pending);
+  }
   const parser = new Parser();
   let tree: ReturnType<ParserType["parse"]> = null;
   try {
     parser.setLanguage(await pending);
+    signal?.throwIfAborted();
     const deadline = performance.now() + 1000;
     tree = parser.parse(content, null, { progressCallback: () => { signal?.throwIfAborted(); if (performance.now() > deadline) throw new Error("syntax parse deadline"); } });
     if (!tree) throw new Error("syntax parse incomplete");
     const lines = content.split("\n");
     const tags: SyntaxTag[] = [];
     const stack: Node[] = [tree.rootNode];
+    const declaredNames = new Set<number>();
     let visited = 0;
     while (stack.length && visited++ < 100000 && tags.length < 5000) {
       if (visited % 256 === 0) { signal?.throwIfAborted(); if (performance.now() > deadline) throw new Error("syntax walk deadline"); }
       const node = stack.pop()!;
+      if (declaration.test(node.type)) {
+        // Some grammars assign the same field to multiple names (Go var/const).
+        const field = node.type === "assignment" ? "left" : "name";
+        for (const name of node.childrenForFieldName(field)) if (name && identifier.test(name.type)) declaredNames.add(name.id);
+      }
       if (identifier.test(node.type)) {
         const parent = node.parent;
-        const named = parent?.childForFieldName("name") ?? (parent?.type === "assignment" ? parent.childForFieldName("left") : null);
-        const definition = parent !== null && parent !== undefined && declaration.test(parent.type) && named?.startIndex === node.startIndex;
+        const definition = declaredNames.delete(node.id);
         let imported = false;
         for (let ancestor = parent, depth = 0; ancestor && depth++ < 4; ancestor = ancestor.parent) {
           if (/^(?:import_statement|import_from_statement|import_spec|use_declaration|use_as_clause|import_clause|import_specifier)$/.test(ancestor.type)) { imported = true; break; }
         }
-        tags.push({ name: node.text, kind: definition ? parent!.type : imported ? "import" : "reference",
-          role: definition ? "definition" : imported ? "import" : "reference", line: node.startPosition.row + 1,
-          endLine: node.endPosition.row + 1, column: node.startPosition.column + 1,
-          text: (lines[node.startPosition.row] ?? "").trim().slice(0, 240) });
+        const name = Buffer.from(node.text, "utf8").toString("utf8");
+        const { row, column } = node.startPosition;
+        tags.push({ name, kind: definition ? parent!.type : imported ? "import" : "reference",
+          role: definition ? "definition" : imported ? "import" : "reference", line: row + 1,
+          endLine: node.endPosition.row + 1, column: column + 1,
+          ...tagExcerpt(lines[row] ?? "", column, name.length) });
       }
       const children = node.namedChildren;
       for (let i = children.length - 1; i >= 0; i--) if (children[i]) stack.push(children[i]!);
@@ -117,8 +147,10 @@ export interface SyntaxIndex { files: SyntaxFile[]; complete: boolean; skippedFi
  * invalidate parsed tags immediately. AST references remain candidates, not LSP. */
 export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortSignal, maxFiles = 500): Promise<SyntaxIndex> {
   if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > 5000) throw new TypeError("invalid syntax file budget");
+  signal?.throwIfAborted();
   const result: SyntaxIndex = { files: [], complete: true, skippedFiles: 0, fingerprint: "", indexer: "tree-sitter-wasm-v1" };
   const scope = await resolveSearchScope(root, path, skipped);
+  signal?.throwIfAborted();
   if (!scope) return { ...result, complete: false };
   const realRoot = await realpath(scope.root);
   const expectedPath = (name: string) => resolve(realRoot, relative(scope.root, name));
@@ -145,7 +177,13 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   const ancestors: string[] = [];
   for (let parent = scope.type === "file" ? dirname(scope.path) : scope.path; parent !== scope.root; parent = dirname(parent)) ancestors.unshift(parent);
   if (!await addIgnore(scope.root)) return { ...result, complete: false };
-  for (const parent of ancestors) if (!await addIgnore(parent)) return { ...result, complete: false };
+  for (const parent of ancestors) {
+    signal?.throwIfAborted();
+    // As in a walk from the root, an excluded directory is never entered
+    // and its own ignore rules cannot re-include its descendants.
+    if (ignored(parent, true)) return { ...result, fingerprint: hash("[]") };
+    if (!await addIgnore(parent)) return { ...result, complete: false };
+  }
   let bytesTotal = 0, entriesVisited = 0, tagsTotal = 0;
   const deadline = performance.now() + 10000;
   const visit = async (name: string, depth = 0): Promise<void> => {
@@ -179,7 +217,8 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
       result.complete &&= parsed.complete;
       if (tagsTotal + parsed.tags.length > 100000) { result.skippedFiles++; result.complete = false; return; }
       tagsTotal += parsed.tags.length;
-      result.files.push({ file: slash(relative(scope.root, name)), sha256: hash(bytes), language, tags: parsed.tags });
+      result.files.push({ file: slash(relative(scope.root, name)), sha256: hash(bytes), language,
+        tags: parsed.tags.map(tag => ({ ...tag })) });
     } catch (error) { if (signal?.aborted) throw error; result.skippedFiles++; result.complete = false; }
   };
   await visit(scope.path);

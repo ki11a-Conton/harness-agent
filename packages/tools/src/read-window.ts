@@ -121,15 +121,29 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
   const selected = new PageLines(maxBytes);
   let currentLine = 1, totalBytes = 0, lineBytes = 0;
   let lastLineByte: number | undefined;
-  let parts: Buffer[] = [];
+  // Reuse a single growing buffer across lines. A descriptor can legally
+  // deliver one byte per read; keep storage proportional to the page size.
+  let lineBuffer = Buffer.alloc(0);
   let exceeded = false, endedWithNewline = false;
   const unfinishedPage = (): ScannedReadWindow => ({
     scanComplete: false, scannedBytes: totalBytes,
     ...windowResult(selected, offset, undefined, exceeded),
   });
 
+  const retain = (part: Buffer, start: number, end: number): void => {
+    if (end <= start) return;
+    if (end > lineBuffer.length) {
+      const capacity = Math.min(maxBytes + 3, Math.max(256, end, lineBuffer.length * 2));
+      const next = Buffer.allocUnsafe(capacity);
+      lineBuffer.copy(next, 0, 0, start);
+      lineBuffer = next;
+    }
+    part.copy(lineBuffer, start, 0, end - start);
+  };
+
   const capture = (part: Buffer): void => {
     if (!part.length || currentLine < offset || selected.chunks.length >= limit || (exceeded && currentLine !== offset)) return;
+    const start = lineBytes;
     lineBytes += part.length;
     lastLineByte = part[part.length - 1];
     if (exceeded) return;
@@ -139,25 +153,24 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
       if (currentLine === offset) {
         // Retain at most three lookahead bytes so decoding at the output cap
         // can distinguish an incomplete code point from an invalid sequence.
-        parts.push(part);
-        const prefix = Buffer.concat(parts, Math.min(lineBytes, selected.previewBudget + 3));
-        selected.firstLinePreview = { text: utf8Prefix(prefix.toString("utf8"), selected.previewBudget) };
+        const end = Math.min(lineBytes, selected.previewBudget + 3);
+        retain(part, start, end);
+        selected.firstLinePreview = { text: utf8Prefix(lineBuffer.toString("utf8", 0, end), selected.previewBudget) };
       }
       exceeded = true;
-      parts = [];
       return;
     }
-    parts.push(Buffer.from(part));
+    retain(part, start, lineBytes);
   };
   const completeLine = (followedByLf: boolean): void => {
     if (currentLine >= offset && selected.chunks.length < limit && !exceeded) {
       // Decoding invalid UTF-8 may expand its byte count. Check the rendered line too.
-      exceeded = !selected.append(Buffer.concat(parts).toString("utf8"), followedByLf);
+      exceeded = !selected.append(lineBuffer.toString("utf8", 0, lineBytes), followedByLf);
     }
     if (currentLine === offset && selected.firstLinePreview) {
       selected.firstLinePreview.rawLineBytes = lineBytes - (followedByLf && lastLineByte === 13 ? 1 : 0);
     }
-    parts = []; lineBytes = 0; lastLineByte = undefined; currentLine++;
+    lineBytes = 0; lastLineByte = undefined; currentLine++;
   };
   for (;;) {
     options.signal.throwIfAborted();
