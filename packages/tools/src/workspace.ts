@@ -10,7 +10,7 @@
  * Patterns use a small glob dialect supporting `*` (one segment), `**` (any
  * number of segments), `?` (one char in a segment) and `!` negation. A
  * directory is a workspace member iff it matches at least one positive pattern
- * and no matching negation. When no workspaces are declared (`explicit:false`)
+ * and no matching negation. A hidden segment requires a leading literal dot. When no workspaces are declared (`explicit:false`)
  * callers must keep their existing fallback (scan all manifests) so behavior
  * is unchanged for non-monorepo repos.
  */
@@ -121,22 +121,26 @@ async function readWorkspaceDeclaration(root: string, signal?: AbortSignal): Pro
 function globMatcher(pattern: string): (dir: string) => boolean {
   const normalized = pattern.replace(/^(?:\.\/)+/u, "").replace(/\/+$/u, "");
   const parts = normalized.split("/").filter((part, i, all) => part !== "**" || all[i - 1] !== "**");
-  if (parts.length === 1 && parts[0] === "**") return () => true;
+  // Match whole non-hidden segments, including names with line breaks.
+  const globstarSegment = "(?!\\.)[^/]+";
+  if (parts.length === 1 && parts[0] === "**") {
+    const all = new RegExp(`^${globstarSegment}(?:/${globstarSegment})*$`);
+    return dir => all.test(dir);
+  }
   let out = "^";
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]!;
     if (part === "**") {
       // `**` matches zero or more whole path segments; its slash handling
       // differs by position so boundary cases (apps, apps/web, a/x/b) all work.
-      if (i === 0) out += "(?:[^/]+/)*";
-      else if (i === parts.length - 1) out += "(?:/.*)?";
-      else out += "(?:/[^/]+)*";
+      if (i === 0) out += `(?:${globstarSegment}/)*`;
+      else out += `(?:/${globstarSegment})*`;
       continue;
     }
     // A leading `**` consumes the following slash, so the next normal segment
     // must not re-add it.
     if (i > 0 && !(i === 1 && parts[0] === "**")) out += "/";
-    let seg = "";
+    let seg = part.startsWith("*") || part.startsWith("?") ? "(?!\\.)" : "";
     for (const ch of part) {
       if (ch === "*") seg += "[^/]*";
       else if (ch === "?") seg += "[^/]";

@@ -131,3 +131,22 @@ it("uses current manifest contents after a same-size atomic save with preserved 
   await fs.rename(join(root, "replacement.tmp"), pkg);
   expect((await cache.get()).packages[0]?.name).toBe("rootB");
 });
+
+it.each([
+  ["packages/*", ["public"]],
+  ["packages/**", ["public"]],
+  ["**/tool", []],
+  ["packages/.*/**", ["cache", "nested"]],
+  ["packages/**/.generated/**", ["tool"]],
+  ["**", ["public"]],
+])("discovers hidden workspace segments only when %s explicitly names them", async (pattern, names) => {
+  await write("package.json", manifest("root", { workspaces: [pattern] }));
+  await write("packages/public/package.json", manifest("public"));
+  await write("packages/.cache/package.json", manifest("cache"));
+  await write("packages/.cache/nested/package.json", manifest("nested"));
+  await write("packages/public/.generated/tool/package.json", manifest("tool"));
+  const map = await new RepositoryMapCache({ root }).get();
+  expect.soft(map.packages.map(pkg => pkg.name).sort()).toEqual(["root", ...names].sort());
+  const found = await discoverCommands(root);
+  expect(found.discovered.map(row => row.command).sort()).toEqual(["root", ...names].map(name => "node " + name + ".js").sort());
+});
