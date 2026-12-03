@@ -12,9 +12,8 @@
  *
  * Invalidation model
  * ------------------
- * Change is detected by a *stat fingerprint* over the file set
- * (`path:size:mtimeMs`, sha1). On `get()`, if the fingerprint is unchanged the
- * cached map is returned as fresh — no re-read of file contents or manifests.
+ * The stat fingerprint covers visited directories and retained file metadata.
+ * A complete, unchanged scan reuses the map without rereading manifests.
  * When the fingerprint diverges, the map is rebuilt: invalidation is driven by
  * an actual repo change, not a time TTL.
  *
@@ -29,7 +28,8 @@
 import { promises as fs, type Dirent } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { resolveWorkspace } from "./workspace.js";
+import { parseManifestJson } from "./manifest-json.js";
+import { resolveWorkspace, type WorkspaceSettings } from "./workspace.js";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -131,7 +131,7 @@ export interface RepositoryMap {
   testCommands: string[];
   fingerprint: string;
   builtAt: number;
-  /** false when the file cap was hit and the file tree is truncated. */
+  /** False if the file cap or a filesystem error left part of the tree unobserved. */
   complete: boolean;
   /** P2-30+: declared monorepo workspace globs and their concrete members. */
   workspaces: { patterns: string[]; members: string[] } | null;
@@ -143,51 +143,53 @@ export interface StatEntry {
   path: string;
   size: number;
   mtimeMs: number;
+  ctimeMs?: number;
+  ino?: number;
 }
 
-async function walkFiles(
-  root: string,
-  rel: string,
-  onFile: (abs: string, relFile: string) => Promise<boolean | void>,
-): Promise<boolean> {
-  if (rel === "") rel = ".";
-  let entries: Dirent[];
-  try {
-    entries = await fs.readdir(join(root, rel), { withFileTypes: true });
-  } catch {
-    return true;
-  }
-  for (const e of entries) {
-    if (e.isDirectory()) {
-      if (SKIP_DIRS.has(e.name)) continue;
-      const relDir = rel === "." ? e.name : `${rel}/${e.name}`;
-      if (!(await walkFiles(root, relDir, onFile))) return false;
-    } else if (e.isFile()) {
-      const relFile = rel === "." ? e.name : `${rel}/${e.name}`;
-      const keep = await onFile(join(root, relFile), relFile);
-      if (keep === false) return false;
+async function scanRepository(root: string, maxFiles: number) {
+  const files: StatEntry[] = [];
+  const directories: string[] = [];
+  let readError = false;
+
+  async function walk(rel: string): Promise<void> {
+    let entries: Dirent[];
+    try {
+      entries = await fs.readdir(join(root, rel), { withFileTypes: true });
+    } catch {
+      readError = true;
+      return;
+    }
+    if (rel) directories.push(rel);
+    for (const entry of entries) {
+      if (files.length >= maxFiles) return;
+      const path = rel ? rel + "/" + entry.name : entry.name;
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name)) await walk(path);
+      } else if (entry.isFile()) {
+        const stat = await fs.stat(join(root, path)).catch(() => null);
+        if (stat?.isFile()) {
+          files.push({ path, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino });
+        } else {
+          readError = true;
+        }
+      }
     }
   }
-  return true;
+  await walk("");
+  return { files, directories, readError };
 }
 
 /** Cheap stat walk returning repo-relative entries, skipping VCS/dep dirs. */
 export async function scanRepoStats(root: string, maxFiles = DEFAULT_MAX_FILES): Promise<StatEntry[]> {
-  const out: StatEntry[] = [];
-  await walkFiles(root, ".", async (abs, relFile) => {
-    if (out.length >= maxFiles) return false;
-    const st = await fs.stat(abs).catch(() => null);
-    if (!st || !st.isFile()) return true;
-    out.push({ path: relFile, size: st.size, mtimeMs: st.mtimeMs });
-    return out.length < maxFiles;
-  });
-  return out;
+  return (await scanRepository(root, maxFiles)).files;
 }
 
-export function repoFingerprint(entries: StatEntry[]): string {
+export function repoFingerprint(entries: StatEntry[], directories: string[] = []): string {
   const h = createHash("sha1");
   const sorted = [...entries].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  for (const e of sorted) h.update(`${e.path}:${e.size}:${Math.floor(e.mtimeMs)};`);
+  for (const e of sorted) h.update(JSON.stringify([e.path, e.size, e.mtimeMs, e.ctimeMs, e.ino]));
+  for (const dir of [...directories].sort()) h.update(JSON.stringify([dir]));
   return h.digest("hex");
 }
 
@@ -247,18 +249,25 @@ export class RepositoryMapCache {
   private async load(generation: number): Promise<RepositoryMap> {
     // One extra entry distinguishes an exact cap from a truncated tree, even
     // when the retained entries (and their fingerprint) are unchanged.
-    const observed = await scanRepoStats(this.rootResolved, this.maxFiles + 1);
+    const scan = await scanRepository(this.rootResolved, this.maxFiles + 1);
     if (generation !== this.generation) return this.get();
-    const entries = observed.slice(0, this.maxFiles);
-    const complete = observed.length <= this.maxFiles;
+    const entries = scan.files.slice(0, this.maxFiles);
+    const complete = !scan.readError && scan.files.length <= this.maxFiles;
+    const fingerprint = repoFingerprint(entries, scan.directories);
+    // A partial scan can omit the root configuration from the fingerprint.
+    // Recheck its declaration before reusing a partially observed map.
+    const ws = complete ? undefined : await resolveWorkspace(this.rootResolved, scan.directories);
+    if (generation !== this.generation) return this.get();
     if (this.map && this.mapGeneration === generation &&
-        this.map.fingerprint === repoFingerprint(entries) && this.map.complete === complete) {
+        this.map.fingerprint === fingerprint && this.map.complete === complete &&
+        (!ws || JSON.stringify(this.map.workspaces?.patterns ?? null) === JSON.stringify(ws.explicit ? ws.patterns : null))) {
       this.counters.hits++;
       return this.map;
     }
     this.counters.builds++;
     const startedAt = Date.now();
-    const map = await this.doBuild(entries, complete);
+    const workspace = ws ?? await resolveWorkspace(this.rootResolved, scan.directories);
+    const map = await this.doBuild(entries, complete, fingerprint, workspace);
     // Never publish or return a result built before an explicit mutation.
     if (generation !== this.generation) return this.get();
     this.map = map;
@@ -282,7 +291,9 @@ export class RepositoryMapCache {
     this.generation++;
   }
 
-  private async doBuild(statEntries: StatEntry[], complete: boolean): Promise<RepositoryMap> {
+  private async doBuild(
+    statEntries: StatEntry[], complete: boolean, fingerprint: string, ws: WorkspaceSettings,
+  ): Promise<RepositoryMap> {
     const files: RepoFile[] = [];
     const statByPath = new Map<string, number>();
     const manifestPaths: string[] = [];
@@ -293,9 +304,7 @@ export class RepositoryMapCache {
     // treat manifests OUTSIDE the member set as non-boundaries (monorepo glob
     // 精细化); when none are declared we keep the prior scan-everything
     // behavior so non-monorepo repos are unchanged.
-    const ws = await resolveWorkspace(this.rootResolved);
-    const memberDirs =
-      ws.explicit && ws.members.length > 0 ? new Set(ws.members) : null;
+    const memberDirs = ws.explicit ? new Set(ws.members) : null;
 
     for (const entry of statEntries) {
       const relFile = entry.path;
@@ -345,7 +354,7 @@ export class RepositoryMapCache {
       languages,
       entrypoints: dedupe(allEntrypoints).slice(0, 200),
       testCommands: dedupe(allTestCommands).slice(0, 200),
-      fingerprint: repoFingerprint(statEntries),
+      fingerprint,
       builtAt: Date.now(),
       complete,
       workspaces: ws.explicit ? { patterns: [...ws.patterns], members: [...ws.members] } : null,
@@ -478,7 +487,7 @@ function parseManifest(
   };
   if (base === "package.json") {
     try {
-      const m = JSON.parse(text) as {
+      const m = parseManifestJson(text) as {
         name?: string; version?: string; main?: string; module?: string;
         bin?: string | Record<string, string>; scripts?: Record<string, string>;
         dependencies?: Record<string, string>; devDependencies?: Record<string, string>;

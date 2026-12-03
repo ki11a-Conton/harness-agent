@@ -4,9 +4,8 @@ import { appendDurable, withLock } from "@ar/store-integrity";
 import { isNodeErrorCode } from "@ar/contracts";
 import { discoverCommands, isCommandDiscoverySource, selectDiscoveredCommands, summarize, type VerificationPlanInput } from "@ar/tools";
 
-/** Persisted hints from the old discovery ordering can omit root tests.
- *  This generation identifies the corrected bounded entrypoint selection. */
-export const COMMAND_DISCOVERY_VERSION = "root-entrypoints-v1";
+/** Earlier generations may point to a non-member script or omit a BOM-prefixed root test. */
+export const COMMAND_DISCOVERY_VERSION = "workspace-entrypoints-v2";
 
 /**
  * P7-6: lazy command discovery for code-changing turns. The agent does not

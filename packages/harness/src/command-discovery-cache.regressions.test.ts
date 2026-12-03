@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CommandDiscoveryService } from "./command-discovery-service.js";
+import { CommandDiscoveryService, COMMAND_DISCOVERY_VERSION } from "./command-discovery-service.js";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
@@ -29,12 +29,28 @@ describe("T1: invalidate only incompatible persisted discovery generations", () 
     expect(hints?.commands.test).toBe('node -e "process.exit(11)"');
     expect(hints?.discoveredAt).toBe(2000);
     const persisted = (await readFile(join(dataDir, "command-hints.jsonl"), "utf8")).trim().split("\n");
-    expect(JSON.parse(persisted.at(-1)!)).toMatchObject({ discoveryVersion: "root-entrypoints-v1" });
+    expect(JSON.parse(persisted.at(-1)!)).toMatchObject({ discoveryVersion: COMMAND_DISCOVERY_VERSION });
+  });
+
+  it("rediscovers a BOM-prefixed root test after upgrading old workspace hints", async () => {
+    const { root, dataDir } = await fixture();
+    await writeFile(join(root, "package.json"), "\uFEFF" + JSON.stringify({ workspaces: [], scripts: { test: "node required.cjs" } }));
+    const stale = { cwd: root, discoveryVersion: "root-entrypoints-v1", commands: { test: "node demo.cjs" },
+      summary: { test: "node demo.cjs" }, discoveredAt: 1000 };
+    await writeFile(join(dataDir, "command-hints.jsonl"), JSON.stringify(stale) + "\n");
+    const service = new CommandDiscoveryService({ dataDir });
+    await service.loadPersisted();
+    const hints = await service.maybeDiscover(root);
+    expect(hints?.commands.test).toBe("node required.cjs");
+    expect(hints?.verificationCommands?.test).toBe("node required.cjs");
+    const resumed = new CommandDiscoveryService({ dataDir });
+    await resumed.loadPersisted();
+    expect(resumed.hints(root)).toEqual(hints);
   });
 
   it("keeps compatible current-version hints warm without a new discovery", async () => {
     const { root, dataDir } = await fixture();
-    await writeFile(join(dataDir, "command-hints.jsonl"), JSON.stringify({ discoveryVersion: "root-entrypoints-v1", cwd: root, commands: { test: "frozen warm command" }, summary: { test: "frozen warm command" }, discoveredAt: 1000 }) + "\n");
+    await writeFile(join(dataDir, "command-hints.jsonl"), JSON.stringify({ discoveryVersion: COMMAND_DISCOVERY_VERSION, cwd: root, commands: { test: "frozen warm command" }, summary: { test: "frozen warm command" }, discoveredAt: 1000 }) + "\n");
     const service = new CommandDiscoveryService({ dataDir, now: () => 2000 });
     await service.loadPersisted();
     const hints = await service.maybeDiscover(root);
@@ -79,7 +95,7 @@ describe("T1: invalidate only incompatible persisted discovery generations", () 
 
   it("does not let an incompatible later row replace a valid cached generation", async () => {
     const { root, dataDir } = await fixture();
-    const current = { discoveryVersion: "root-entrypoints-v1", cwd: root, commands: { test: "current" }, summary: { test: "current" }, discoveredAt: 1000 };
+    const current = { discoveryVersion: COMMAND_DISCOVERY_VERSION, cwd: root, commands: { test: "current" }, summary: { test: "current" }, discoveredAt: 1000 };
     const old = { cwd: root, commands: { test: "old" }, summary: { test: "old" }, discoveredAt: 500 };
     await writeFile(join(dataDir, "command-hints.jsonl"), [current, old].map(row => JSON.stringify(row)).join("\n") + "\n");
     const service = new CommandDiscoveryService({ dataDir }); await service.loadPersisted();

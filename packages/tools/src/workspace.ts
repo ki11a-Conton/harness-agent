@@ -16,7 +16,7 @@
  */
 import { promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
-import { isNodeErrorCode } from "@ar/contracts";
+import { parseManifestJson } from "./manifest-json.js";
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -65,7 +65,21 @@ interface RawPattern {
 
 /** Load the workspaces patterns from pnpm-workspace.yaml + package.json. */
 export async function loadWorkspacePatterns(root: string, signal?: AbortSignal): Promise<string[]> {
+  return (await readWorkspaceDeclaration(root, signal)) ?? [];
+}
+
+// An empty declared list is authoritative. Null preserves legacy discovery
+// in repositories with no declaration (including settings-only pnpm YAML).
+async function readWorkspaceDeclaration(root: string, signal?: AbortSignal): Promise<string[] | null> {
   const patterns: string[] = [];
+  let declared = false;
+  function collect(list: unknown) {
+    if (!Array.isArray(list)) return;
+    declared = true;
+    for (const item of list) {
+      if (typeof item === "string" && item.trim()) patterns.push(item.trim());
+    }
+  }
   const read = async (name: string) => {
     signal?.throwIfAborted();
     const contents = await fs.readFile(join(root, name), { encoding: "utf8", signal }).catch(() => {
@@ -78,60 +92,36 @@ export async function loadWorkspacePatterns(root: string, signal?: AbortSignal):
 
   const pnpmYaml = await read("pnpm-workspace.yaml");
   if (pnpmYaml) {
-    const lines = pnpmYaml.split("\n");
-    let inPackages = false;
-    const stopRe = /^[A-Za-z_][\w.-]*\s*:/;
-    for (const raw of lines) {
-      const line = raw.replace(/\r$/, "");
-      if (/^\s*packages\s*:/.test(line)) {
-        inPackages = true;
-        // inline array form: packages: [ "a", "b" ]
-        const bracket = line.slice(line.indexOf(":") + 1).match(/\[([\s\S]*)\]$/);
-        if (bracket) {
-          for (const item of bracket[1]!.split(",")) pushItem(item, patterns);
-          inPackages = false;
-        }
-        continue;
-      }
-      if (!inPackages) continue;
-      const trimmed = line.trim();
-      if (trimmed === "" || trimmed.startsWith("#")) continue;
-      if (!/^\s+/.test(line) && stopRe.test(trimmed)) break; // next top-level key
-      pushItem(trimmed, patterns);
+    try {
+      const { parse } = await import("yaml");
+      const parsed = parse(pnpmYaml, { logLevel: "silent" }) as { packages?: unknown } | null;
+      collect(parsed?.packages);
+    } catch {
+      process.stderr.write("[degraded] workspace.parse-pnpm-manifest: invalid workspace YAML\n");
     }
   }
 
   const pkg = await read("package.json");
   if (pkg) {
     try {
-      const parsed = JSON.parse(pkg) as {
+      const parsed = parseManifestJson(pkg) as {
         workspaces?: string[] | { packages?: string[] };
       };
-      const ws = parsed.workspaces;
-      if (Array.isArray(ws)) patterns.push(...ws);
-      else if (ws && Array.isArray(ws.packages)) patterns.push(...ws.packages);
+      const ws = parsed?.workspaces;
+      collect(Array.isArray(ws) ? ws : ws?.packages);
     } catch (err) {
-      // P14-6: an unparsable root manifest falls through to the line-parser
-      // path — the failure is reported (manifest integrity evidence).
       process.stderr.write(`[degraded] workspace.parse-root-manifest: ${err instanceof Error ? err.message : String(err)}\n`);
     }
   }
 
-  return dedupe(patterns.filter((p) => typeof p === "string").map((p) => p.trim()).filter(Boolean));
-}
-
-function pushItem(trimmed: string, out: string[]): void {
-  const m = /^-\s*(.+)$/.exec(trimmed) ?? /^([^#].+)$/.exec(trimmed);
-  const raw = (m ? m[1]! : trimmed).trim().replace(/[,;]$/, "");
-  const unquoted = raw.replace(/^["']|["']$/g, "").trim();
-  if (unquoted) out.push(unquoted);
+  return declared ? [...new Set(patterns)] : null;
 }
 
 /** Convert a single glob pattern into a matching function over dir strings. */
 function globMatcher(pattern: string): (dir: string) => boolean {
   const normalized = pattern.replace(/^(?:\.\/)+/u, "").replace(/\/+$/u, "");
-  if (normalized === "**") return () => true;
-  const parts = normalized.split("/");
+  const parts = normalized.split("/").filter((part, i, all) => part !== "**" || all[i - 1] !== "**");
+  if (parts.length === 1 && parts[0] === "**") return () => true;
   let out = "^";
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]!;
@@ -222,14 +212,10 @@ export async function resolveWorkspace(
   signal?: AbortSignal,
 ): Promise<WorkspaceSettings> {
   const abs = resolve(root);
-  const patterns = await loadWorkspacePatterns(abs, signal);
-  if (patterns.length === 0) {
-    return { patterns: [], members: [], explicit: false, candidateDirs: candidateDirs ?? [] };
+  const patterns = await readWorkspaceDeclaration(abs, signal);
+  if (!patterns?.length) {
+    return { patterns: [], members: [], explicit: patterns !== null, candidateDirs: candidateDirs ?? [] };
   }
   const dirs = candidateDirs ?? (await listDirs(abs, signal));
   return { patterns, members: matchGlobDirs(patterns, dirs), explicit: true, candidateDirs: dirs };
-}
-
-function dedupe<T>(arr: T[]): T[] {
-  return [...new Set(arr)];
 }

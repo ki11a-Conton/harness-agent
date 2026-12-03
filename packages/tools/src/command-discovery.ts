@@ -18,6 +18,7 @@ import { classifyCommand } from "./command-classifier.js";
 import { promises as fs } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type { WorkingState } from "@ar/contracts";
+import { parseManifestJson } from "./manifest-json.js";
 import { isWorkspaceCandidateDirectory, LOCKFILE_TO_MANAGER, resolveWorkspace } from "./workspace.js";
 
 export type DiscoveredKind = "test" | "build" | "lint" | "typecheck" | "check" | "verify";
@@ -133,7 +134,7 @@ interface CommandDiscoveryOptions { includeInvocations?: boolean; signal?: Abort
 
 function parsePackageJson(text: string): PackageManifest | null {
   try {
-    const manifest: unknown = JSON.parse(text);
+    const manifest = parseManifestJson(text);
     return manifest !== null && typeof manifest === "object" ? manifest : null;
   } catch {
     return null;
@@ -174,7 +175,7 @@ function collectPackageScripts(
 
 function findPackageManifests(files: string[]): Array<{ file: string; dir: string }> {
   const nested = files
-    .filter((file) => file.endsWith("/package.json") && !file.startsWith("node_modules") && !file.startsWith(".git"))
+    .filter((file) => file.endsWith("/package.json"))
     .sort();
   return ["package.json", ...nested].map(file => ({ file, dir: dirname(file).split(sep).join("/") }));
 }

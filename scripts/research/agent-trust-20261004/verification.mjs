@@ -12,7 +12,7 @@ await mkdir(out, { recursive: true });
 const fixtureRoot = await mkdtemp(join(out, 'fixtures-'));
 const { createHarness } = await import(pathToFileURL(join(repo, 'packages/harness/dist/index.js')));
 const { createVerificationPlanner } = await import(pathToFileURL(join(repo, 'packages/harness/dist/verification-planner.js')));
-const { CommandDiscoveryService } = await import(pathToFileURL(join(repo, 'packages/harness/dist/command-discovery-service.js')));
+const { CommandDiscoveryService, COMMAND_DISCOVERY_VERSION } = await import(pathToFileURL(join(repo, 'packages/harness/dist/command-discovery-service.js')));
 const { TaskVerifier, ProcessExecutor, discoverCommands, summarize, planToVerificationSpecs, buildVerificationPlan } = await import(pathToFileURL(join(repo, 'packages/tools/dist/index.js')));
 const sourceSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
 const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim().length > 0;
@@ -109,8 +109,8 @@ await warmService.loadPersisted(); const warmHints = await warmService.maybeDisc
 const legacyHarnessDir = join(out, 'sessions', 'legacy-cache-harness'); await mkdir(legacyHarnessDir, { recursive: true });
 await writeFile(join(legacyHarnessDir, 'command-hints.jsonl'), legacyLine);
 const legacyHarness = await run('legacy-cache-harness', capCwd);
-receipts.push({ name: 'legacy-cache-upgrade', originalLegacyLine: legacyLine, originalLegacySha256: hash(legacyLine), hintsBeforeDiscovery, rediscoveredHints, harness: legacyHarness, passed: hintsBeforeDiscovery === undefined && rediscoveredHints.commands.test === 'node required-fail.cjs' && rediscoveredHints.discoveredAt === 2000 && rediscoveredHints.discoveryVersion === 'root-entrypoints-v1' && failedGate(legacyHarness) });
-receipts.push({ name: 'current-cache-warm-control', rediscoveredHints, warmHints, persistedLines: (await readFile(join(cacheDataDir, 'command-hints.jsonl'), 'utf8')).trim().split('\n'), passed: warmHints.commands.test === 'node required-fail.cjs' && warmHints.discoveredAt === 2000 && warmHints.discoveryVersion === 'root-entrypoints-v1' });
+receipts.push({ name: 'legacy-cache-upgrade', originalLegacyLine: legacyLine, originalLegacySha256: hash(legacyLine), hintsBeforeDiscovery, rediscoveredHints, harness: legacyHarness, passed: hintsBeforeDiscovery === undefined && rediscoveredHints.commands.test === 'node required-fail.cjs' && rediscoveredHints.discoveredAt === 2000 && rediscoveredHints.discoveryVersion === COMMAND_DISCOVERY_VERSION && failedGate(legacyHarness) });
+receipts.push({ name: 'current-cache-warm-control', rediscoveredHints, warmHints, persistedLines: (await readFile(join(cacheDataDir, 'command-hints.jsonl'), 'utf8')).trim().split('\n'), passed: warmHints.commands.test === 'node required-fail.cjs' && warmHints.discoveredAt === 2000 && warmHints.discoveryVersion === COMMAND_DISCOVERY_VERSION });
 
 const changedPaths = ['src/a.test.ts;node marker.cjs;tail.test.ts', 'src/space name.test.ts', 'src/quoted"name.test.ts'];
 const changedCwd = await fixture('changed-path-no-interpolation', {}, { 'pass.cjs': 'console.log("TEST_ENTRYPOINT_RAN");\n', 'marker.cjs': 'require("node:fs").writeFileSync("injected.txt","bad");\n' });
