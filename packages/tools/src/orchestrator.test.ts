@@ -124,7 +124,7 @@ describe("ToolRegistry (TOOL-001)", () => {
 describe("ToolOrchestrator pipeline (TOOL-002)", () => {
   function makeOrch(opts: {
     approval?: ApprovalResolver;
-    events?: RecordingSink;
+    events?: EventSink;
   } = {}) {
     const registry = new ToolRegistry();
     registry.register(readFileTool);
@@ -330,6 +330,31 @@ describe("ToolOrchestrator pipeline (TOOL-002)", () => {
     expect(result.output).toBe("hello world");
     expect(sink.events.map((e) => e.type)).toContain("approval.created");
     expect(sink.events.map((e) => e.type)).toContain("approval.resolved");
+  });
+
+  it.each(["allow", "deny"] as const)("can %s a pending request directly from approval.created", async decision => {
+    const store = new InMemoryApprovalStore();
+    const controller = new AbortController();
+    let pendingAtPublication = false;
+    const orch = makeOrch({
+      approval: new StoreApprovalResolver(store),
+      events: {
+        async emit(sessionId, type, payload) {
+          if (type !== "approval.created") return;
+          const pending = store.listPending(sessionId).find(request => request.id === payload.approvalId);
+          pendingAtPublication = pending !== undefined;
+          if (pending) store.resolve(pending.id, decision);
+          else controller.abort();
+        },
+      },
+    });
+    const result = await orch.execute(req("read_file", { path: join(ws, "hello.txt") }), ctx({
+      permissions: policy([{ action: "read", resource: "file", pattern: "**/*", effect: "ask" }]),
+      signal: controller.signal,
+    }));
+    expect(pendingAtPublication).toBe(true);
+    expect(result.status).toBe(decision === "allow" ? "success" : "denied");
+    expect(store.listDecisions(SID).map(record => record.value)).toEqual([decision]);
   });
 
   it("approval: deny returns APPROVAL_DENIED", async () => {

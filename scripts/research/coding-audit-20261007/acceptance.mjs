@@ -214,12 +214,16 @@ export async function runCodingAcceptance(outputDir = '.ci/coding-acceptance', e
       check('Web follow-up gets its own verification approval', runs.webFollowup.approvals === 1);
       check('restored session runs a new turn', runs.webFollowup.event.turnId !== runs.webCoding.event.turnId);
       runs.webFinalShutdown = await stopWeb(); child = undefined;
-      await writeFile(join(output, 'web-frames.json'), JSON.stringify(frames, null, 2));
     } finally {
       try { if (stream) await stream.cancel(); }
       finally {
         try { if (child) { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); await childExit; } }
-        finally { await writeFile(join(output, 'web-process.log'), webLogs); }
+        finally {
+          await Promise.all([
+            writeFile(join(output, 'web-process.log'), webLogs),
+            writeFile(join(output, 'web-frames.json'), JSON.stringify(frames, null, 2)),
+          ]);
+        }
       }
     }
     const sourceSha = entrypoints.sourceSha ?? (await command('git', ['rev-parse', 'HEAD'], sourceRoot)).stdout.trim();

@@ -515,14 +515,17 @@ export class ToolOrchestrator {
       expiresAt: this.now() + this.approvalExpiresMs,
     };
     await this.emit("tool.permission_requested", request, context, { approvalId: approvalRequest.id });
-    await this.emit("approval.created", request, context, {
-      approvalId: approvalRequest.id,
-      target: approvalRequest.target,
-      reason: approvalRequest.reason,
-      expiresAt: approvalRequest.expiresAt,
-    });
-
-    const approval = await this.approval.resolve(approvalRequest, context.signal);
+    // The store registers its waiter synchronously. A consumer can act on the
+    // creation event as soon as it is published, even before emit returns.
+    const [approval] = await Promise.all([
+      this.approval.resolve(approvalRequest, context.signal),
+      this.emit("approval.created", request, context, {
+        approvalId: approvalRequest.id,
+        target: approvalRequest.target,
+        reason: approvalRequest.reason,
+        expiresAt: approvalRequest.expiresAt,
+      }),
+    ]);
     await this.emit("approval.resolved", request, context, { approvalId: approvalRequest.id, value: approval.value });
     await this.emit("tool.permission_resolved", request, context, { effect: approval.value, approvalId: approvalRequest.id });
 
