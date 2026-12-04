@@ -520,7 +520,7 @@ function depthOf(rel: string): number {
   return rel === "." ? 0 : rel.split("/").length;
 }
 
-/** Walk a directory's immediate children (used by repo_tree to avoid re-list). */
+/** Serialize a native path using slash separators, preserving literal POSIX backslashes. */
 export function normalizeSlashes(p: string): string {
   return p.split(sep).join("/");
 }

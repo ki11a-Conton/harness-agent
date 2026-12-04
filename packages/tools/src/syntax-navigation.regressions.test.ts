@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -22,15 +22,19 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
 });
 
-async function search(symbol: string, path = ".", maxResults = 100) {
+async function runSearch(symbol: string, path = ".", maxResults = 100, mode: "lexical" | "syntax" = "syntax") {
   const ctx: ToolExecutionContext = {
     cwd: root, sessionId: newSessionId(), turnId: newTurnId(), agentId: newAgentId(), signal: new AbortController().signal,
     permissions: { rules: [{ action: "read", resource: "file", effect: "allow" }] },
     sandboxPolicy: { filesystem: { mode: "read-only" }, network: { mode: "deny" }, process: {} },
   };
   const id = newToolCallId();
-  const result = await orch.execute({ id, sessionId: ctx.sessionId, turnId: ctx.turnId, agentId: ctx.agentId,
-    call: { id, name: "symbol_search", args: { symbol, path, mode: "syntax", maxResults } } }, ctx);
+  return orch.execute({ id, sessionId: ctx.sessionId, turnId: ctx.turnId, agentId: ctx.agentId,
+    call: { id, name: "symbol_search", args: { symbol, path, mode, maxResults } } }, ctx);
+}
+
+async function search(symbol: string, path = ".", maxResults = 100, mode: "lexical" | "syntax" = "syntax") {
+  const result = await runSearch(symbol, path, maxResults, mode);
   expect(result.status).toBe("success");
   return result.output as SymbolSearchToolOutput;
 }
@@ -127,4 +131,52 @@ it("indexes children of a re-included directory and keeps ancestor file exclusio
   for (const scope of ["src/gen/omit", "src/gen/omit/view.ts", "src/gen/keep/skip.generated.ts"]) {
     expect((await search("Widget", scope)).hits).toHaveLength(0);
   }
+});
+
+it.skipIf(process.platform === "win32").each(["lexical", "syntax"] as const)(
+  "%s hits round-trip to their original file when a POSIX basename contains a backslash", async mode => {
+    const nested = "release/rates.ts", literal = "release\\rates.ts";
+    await mkdir(join(root, "release"));
+    await writeFile(join(root, nested), "export const NestedRate = 1;\n");
+    await writeFile(join(root, literal), "export const LiteralRate = 2;\n");
+    for (const [name, file] of [["LiteralRate", literal], ["NestedRate", nested]] as const) {
+      for (const scope of file === nested ? [".", file] : ["."]) {
+        const hits = (await search(name, scope, 100, mode)).hits;
+        expect(hits.map(hit => hit.file)).toEqual([file]);
+        expect(await readFile(join(root, hits[0]!.file), "utf8")).toContain(name);
+      }
+    }
+    expect((await runSearch("LiteralRate", literal, 100, mode)).status).toBe("denied");
+  },
+);
+
+it.skipIf(process.platform === "win32")("applies directory ignore rules to native path components", async () => {
+  const literal = "release\\rates.ts";
+  await mkdir(join(root, "release"));
+  await writeFile(join(root, ".gitignore"), "/release/rates.ts\n");
+  const body = "export const Widget = 1;";
+  await writeFile(join(root, "release/rates.ts"), body);
+  await writeFile(join(root, literal), body);
+  expect((await search("Widget")).hits.map(hit => hit.file)).toEqual([literal]);
+  expect((await search("Widget", "release/rates.ts")).hits).toEqual([]);
+});
+
+it("locates a multiline Go method at the line containing its name in both search modes", async () => {
+  const body = "package rates\r\ntype Rates struct{}\r\nfunc (\r\n  r Rates,\r\n) Quote() int { return 1 }\r\n";
+  await writeFile(join(root, "rates.go"), body);
+  for (const mode of ["lexical", "syntax"] as const) {
+    const result = await search("Quote", "rates.go", 100, mode);
+    expect(result.hits.map(hit => hit.line)).toEqual([5]);
+    expect(body.split("\r\n")[result.hits[0]!.line - 1]).toContain("Quote");
+  }
+});
+
+it("keeps the requested name visible when a fallback declaration exceeds the excerpt budget", async () => {
+  const body = "package rates\ntype Rates struct{}\nfunc (r " + " ".repeat(2500) + "Rates) Price() int { return 1 }\n";
+  await writeFile(join(root, "rates.go"), body);
+  const { hits } = await search("Price", "rates.go", 100, "lexical");
+  expect(hits).toHaveLength(1);
+  expect(hits[0]).toMatchObject({ line: 3, truncated: true });
+  expect(hits[0]!.text).toContain("Price");
+  expect(hits[0]!.text.length).toBeLessThanOrEqual(2000);
 });

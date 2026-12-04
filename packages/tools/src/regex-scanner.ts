@@ -5,7 +5,7 @@ export const REGEX_SEARCH_BUDGET_MS = 5000;
 
 export interface GrepMatchPosition { line: number; column: number; matchLength: number }
 interface PendingScan<T> { resolve: (matches: T) => void; reject: (error: Error) => void }
-export interface SymbolMatch { line: number; kind: string; name: string; text: string }
+export interface SymbolMatch { line: number; kind: string; name: string; text: string; truncated?: true }
 
 // Pure computation only: this worker has no filesystem, child-process, or
 // network operations. A data URL makes plain Node dist, development loaders,
@@ -13,7 +13,7 @@ export interface SymbolMatch { line: number; kind: string; name: string; text: s
 const SOURCE = String.raw`
 import { parentPort, workerData } from "node:worker_threads";
 const expression = workerData.mode === "symbols" ? null : new RegExp(workerData.pattern, workerData.caseSensitive ? "" : "i");
-const symbols = workerData.mode === "symbols" ? workerData.patterns.map(p => ({ kind: p.kind, expression: new RegExp(p.source, p.flags) })) : null;
+const symbols = workerData.mode === "symbols" ? workerData.patterns.map(p => ({ kind: p.kind, expression: new RegExp(p.source, p.flags.includes("d") ? p.flags : p.flags + "d") })) : null;
 const want = workerData.want ? new RegExp(workerData.want, "i") : null;
 parentPort.on("message", ({ text, maxHits }) => {
   if (symbols) {
@@ -31,11 +31,23 @@ parentPort.on("message", ({ text, maxHits }) => {
       let found;
       while (matches.length < maxHits && (found = scanner.exec(text)) !== null) {
         if (!want || want.test(found[1])) {
-          const line = lineAt(found.index);
+          // A declaration can span lines before the captured name, e.g. a Go receiver.
+          const nameStart = found.indices[1][0];
+          const line = lineAt(nameStart);
           const key = JSON.stringify([line, found[1]]);
           if (!seen.has(key)) {
             seen.add(key);
-            matches.push({ line, kind, name: found[1], text: found[0].slice(0, workerData.maxLine) });
+            const matched = found[0], name = found[1], cap = workerData.maxLine;
+            if (matched.length <= cap) {
+              matches.push({ line, kind, name, text: matched });
+            } else {
+              const context = Math.floor(Math.max(0, cap - name.length) / 2);
+              let start = Math.max(0, Math.min(matched.length - cap, nameStart - found.index - context));
+              if (start > 0 && /[\uDC00-\uDFFF]/u.test(matched[start])) start++;
+              let end = Math.min(matched.length, start + cap);
+              if (end > start && /[\uD800-\uDBFF]/u.test(matched[end - 1])) end--;
+              matches.push({ line, kind, name, text: matched.slice(start, end), truncated: true });
+            }
           }
         }
         if (found[0].length === 0) scanner.lastIndex++;

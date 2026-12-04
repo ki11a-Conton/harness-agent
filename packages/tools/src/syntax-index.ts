@@ -5,7 +5,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { Parser as ParserType, Language as LanguageType, Node } from "@vscode/tree-sitter-wasm";
 import ignore, { type Ignore } from "ignore";
-import { resolveSearchScope } from "./navigate.js";
+import { normalizeSlashes, resolveSearchScope } from "./navigate.js";
 
 const require = createRequire(import.meta.url);
 // The upstream runtime is UMD; native ESM cannot infer its named exports.
@@ -15,7 +15,6 @@ const extensions: Record<string, string> = { ".ts": "typescript", ".mts": "types
 const skipped = new Set([".git", "node_modules", "dist", "build", "out", "coverage", "target", ".venv", "venv", "__pycache__", ".cache", ".harness", ".harness-agent"]);
 const MAX_BYTES = 512 * 1024;
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const slash = (path: string) => path.replace(/\\/g, "/");
 const init = () => initialization ??= Parser.init({ locateFile: file => join(wasmDir, file) }).catch(error => {
   initialization = undefined;
   throw error;
@@ -158,7 +157,7 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   const expectedPath = (name: string) => resolve(realRoot, relative(scope.root, name));
   const enterDirectory = async (directory: string, inherited: IgnoreLayer[]): Promise<IgnoreLayer[] | undefined> => {
     const rules = inherited.map(rule => {
-      const rel = slash(relative(rule.base, directory));
+      const rel = normalizeSlashes(relative(rule.base, directory));
       if (!rel || !rule.matcher.ignores(rel + "/")) return rule;
       // A deeper rule re-included this directory. The ignore library also
       // checks parents, so carry that admission into this layer for its children.
@@ -182,7 +181,7 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   const ignored = (name: string, directory: boolean, rules: IgnoreLayer[]) => {
     let excluded = false;
     for (const rule of rules) {
-      const rel = slash(relative(rule.base, name));
+      const rel = normalizeSlashes(relative(rule.base, name));
       if (!rel || rel === ".." || rel.startsWith("../")) continue;
       const test = rule.matcher.test(rel + (directory ? "/" : ""));
       if (test.ignored) excluded = true; else if (test.unignored) excluded = false;
@@ -232,7 +231,7 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
       result.complete &&= parsed.complete;
       if (tagsTotal + parsed.tags.length > 100000) { result.skippedFiles++; result.complete = false; return; }
       tagsTotal += parsed.tags.length;
-      result.files.push({ file: slash(relative(scope.root, name)), sha256: hash(bytes), language,
+      result.files.push({ file: normalizeSlashes(relative(scope.root, name)), sha256: hash(bytes), language,
         tags: parsed.tags.map(tag => ({ ...tag })) });
     } catch (error) { if (signal?.aborted) throw error; result.skippedFiles++; result.complete = false; }
   };

@@ -1,5 +1,6 @@
-import { expect, it } from "vitest";
-import { rankRelevantFiles } from "./relevant-code-map.js";
+import { expect, it, vi } from "vitest";
+import * as syntax from "./syntax-index.js";
+import { buildRelevantCodeMap, rankRelevantFiles } from "./relevant-code-map.js";
 
 /** Previous deployed transition formula, used as an independent numeric oracle. */
 function previousRank(seed: number[], links: Map<number, number>[]): number[] {
@@ -42,4 +43,28 @@ it("retains equal scores and the exact query prior when no reference links are p
   expect(scores[0]).toBeCloseTo(0.1, 14);
   expect(scores[1]).toBeCloseTo(0.9, 14);
   expect(rankRelevantFiles([], [])).toEqual([]);
+});
+
+it("admits only the remaining graph edge and keeps counting its later references", async () => {
+  const tag = (name: string, role: syntax.SyntaxTag["role"]): syntax.SyntaxTag =>
+    ({ name, role, kind: role, line: 1, endLine: 1, column: 1, text: name });
+  const file = (name: string, tags: syntax.SyntaxTag[]): syntax.SyntaxFile =>
+    ({ file: name + ".ts", sha256: name, language: "typescript", tags });
+  const names = Array.from({ length: 200 }, (_, i) => "sink" + i);
+  const refs = names.map(name => tag(name, "reference"));
+  // 99 * 200 + 199 distinct links leave one slot in the graph.
+  const files = [
+    ...names.map(name => file(name, [tag(name, "definition")])),
+    ...Array.from({ length: 100 }, (_, i) => file("caller" + i, i === 99 ? refs.slice(1) : refs)),
+    file("first", [tag("FocusOne", "definition"), tag("SharedTarget", "definition")]),
+    file("second", [tag("FocusTwo", "definition"), tag("SharedTarget", "definition")]),
+    file("last", [tag("FocusThree", "definition"), tag("SharedTarget", "reference"), tag("SharedTarget", "reference")]),
+  ];
+  const index = vi.spyOn(syntax, "buildSyntaxIndex").mockResolvedValueOnce({
+    files, complete: true, skippedFiles: 0, fingerprint: "fixture", indexer: "tree-sitter-wasm-v1",
+  });
+  try {
+    const map = await buildRelevantCodeMap({ root: ".", query: "`FocusOne` `FocusTwo` `FocusThree`", maxTokens: 4000 });
+    expect(map.edges.filter(edge => edge.from === "last.ts")).toEqual([{ from: "last.ts", to: "first.ts", weight: 2 }]);
+  } finally { index.mockRestore(); }
 });

@@ -6,7 +6,7 @@ export interface RelevantCodeMap {
   scope?: string;
   indexer: "tree-sitter-wasm-v1"; semantic: false;
   fingerprint: string; filesIndexed: number; complete: boolean; truncated: boolean;
-  files: { path: string; sha256: string; score: number; symbols: { name: string; line: number; endLine: number; text: string }[] }[];
+  files: { path: string; sha256: string; score: number; symbols: { name: string; line: number; endLine: number; text: string; truncated?: true }[] }[];
   edges: { from: string; to: string; weight: number }[];
 }
 
@@ -65,14 +65,19 @@ export async function buildRelevantCodeMap(input: { root: string; query: string;
     + (file.file.toLowerCase().includes(token) ? 8 : 0)
     + file.tags.reduce((sum, tag) => sum + (tag.name.toLowerCase().includes(token) ? (tag.role === "definition" ? 6 : 1) : 0), 0), 0));
   let edgeCount = 0;
+  let graphLimited = false;
   for (const [i, file] of index.files.entries()) {
     input.signal?.throwIfAborted();
     for (const tag of file.tags) {
-      if (tag.role === "definition" || tag.name.length < 3 || edgeCount >= 20000) continue;
+      if (tag.role === "definition" || tag.name.length < 3) continue;
       const targets = definitions.get(tag.name.toLowerCase()); if (!targets || targets.size > 8) continue;
       for (const target of targets) if (target !== i) {
-        if (!links[i]!.has(target)) edgeCount++;
-        links[i]!.set(target, (links[i]!.get(target) ?? 0) + 1);
+        const weight = links[i]!.get(target);
+        if (weight === undefined) {
+          if (edgeCount >= 20000) { graphLimited = true; continue; }
+          edgeCount++;
+        }
+        links[i]!.set(target, (weight ?? 0) + 1);
       }
     }
   }
@@ -82,23 +87,35 @@ export async function buildRelevantCodeMap(input: { root: string; query: string;
   // Graph scores and path tie-breaking still determine order within a tier.
   const ordered = index.files.map((file, i) => ({ file, score: scores[i]! + 2 * exactTiers[i]! }))
     .sort((a, b) => b.score - a.score || a.file.file.localeCompare(b.file.file, "en"));
-  const truncated = ordered.length > 12;
-  const output: RelevantCodeMap = { query: input.query, ...(input.path === undefined ? {} : { scope: input.path }), indexer: index.indexer, semantic: false, fingerprint: index.fingerprint,
-    filesIndexed: index.files.length, complete: index.complete && edgeCount < 20000 && !truncated, truncated, files: [], edges: [] };
+  let truncated = graphLimited || ordered.length > 12;
+  const files: RelevantCodeMap["files"] = [];
+  const edges: RelevantCodeMap["edges"] = [];
   const tagPriority = (name: string) => {
     if (exactSymbols.has(name)) return 2;
     const normalized = name.toLowerCase();
     return tokens.some(token => normalized.includes(token)) ? 1 : 0;
   };
   for (const { file, score } of ordered.slice(0, 12)) {
-    const tags = file.tags.filter(tag => tag.role === "definition").sort((a, b) =>
-      tagPriority(b.name) - tagPriority(a.name) || a.line - b.line).slice(0, 8);
-    output.files.push({ path: file.file, sha256: file.sha256, score, symbols: tags.map(({ name, line, endLine, text }) => ({ name, line, endLine, text })) });
+    const definitions = file.tags.filter(tag => tag.role === "definition").sort((a, b) =>
+      tagPriority(b.name) - tagPriority(a.name) || a.line - b.line);
+    if (definitions.length > 8) truncated = true;
+    const symbols = definitions.slice(0, 8).map(({ name, line, endLine, text, truncated: clipped }) =>
+      ({ name, line, endLine, text, ...(clipped ? { truncated: clipped } : {}) }));
+    files.push({ path: file.file, sha256: file.sha256, score, symbols });
   }
-  const selected = new Set(output.files.map(file => file.path));
-  for (const [i, targets] of links.entries()) for (const [j, weight] of targets) if (selected.has(index.files[i]!.file) && selected.has(index.files[j]!.file) && output.edges.length < 40) {
-    output.edges.push({ from: index.files[i]!.file, to: index.files[j]!.file, weight });
+  const selected = new Set(files.map(file => file.path));
+  for (const [i, targets] of links.entries()) {
+    const from = index.files[i]!.file;
+    if (!selected.has(from)) continue;
+    for (const [j, weight] of targets) {
+      const to = index.files[j]!.file;
+      if (!selected.has(to)) continue;
+      if (edges.length === 40) { truncated = true; break; }
+      edges.push({ from, to, weight });
+    }
   }
+  const output: RelevantCodeMap = { query: input.query, ...(input.path === undefined ? {} : { scope: input.path }), indexer: index.indexer, semantic: false, fingerprint: index.fingerprint,
+    filesIndexed: index.files.length, complete: index.complete && !truncated, truncated, files, edges };
   while (Buffer.byteLength(JSON.stringify(output)) > maxTokens * 4) {
     output.truncated = true;
     output.complete = false;

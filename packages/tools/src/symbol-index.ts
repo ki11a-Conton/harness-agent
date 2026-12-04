@@ -2,8 +2,7 @@ import { opendir, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { isNodeErrorCode } from "@ar/contracts";
-import { normalizePath } from "@ar/security";
-import { resolveSearchScope } from "./navigate.js";
+import { normalizeSlashes, resolveSearchScope } from "./navigate.js";
 import { IndexedSourceError, MAX_INDEXED_SOURCE_BYTES, readIndexedSource as readFile } from "./indexed-source-reader.js";
 
 /**
@@ -415,7 +414,7 @@ async function buildRootIndex(
       signal.throwIfAborted();
       if (!st.isFile()) { summary.unreadableFiles++; summary.complete = false; continue; }
       if (st.size > MAX_INDEXED_SOURCE_BYTES) { summary.skippedOversizedFiles++; summary.complete = false; continue; }
-      const rel = normalizePath(relative(root, file));
+      const rel = normalizeSlashes(relative(root, file));
       const existing = previous?.files.get(rel);
       const cacheFile = st.size <= MAX_CACHED_FILE_BYTES && cachedContentBytes + st.size * 2 <= MAX_SCOPE_CONTENT_BYTES;
       if (cacheFile && !forceRefresh && existing?.content !== undefined && existing.mtimeMs === st.mtimeMs && existing.ctimeMs === st.ctimeMs && existing.size === st.size) {

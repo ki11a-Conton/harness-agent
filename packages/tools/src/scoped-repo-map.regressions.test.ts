@@ -151,3 +151,43 @@ it("prices truncation metadata before admitting the last symbol at a byte bounda
   expect(limited).toMatchObject({ truncated: true, complete: false });
   expect(Buffer.byteLength(JSON.stringify(limited))).toBeLessThanOrEqual(maxTokens * 4);
 });
+
+it.each([8, 9])("reports actual omissions at the per-file declaration limit (%i declarations)", async count => {
+  const source = Array.from({ length: count }, (_, i) => "export const marker" + i + " = 1;").join("\n");
+  const root = await fixture({ "list.ts": source });
+  const result = await buildRelevantCodeMap({ root, query: "`marker" + (count - 1) + "`", maxTokens: 4000 });
+  expect(result.files[0]?.symbols).toHaveLength(Math.min(count, 8));
+  expect(result.files[0]?.symbols[0]?.name).toBe("marker" + (count - 1));
+  expect(result).toMatchObject({ complete: count <= 8, truncated: count > 8 });
+});
+
+it.each([40, 41])("reports actual omissions at the displayed edge limit (%i links)", async count => {
+  const files: Record<string, string> = {};
+  let remaining = count;
+  for (let i = 0; i < 7; i++) {
+    const refs: string[] = [];
+    for (let j = 0; j < 7 && remaining > 0; j++) {
+      if (i !== j) { refs.push("rate" + j); remaining--; }
+    }
+    files["part" + i + ".ts"] = "export const rate" + i + " = 1;\n[" + refs.join(", ") + "];\n";
+  }
+  const root = await fixture(files);
+  const map = await buildRelevantCodeMap({ root, query: "rate", maxTokens: 4000 });
+  expect(map.edges).toHaveLength(40);
+  expect(map).toMatchObject({ complete: count === 40, truncated: count > 40 });
+});
+
+it("retains the syntax index's truncation marker on a clipped symbol excerpt", async () => {
+  const root = await fixture({ "long.ts": "/*" + "x".repeat(400) + "*/ export const longTarget = 1;" });
+  const map = await buildRelevantCodeMap({ root, query: "longTarget", maxTokens: 4000 });
+  expect(map.files[0]?.symbols[0]).toMatchObject({ name: "longTarget", truncated: true });
+});
+
+it.skipIf(process.platform === "win32")("keeps literal POSIX backslashes distinct in ranked files", async () => {
+  const paths = ["release/rates.ts", "release\\rates.ts"];
+  const root = await fixture({ [paths[0]!]: "export const nestedRate = 1;", [paths[1]!]: "export const literalRate = 2;" });
+  const map = await buildRelevantCodeMap({ root, query: "literalRate", maxTokens: 4000 });
+  expect(map.files.map(file => [file.path, file.symbols[0]?.name])).toEqual([
+    [paths[1], "literalRate"], [paths[0], "nestedRate"],
+  ]);
+});
