@@ -259,3 +259,53 @@ it("never uses line selection to bypass the original file hash", async () => {
   expect(writes.count).toBe(0);
   expect(await readFile(f.path, "utf8")).toBe("inserted\nrepeat\nrepeat\n");
 });
+
+it("shows both distant edits in a receipt without reporting untouched lines as changed", async () => {
+  const middle = Array.from({ length: 80 }, (_, i) => "unchanged " + i);
+  const original = ["fee: 1", ...middle, "tax: 2"].join("\n");
+  const f = await fixture(original);
+  const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, edits: [
+    { oldText: "tax: 2", newText: "tax: 4" },
+    { oldText: "unchanged 40", newText: "unchanged 40" },
+    { oldText: "fee: 1", newText: "fee: 3" },
+  ] }, f.context);
+  expect(result.status).toBe("success");
+  expect(result.output?.diff).toEqual(["- fee: 1", "- tax: 2", "+ fee: 3", "+ tax: 4"]);
+  expect(result.output?.sha256).toBe(hash(["fee: 3", ...middle, "tax: 4"].join("\n")));
+  expect(writes.count).toBe(1);
+});
+
+it("aligns later receipt lines after a multiline edit with a BOM and mixed terminators", async () => {
+  const f = await fixture("\uFEFFfirst\r\nkeep🙂\nkeep2\r\nlast");
+  const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, edits: [
+    { oldText: "first", newText: "one\ntwo" }, { oldText: "last", newText: "done" },
+  ] }, f.context);
+  expect(result.output?.diff).toEqual(["- \uFEFFfirst\r", "- last", "+ \uFEFFone\r", "+ two\r", "+ done"]);
+  expect(await readFile(f.path, "utf8")).toBe("\uFEFFone\r\ntwo\r\nkeep🙂\nkeep2\r\ndone");
+});
+
+it("shares the receipt budget across distant edits and counts only their changed lines", async () => {
+  const jobs = Array.from({ length: 9 }, (_, i) => ({ oldText: "old" + i, newText: "new" + i }));
+  const f = await fixture(jobs.map(edit => edit.oldText).join("\nsame\nsame\n"));
+  const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, edits: jobs }, f.context);
+  expect(result.output?.diff).toEqual([
+    ...jobs.slice(0, 6).map(edit => "- " + edit.oldText), "…9 line(s) removed",
+    ...jobs.slice(0, 6).map(edit => "+ " + edit.newText), "…9 line(s) added",
+  ]);
+});
+
+it("does not charge an intact line to a neighboring edit that removes its preceding line", async () => {
+  const f = await fixture("drop\nkept\nend");
+  const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, edits: [
+    { oldText: "drop\n", newText: "" }, { oldText: "end", newText: "END" },
+  ] }, f.context);
+  expect(result.output?.diff).toEqual(["- drop", "- end", "+ END"]);
+});
+
+it("shows each touched line once when several anchors share it", async () => {
+  const f = await fixture("a=10, b=20\nkeep\nlast\n");
+  const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, edits: [
+    { oldText: "20", newText: "21" }, { oldText: "10", newText: "11" }, { oldText: "last", newText: "final" },
+  ] }, f.context);
+  expect(result.output?.diff).toEqual(["- a=10, b=20", "- last", "+ a=11, b=21", "+ final"]);
+});

@@ -191,7 +191,7 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
         // pi follows the same boundary: a diff failure must not follow a write.
         const output: EditFileOutput = {
           path: target,
-          diff: lineDiff(before, res.content),
+          diff: lineDiff(before, res.content, undefined, res.batchSpans),
           sha256: createHash("sha256").update(res.content, "utf8").digest("hex"),
           ...(isRange ? { replacedLines: res.count } : { replacements: res.count }),
         };

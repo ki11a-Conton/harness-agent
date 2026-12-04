@@ -30,6 +30,12 @@ export interface ApplyReplaceOptions {
   requireUnique?: boolean;
 }
 
+interface ReplacementSpan {
+  start: number;
+  end: number;
+  insertedLength: number;
+}
+
 export interface ApplyResult {
   ok: boolean;
   content: string;
@@ -37,6 +43,8 @@ export interface ApplyResult {
   count: number;
   /** Non-overlapping matches for ordinary replacements. A uniqueness failure stops at the second candidate. */
   matched: number;
+  /** Changed spans in original UTF-16 offsets, ordered by the batch preflight. */
+  batchSpans?: ReplacementSpan[];
   ambiguous?: true;
   /** Diagnostic read window only; it never authorizes a replacement. */
   reread?: { offset: number; limit: number };
@@ -305,17 +313,22 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
     if (previous.end > current.start) return fail(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap; merge them into one edit`);
   }
   const parts = [bom];
+  const batchSpans: ReplacementSpan[] = [];
   let cursor = 0;
   for (const edit of planned) {
     const start = view.nextOriginalOffset(edit.start);
+    const end = view.nextOriginalOffset(edit.end);
     const replacement = edit.text.includes("\n") ? replacementEol(edit.text, localEol(body, start)) : edit.text;
     parts.push(body.slice(cursor, start), replacement);
-    cursor = view.nextOriginalOffset(edit.end);
+    if (end - start !== replacement.length || !body.startsWith(replacement, start)) {
+      batchSpans.push({ start: bom.length + start, end: bom.length + end, insertedLength: replacement.length });
+    }
+    cursor = end;
   }
   parts.push(body.slice(cursor));
   const next = parts.join("");
   if (next === content) return fail("batch replacements produced no change");
-  return { ok: true, content: next, count: planned.length, matched: planned.length };
+  return { ok: true, content: next, count: planned.length, matched: planned.length, batchSpans };
 }
 
 /** Structured line-range edit: replace lines [lineStart..lineEnd] (1-based,
@@ -390,12 +403,47 @@ export function applyLineRange(
  * Emit at most maxLines per side; long lines retain bounded, detached head/tail
  * text with an explicit truncation marker. This is a preview, not verification.
  */
-export function lineDiff(before: string, after: string, maxLines = 6): string[] {
+export function lineDiff(
+  before: string, after: string, maxLines = 6, batchSpans: readonly ReplacementSpan[] = [],
+): string[] {
   if (before === after) return ["(no change)"];
-  const lineEnd = (text: string, start: number) => {
-    const end = text.indexOf("\n", start);
-    return end < 0 ? text.length : end;
-  };
+  const removed: string[] = [], added: string[] = [];
+  let removedCount = 0, addedCount = 0;
+  function collect(oldText: string, newText: string) {
+    if (oldText === newText) return;
+    const bounds = changedLineBounds(oldText, newText);
+    removedCount += appendDiffLines(oldText, bounds.beforeStart, bounds.beforeEnd, "- ", maxLines, removed);
+    addedCount += appendDiffLines(newText, bounds.afterStart, bounds.afterEnd, "+ ", maxLines, added);
+  }
+
+  // An untouched LF separates consecutive replacement windows, even when a
+  // neighboring edit adds or removes lines. Skip complete lines inside that
+  // gap and retain each partial edge in its respective comparison.
+  let oldStart = 0, newStart = 0, delta = 0;
+  for (let i = 1; i < batchSpans.length; i++) {
+    const previous = batchSpans[i - 1]!;
+    delta += previous.insertedLength - (previous.end - previous.start);
+    const gap = before.slice(previous.end, batchSpans[i]!.start);
+    const firstLF = gap.indexOf("\n");
+    if (firstLF < 0) continue;
+    const lastLF = gap.lastIndexOf("\n");
+    const oldEnd = previous.end + firstLF + 1;
+    collect(before.slice(oldStart, oldEnd), after.slice(newStart, oldEnd + delta));
+    oldStart = previous.end + lastLF + 1;
+    newStart = oldStart + delta;
+  }
+  collect(before.slice(oldStart), after.slice(newStart));
+  if (removedCount > removed.length) removed.push(`…${removedCount} line(s) removed`);
+  if (addedCount > added.length) added.push(`…${addedCount} line(s) added`);
+  return [...removed, ...added];
+}
+
+function lineEnd(text: string, start: number): number {
+  const end = text.indexOf("\n", start);
+  return end < 0 ? text.length : end;
+}
+
+function changedLineBounds(before: string, after: string) {
   let beforeStart = 0, afterStart = 0;
   while (beforeStart <= before.length && afterStart <= after.length) {
     const b = lineEnd(before, beforeStart), a = lineEnd(after, afterStart);
@@ -411,27 +459,28 @@ export function lineDiff(before: string, after: string, maxLines = 6): string[] 
     if (beforeEnd - b !== afterEnd - a || before.slice(b, beforeEnd) !== after.slice(a, afterEnd)) break;
     beforeEnd = b - 1; afterEnd = a - 1;
   }
-  const out: string[] = [];
-  const preview = (line: string) => {
-    // Joining bounded code points detaches substrings from a potentially huge
-    // original backing string. Do not split a surrogate pair at either edge.
-    const copy = (text: string) => Array.from(text).join("");
-    if (line.length <= 1024) return copy(line);
-    const head = line.slice(0, 512).replace(/[\uD800-\uDBFF]$/, "");
-    const tail = line.slice(-512).replace(/^[\uDC00-\uDFFF]/, "");
-    return copy(head) + " … [truncated] … " + copy(tail);
-  };
-  const append = (text: string, start: number, end: number, prefix: string, action: string) => {
-    let count = 0, omitted = false;
-    for (let cursor = start; cursor <= end;) {
-      const next = lineEnd(text, cursor);
-      if (count >= maxLines) omitted = true;
-      else out.push(prefix + preview(text.slice(cursor, Math.min(next, end))));
-      count++; cursor = Math.min(next, end) + 1;
-    }
-    if (omitted) out.push(`…${count} line(s) ${action}`);
-  };
-  append(before, beforeStart, beforeEnd, "- ", "removed");
-  append(after, afterStart, afterEnd, "+ ", "added");
-  return out;
+  return { beforeStart, beforeEnd, afterStart, afterEnd };
+}
+
+function previewDiffLine(line: string): string {
+  // Joining bounded code points detaches substrings from a potentially huge
+  // original backing string. Do not split a surrogate pair at either edge.
+  const copy = (text: string) => Array.from(text).join("");
+  if (line.length <= 1024) return copy(line);
+  const head = line.slice(0, 512).replace(/[\uD800-\uDBFF]$/, "");
+  const tail = line.slice(-512).replace(/^[\uDC00-\uDFFF]/, "");
+  return copy(head) + " … [truncated] … " + copy(tail);
+}
+
+function appendDiffLines(
+  text: string, start: number, end: number, prefix: string, maxLines: number, output: string[],
+): number {
+  let count = 0;
+  for (let cursor = start; cursor <= end;) {
+    const next = Math.min(lineEnd(text, cursor), end);
+    if (output.length < maxLines) output.push(prefix + previewDiffLine(text.slice(cursor, next)));
+    count++;
+    cursor = next + 1;
+  }
+  return count;
 }
