@@ -92,7 +92,7 @@ export class JSONLEventStore implements EventStore {
   // process / store instance starts with an empty cache and re-reads from
   // disk on first touch — cross-process freshness is the SQLite store's job
   // (P5-3), not this store's.
-  private readonly cache = new Map<SessionId, AgentEvent[]>();
+  private readonly cache = new Map<SessionId, Promise<AgentEvent[]>>();
   /** P5-1: observable read traffic — total JSONL lines parsed. Lets the perf
    *  test prove linear (not quadratic) append behaviour without wall-clock
    *  thresholds. */
@@ -143,11 +143,13 @@ export class JSONLEventStore implements EventStore {
    *  are O(1) memory hits (single-process store; see class docs). */
   private load(sessionId: SessionId): Promise<AgentEvent[]> {
     const cached = this.cache.get(sessionId);
-    if (cached !== undefined) return Promise.resolve(cached);
-    return this.readEvents(sessionId).then((events) => {
-      this.cache.set(sessionId, events);
-      return events;
+    if (cached !== undefined) return cached;
+    const loading = this.readEvents(sessionId);
+    this.cache.set(sessionId, loading);
+    void loading.catch(() => {
+      if (this.cache.get(sessionId) === loading) this.cache.delete(sessionId);
     });
+    return loading;
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -191,7 +193,8 @@ export class JSONLEventStore implements EventStore {
       );
     }
     return this.enqueue(async () => {
-      const existing = await this.load(event.sessionId);
+      const loaded = this.load(event.sessionId);
+      const existing = await loaded;
       if (existing.some((e) => e.id === event.id)) {
         throw new Error(`duplicate event id: ${event.id}`);
       }
@@ -201,10 +204,12 @@ export class JSONLEventStore implements EventStore {
       // Stamp the ABI version so every persisted event is self-describing.
       // P2-35: durable append (write + fsync) so an acked event survives a crash.
       const stored: AgentEvent = { ...event, sequence, schemaVersion: EVENT_ABI_VERSION };
-      await mkdir(this.dataDir, { recursive: true });
       await appendDurable(this.filePath(event.sessionId), `${recordLine(stored)}`);
       // P5-2: keep the in-memory cache in sync so the next append/list is O(1).
       existing.push(stored);
+      // A reader after clearCache may have loaded the prefix before this write
+      // reached disk. Its snapshot cannot allocate the next sequence.
+      if (this.cache.get(event.sessionId) !== loaded) this.cache.delete(event.sessionId);
       return stored;
     });
   }
