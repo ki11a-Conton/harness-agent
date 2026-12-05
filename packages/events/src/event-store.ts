@@ -204,7 +204,14 @@ export class JSONLEventStore implements EventStore {
       // Stamp the ABI version so every persisted event is self-describing.
       // P2-35: durable append (write + fsync) so an acked event survives a crash.
       const stored: AgentEvent = { ...event, sequence, schemaVersion: EVENT_ABI_VERSION };
-      await appendDurable(this.filePath(event.sessionId), `${recordLine(stored)}`);
+      try {
+        await appendDurable(this.filePath(event.sessionId), recordLine(stored));
+      } catch (error) {
+        // A write may have reached the journal before sync or close failed.
+        // Recover the on-disk prefix before a retry allocates another sequence.
+        this.cache.delete(event.sessionId);
+        throw error;
+      }
       // P5-2: keep the in-memory cache in sync so the next append/list is O(1).
       existing.push(stored);
       // A reader after clearCache may have loaded the prefix before this write

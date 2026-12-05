@@ -70,3 +70,22 @@ it("can read a repaired journal after a shared cold read fails", async () => {
   expect(await store.nextSequence(sessionId)).toBe(0);
   expect((await store.append({ ...makeEvent(), sessionId })).sequence).toBe(0);
 });
+
+it.each([false, true])("resynchronizes after an append error (bytes written: %s)", async wroteBytes => {
+  const sessionId = newSessionId();
+  const store = new JSONLEventStore({ dataDir });
+  await store.append({ ...makeEvent(), sessionId });
+  const attempted = { ...makeEvent(), sessionId };
+  const actual = await vi.importActual<typeof import("@ar/store-integrity")>("@ar/store-integrity");
+  vi.mocked(appendDurable).mockImplementationOnce(async (file, line) => {
+    if (wroteBytes) await actual.appendDurable(file, line);
+    throw new Error("append failed");
+  });
+  await expect(store.append(attempted)).rejects.toThrow("append failed");
+  if (wroteBytes) await expect(store.append(attempted)).rejects.toThrow("duplicate event id");
+  else expect((await store.append(attempted)).sequence).toBe(1);
+  expect((await store.append({ ...makeEvent(), sessionId })).sequence).toBe(2);
+  const replay = await new JSONLEventStore({ dataDir }).list(sessionId);
+  expect(replay.map(event => event.sequence)).toEqual([0, 1, 2]);
+  expect(replay.filter(event => event.id === attempted.id)).toHaveLength(1);
+});
