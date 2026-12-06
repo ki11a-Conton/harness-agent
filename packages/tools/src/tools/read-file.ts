@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { errorInfo } from "@ar/contracts";
+import { isSimilarBasename } from "../similar-files.js";
+import { basename, dirname } from "node:path";
+import { errorInfo, isNodeErrorCode } from "@ar/contracts";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { fileSha256, FileOperationCancelled, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
 import { MAX_READ_PAGE_BYTES, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
@@ -47,6 +49,10 @@ async function readFullFile(handle: FileHandle, signal: AbortSignal): Promise<Bu
   }
 }
 
+function directoryHint(path: string): string {
+  return `read_file requires a regular file. To inspect this directory, call repo_tree with ${JSON.stringify({ path, maxEntries: 40, includeSummary: true })}.`;
+}
+
 /** read_file: filesystem read tool (VS-001). Enforced via orchestrator sandbox. */
 export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   name: "read_file",
@@ -90,7 +96,7 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           throwIfFileCancelled(context.signal);
           const stat = await handle.stat();
           throwIfFileCancelled(context.signal);
-          if (!stat.isFile()) throw new Error("read_file requires a regular file");
+          if (!stat.isFile()) throw new Error(stat.isDirectory() ? directoryHint(input.path) : "read_file requires a regular file");
           const paged = input.scan === "window" || input.offset !== undefined || input.limit !== undefined || input.maxBytes !== undefined;
           let output: ReadFileOutput;
           if (paged) {
@@ -117,11 +123,21 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
       });
     } catch (err) {
       if (err instanceof FileOperationCancelled || context.signal.aborted) return { status: "cancelled" };
+      let message = err instanceof Error ? err.message : String(err);
+      if (isNodeErrorCode(err, "ENOENT")) {
+        const name = basename(input.path);
+        if (isSimilarBasename(name)) {
+          const search = { mode: "similar", path: dirname(input.path), pattern: name };
+          message += `\nIf the parent directory exists, check the spelling with search_files ${JSON.stringify(search)}. Inspect the candidates before reading one.`;
+        }
+      } else if (isNodeErrorCode(err, "EISDIR")) {
+        message = directoryHint(input.path);
+      }
       return {
         status: "failed",
         error: {
           code: "PROCESS_ERROR",
-          message: err instanceof Error ? err.message : String(err),
+          message,
           retryable: false,
           safeToRetry: false,
         },
