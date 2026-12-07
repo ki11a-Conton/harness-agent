@@ -25,6 +25,7 @@
  * file tree (`complete:false` when truncated). Concurrent `get()` share both
  * validation and construction for the same invalidation generation.
  */
+import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
 import { promises as fs, type Dirent } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -153,9 +154,9 @@ async function scanRepository(root: string, maxFiles: number) {
   let readError = false;
 
   async function walk(rel: string): Promise<void> {
-    let entries: Dirent[];
+    let entries: Dirent<Buffer>[];
     try {
-      entries = await fs.readdir(join(root, rel), { withFileTypes: true });
+      entries = await fs.readdir(join(root, rel), byteDirectoryOptions);
     } catch {
       readError = true;
       return;
@@ -163,9 +164,11 @@ async function scanRepository(root: string, maxFiles: number) {
     if (rel) directories.push(rel);
     for (const entry of entries) {
       if (files.length >= maxFiles) return;
-      const path = rel ? rel + "/" + entry.name : entry.name;
+      const name = directoryEntryName(entry.name);
+      if (name === undefined) { readError = true; continue; }
+      const path = rel ? rel + "/" + name : name;
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) await walk(path);
+        if (!SKIP_DIRS.has(name)) await walk(path);
       } else if (entry.isFile()) {
         const stat = await fs.stat(join(root, path)).catch(() => null);
         if (stat?.isFile()) {

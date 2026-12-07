@@ -1,3 +1,4 @@
+import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -212,11 +213,18 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
       const local = name === scope.path ? inherited : await enterDirectory(name, inherited);
       if (!local || !samePath(await realpath(name), expectedPath(name))) { result.complete = false; return; }
       try {
-        const entries = (await readdir(name, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name, "en"));
+        const entries = await readdir(name, byteDirectoryOptions);
         if (!samePath(await realpath(name), expectedPath(name))) { result.complete = false; return; }
+        const names: string[] = [];
         for (const entry of entries) {
+          if (entry.isSymbolicLink()) continue;
+          const child = directoryEntryName(entry.name);
+          if (child === undefined) { result.complete = false; continue; }
+          if (!skipped.has(child)) names.push(child);
+        }
+        for (const child of names.sort((a, b) => a.localeCompare(b, "en"))) {
           if (result.files.length >= maxFiles || tagsTotal >= 100000 || performance.now() > deadline) { result.complete = false; break; }
-          if (!entry.isSymbolicLink() && !skipped.has(entry.name)) await visit(join(name, entry.name), local, depth + 1);
+          await visit(join(name, child), local, depth + 1);
         }
       } catch (error) { if (signal?.aborted) throw error; result.complete = false; }
       return;

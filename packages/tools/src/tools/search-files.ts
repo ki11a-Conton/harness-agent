@@ -1,8 +1,9 @@
+import { byteDirectoryOptions, directoryEntryName } from "../directory-entry-name.js";
 import { z } from "zod";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { errorInfo, isNodeErrorCode } from "@ar/contracts";
 import { isSimilarBasename, similarFiles } from "../similar-files.js";
-import { matchGlob, normalizePath } from "@ar/security";
+import { matchNormalizedGlob, normalizePath } from "@ar/security";
 
 export interface SearchFilesInput {
   pattern: string;
@@ -17,6 +18,7 @@ export interface FileSearchSummary {
   complete: boolean;
   limitReached: boolean;
   unreadableDirectories?: number;
+  unrepresentableEntries?: number;
   entriesScanned?: number;
   entryLimitReached?: true;
 }
@@ -33,9 +35,9 @@ function directoryFilter(pattern: string): ((relativePath: string) => boolean) |
   if (globstar === 0) return;
   const required = segments.slice(0, globstar === -1 ? -1 : globstar);
   return relativePath => {
-    const parts = normalizePath(relativePath).split("/");
+    const parts = relativePath.split("/");
     if (globstar === -1 && parts.length > required.length) return false;
-    return parts.every((part, i) => i >= required.length || matchGlob(required[i]!, part));
+    return parts.every((part, i) => i >= required.length || matchNormalizedGlob(required[i]!, part));
   };
 }
 
@@ -51,7 +53,7 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
     mode: z.enum(["glob", "similar"]).optional().describe("Default glob. In similar mode pattern is one literal basename, and path scopes the directory to inspect."),
     path: z.string().optional(),
     maxResults: z.number().int().positive().max(10_000).optional(),
-    includeSummary: z.boolean().optional().describe("Return readable matches with complete, limitReached, and an unreadableDirectories count when child directories could not be listed."),
+    includeSummary: z.boolean().optional().describe("Return readable matches with complete, limitReached, and counts for unreadable directories or names that cannot be represented as UTF-8."),
   }),
   risk: "readonly",
   metadata: {
@@ -87,11 +89,12 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
       const dotPrefix = pattern.startsWith("./") ? "./" : "";
       const includeDirectory = directoryFilter(pattern);
       let unreadableDirectories = 0;
+      let unrepresentableEntries = 0;
 
       async function walk(dir: string): Promise<boolean> {
         context.signal.throwIfAborted();
-        if (hits.length >= maxResults) return false;
-        const entries = await readdir(dir, { withFileTypes: true }).catch((err: unknown) => {
+        if (!input.includeSummary && hits.length >= maxResults) return false;
+        const entries = await readdir(dir, byteDirectoryOptions).catch((err: unknown) => {
           context.signal.throwIfAborted();
           if (!input.includeSummary || dir === root || !UNAVAILABLE_DIRECTORY_CODES.some(code => isNodeErrorCode(err, code))) throw err;
           unreadableDirectories++;
@@ -100,8 +103,9 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
         context.signal.throwIfAborted();
         for (const entry of entries) {
           context.signal.throwIfAborted();
-          if (hits.length >= maxResults) return false;
-          const base = entry.name;
+          if (!input.includeSummary && hits.length >= maxResults) return false;
+          const base = directoryEntryName(entry.name);
+          if (base === undefined) { unrepresentableEntries++; continue; }
           if (base === ".git" || base === "node_modules" || base === ".DS_Store") continue;
           const abs = join(dir, base);
           const rel = relative(root, abs).split(sep).join("/");
@@ -111,7 +115,10 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
             if (!ok) return false;
           } else if (entry.isFile() || entry.isSymbolicLink()) {
             const candidate = wantBasename ? base : dotPrefix + rel;
-            if (matchGlob(pattern, candidate)) hits.push(relative(context.cwd, abs).split(sep).join("/"));
+            if (matchNormalizedGlob(pattern, candidate)) {
+              if (hits.length >= maxResults) return false;
+              hits.push(relative(context.cwd, abs).split(sep).join("/"));
+            }
           }
         }
         return true;
@@ -120,8 +127,9 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
       const finished = await walk(root);
       context.signal.throwIfAborted();
       const summary: FileSearchSummary = {
-        complete: finished && unreadableDirectories === 0,
-        limitReached: hits.length >= maxResults,
+        complete: finished && unreadableDirectories === 0 && unrepresentableEntries === 0,
+        limitReached: input.includeSummary ? !finished : hits.length >= maxResults,
+        ...(unrepresentableEntries > 0 ? { unrepresentableEntries } : {}),
         ...(unreadableDirectories > 0 ? { unreadableDirectories } : {}),
       };
       return {

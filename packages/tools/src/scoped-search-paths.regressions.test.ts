@@ -205,3 +205,104 @@ describe("scoped output correction preserves traversal and fail-closed gates", (
     expect(found.evidence).toBeUndefined();
   });
 });
+
+describe("file discovery boundaries", () => {
+  it("distinguishes an exact glob cap from an omitted matching file", async () => {
+    await write("limits/a.ts", "first");
+    await write("limits/z.txt", "unrelated");
+    const args = { path: "limits", pattern: "*.ts", maxResults: 1, includeSummary: true };
+    expect((await invoke("search_files", args)).output).toEqual({
+      hits: ["limits/a.ts"], summary: { complete: true, limitReached: false },
+    });
+    await write("limits/sub/b.ts", "another");
+    expect((await invoke("search_files", args)).output).toMatchObject({
+      hits: [expect.stringMatching(/\.ts$/)], summary: { complete: false, limitReached: true },
+    });
+  });
+
+  it("can follow a deep directory hint, with workspace-relative paths and an independent permission check", async () => {
+    const path = Array(15).fill("d").join("/");
+    const file = path + "/child.ts";
+    await write(file, "deep child");
+    const error = (await invoke("read_file", { path })).error?.message ?? "";
+    const match = /repo_tree with (\{[^\n]*?\})\./u.exec(error);
+    expect(match).not.toBeNull();
+    const hint = JSON.parse(match![1]!);
+    expect((await invoke("repo_tree", hint, context(root, { rules: [], defaultEffect: "deny" }))).status).toBe("denied");
+    const tree = await invoke("repo_tree", hint);
+    expect(tree.output).toMatchObject({
+      summary: { complete: true }, entries: [{ path: file, type: "file", depth: 16 }],
+    });
+    expect((await invoke("read_file", { path: file })).output).toBe("deep child");
+    expect((await invoke("repo_tree", { path, depth: 12, includeSummary: true })).output)
+      .toMatchObject({ entries: [], summary: { complete: false, depthLimitReached: true } });
+    await write(path + "/next/nested.ts", "grandchild");
+    expect((await invoke("repo_tree", hint)).output).toMatchObject({
+      entries: [{ path: file }, { path: path + "/next" }], summary: { complete: false, depthLimitReached: true },
+    });
+    const capped = await invoke("repo_tree", { ...hint, maxEntries: 1 });
+    expect(capped.output).toMatchObject({ entries: [{ depth: 16 }], summary: { limitReached: true } });
+  });
+
+  it("ranks canonically equivalent names ahead of a typo and returns the spelling on disk", async () => {
+    const requested = "Résumé-café-été.ts";
+    const decomposed = requested.normalize("NFD");
+    await write("names/" + decomposed, "canonical");
+    await write("names/Résumé-café-éta.ts", "different");
+    const args = { path: "names", mode: "similar", pattern: requested };
+    const result = await invoke("search_files", { ...args, maxResults: 1 });
+    const { hits } = result.output as { hits: string[] };
+    expect(hits[0]?.normalize("NFC")).toBe("names/" + requested);
+    expect((await invoke("read_file", { path: hits[0] })).output).toBe("canonical");
+    // Some filesystems treat the two spellings as a single native name.
+    await write("names/" + requested, "exact");
+    if ((await fs.readdir(join(root, "names"))).length === 3) {
+      expect((await invoke("search_files", args)).output).toMatchObject({
+        hits: ["names/" + requested, "names/" + decomposed, "names/Résumé-café-éta.ts"],
+      });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("keeps a literal backslash distinct from a directory separator", async () => {
+    await write("alias/sub/pick.ts", "target");
+    await write("alias/sub\\pick.ts", "target in a different file");
+    for (const pattern of ["sub/pick.ts", "sub\\pick.ts"]) {
+      expect((await invoke("search_files", { path: "alias", pattern })).output).toEqual(["alias/sub/pick.ts"]);
+      expect((await invoke("grep_search", { path: "alias", fileGlob: pattern, pattern: "target", literal: true })).output)
+        .toMatchObject([{ file: "alias/sub/pick.ts", text: "target" }]);
+    }
+    await write("alias/pick\\s.ts", "");
+    await write("alias/pick\ns.ts", "");
+    expect((await invoke("search_files", { path: "alias", pattern: "picks.ts", mode: "similar" })).output)
+      .toMatchObject({ hits: [] });
+  });
+
+  it.skipIf(process.platform !== "linux")("preserves valid replacement characters and reports unrepresentable entries across navigation tools", async () => {
+    const valid = "bytes/rate�.ts";
+    const content = "export const RateValue = 2;";
+    await write(valid, content);
+    const raw = Buffer.concat([Buffer.from(join(root, "bytes", "rate")), Buffer.from([0xff]), Buffer.from(".ts")]);
+    await fs.writeFile(raw, "export const OtherValue = 1;");
+    const summary = { complete: false, unrepresentableEntries: 1 };
+    for (const args of [{ pattern: "*.ts" }, { pattern: "rate�.ts", mode: "similar" }]) {
+      expect((await invoke("search_files", { ...args, path: "bytes", includeSummary: true })).output)
+        .toMatchObject({ hits: [valid], summary });
+    }
+    expect((await invoke("read_file", { path: valid })).output).toBe(content);
+    const tree = await invoke("repo_tree", { path: "bytes", depthBase: "scope", includeSummary: true });
+    expect(tree.output).toMatchObject({ summary, entries: [{ path: valid }] });
+    const grep = { path: "bytes", pattern: "RateValue", literal: true };
+    expect((await invoke("grep_search", { ...grep, includeSummary: true })).output)
+      .toMatchObject({ summary: { ...summary, scannedFiles: 1 }, hits: [{ file: valid }] });
+    expect((await invoke("grep_search", grep)).error?.message).toContain("SCAN_INCOMPLETE");
+    expect((await invoke("repo_tree", { path: "bytes" })).error?.message).toContain("SCAN_INCOMPLETE");
+    for (const mode of ["lexical", "syntax"]) {
+      expect((await invoke("symbol_search", { symbol: "RateValue", path: "bytes", mode })).output)
+        .toMatchObject({ complete: false, filesIndexed: 1, hits: [{ file: valid }] });
+    }
+    const map = (await invoke("repo_map", {})).output as { files: { path: string }[]; complete: boolean };
+    expect(map.complete).toBe(false);
+    expect(map.files.filter(f => f.path.startsWith("bytes/")).map(f => f.path)).toEqual([valid]);
+    expect((await invoke("discover_commands", { path: "bytes" })).output).toMatchObject({ traversal: summary });
+  });
+});

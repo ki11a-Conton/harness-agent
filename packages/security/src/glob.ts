@@ -53,13 +53,15 @@ export function matchGlob(pattern: string, target: string): boolean {
 }
 
 /**
+ * Match a normalized pattern against an already slash-separated target. Literal
+ * backslashes in a native POSIX name remain part of the basename.
  * Match the same language as globToRegex without regex backtracking. Repeated
  * stars followed by a missing suffix otherwise block both tool cancellation
  * and permission evaluation. Each row records reachable target offsets after
  * one pattern token: O(pattern.length * target.length) time, O(target.length)
  * space. Keep globToRegex available for callers that need the RegExp itself.
  */
-function matchNormalizedGlob(pattern: string, target: string): boolean {
+export function matchNormalizedGlob(pattern: string, target: string): boolean {
   if (!pattern.includes("*") && !pattern.includes("?")) return pattern === target;
   // Every literal and '?' needs one code unit. Reject impossible long patterns
   // before allocating or walking a DP row for each token. A '**/' is optional.

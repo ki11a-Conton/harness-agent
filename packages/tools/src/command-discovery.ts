@@ -1,3 +1,4 @@
+import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
 import { classifyCommand } from "./command-classifier.js";
 /**
  * P2-31 Test / Build / Lint Command Discovery.
@@ -41,7 +42,7 @@ export interface CommandDiscoveryResult {
   discovered: DiscoveredCommand[];
   sourceFilesChecked: string[];
   /** Directory enumeration did not visit every reachable subtree/file. */
-  traversal?: { complete: false; unreadableDirectories: number; fileLimitReached: boolean };
+  traversal?: { complete: false; unreadableDirectories: number; unrepresentableEntries?: number; fileLimitReached: boolean };
 }
 
 const KINDS: DiscoveredKind[] = ["test", "build", "lint", "typecheck", "check", "verify"];
@@ -83,12 +84,13 @@ async function listFiles(root: string, signal?: AbortSignal) {
   const files: string[] = [];
   const maxFiles = 20_000;
   let unreadableDirectories = 0;
+  let unrepresentableEntries = 0;
   let fileLimitReached = false;
   async function walk(rel: string): Promise<void> {
     signal?.throwIfAborted();
     let entries;
     try {
-      entries = await fs.readdir(join(root, rel), { withFileTypes: true });
+      entries = await fs.readdir(join(root, rel), byteDirectoryOptions);
     } catch (err) {
       signal?.throwIfAborted();
       if (rel === "") throw err;
@@ -102,9 +104,11 @@ async function listFiles(root: string, signal?: AbortSignal) {
         fileLimitReached = true;
         return;
       }
-      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      const name = directoryEntryName(entry.name);
+      if (name === undefined) { unrepresentableEntries++; continue; }
+      const child = rel ? `${rel}/${name}` : name;
       if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name)) continue;
+        if (SKIP_DIRS.has(name)) continue;
         await walk(child);
       } else if (entry.isFile() || entry.isSymbolicLink()) {
         files.push(child);
@@ -112,7 +116,7 @@ async function listFiles(root: string, signal?: AbortSignal) {
     }
   }
   await walk("");
-  return { files, unreadableDirectories, fileLimitReached };
+  return { files, unreadableDirectories, unrepresentableEntries, fileLimitReached };
 }
 
 async function readIfExists(root: string, rel: string, signal?: AbortSignal): Promise<string | null> {
@@ -335,7 +339,7 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
   const discovered: DiscoveredCommand[] = [];
   const sourceFilesChecked: string[] = [];
   const { signal } = options;
-  const { files, unreadableDirectories, fileLimitReached } = await listFiles(root, signal);
+  const { files, unreadableDirectories, unrepresentableEntries, fileLimitReached } = await listFiles(root, signal);
 
   // The only workspace candidates command discovery can use are parents of
   // manifests already found in this scan. Reuse them instead of walking twice.
@@ -409,7 +413,9 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     root: resolve(root),
     discovered: [...retained].sort(compareDiscovered),
     sourceFilesChecked,
-    ...(unreadableDirectories || fileLimitReached ? { traversal: { complete: false, unreadableDirectories, fileLimitReached } } : {}),
+    ...(unreadableDirectories || unrepresentableEntries || fileLimitReached ? { traversal: {
+      complete: false, unreadableDirectories, fileLimitReached, ...(unrepresentableEntries ? { unrepresentableEntries } : {}),
+    } } : {}),
   };
 }
 

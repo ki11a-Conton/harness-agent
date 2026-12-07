@@ -50,7 +50,7 @@ async function readFullFile(handle: FileHandle, signal: AbortSignal): Promise<Bu
 }
 
 function directoryHint(path: string): string {
-  return `read_file requires a regular file. To inspect this directory, call repo_tree with ${JSON.stringify({ path, maxEntries: 40, includeSummary: true })}.`;
+  return `read_file requires a regular file. To inspect this directory, call repo_tree with ${JSON.stringify({ path, depthBase: "scope", depth: 1, maxEntries: 40, includeSummary: true })}.`;
 }
 
 /** read_file: filesystem read tool (VS-001). Enforced via orchestrator sandbox. */

@@ -1,3 +1,4 @@
+import { byteOpenDirOptions, directoryEntryName } from "./directory-entry-name.js";
 import fs from "node:fs/promises";
 import { extname, join, relative, sep } from "node:path";
 import type { FileSearchSummary } from "./tools/search-files.js";
@@ -6,7 +7,7 @@ const MAX_SIBLING_ENTRIES = 4096;
 
 export function isSimilarBasename(name: string): boolean {
   return name.length > 0 && name.length <= 512 && name !== "." && name !== ".."
-    && !name.includes("/") && !name.includes("\\") && !name.includes("\0");
+    && !name.includes("/") && !name.includes("\\") && !/[\u0000-\u001f]/u.test(name);
 }
 
 function oneEditApart(left: string, right: string): boolean {
@@ -23,39 +24,47 @@ function oneEditApart(left: string, right: string): boolean {
     && a.slice(i + 2).join("") === b.slice(i + 2).join("");
 }
 
-function rank(name: string, requested: string, folded: string, stem: string): number | undefined {
+function rank(name: string, requested: string, canonical: string, folded: string, stem: string): number | undefined {
   if (name === requested) return 0;
-  const candidate = name.toLowerCase();
-  if (candidate === folded) return 1;
-  if (oneEditApart(candidate, folded)) return 2;
-  if (stem && candidate.slice(0, candidate.length - extname(candidate).length) === stem) return 3;
+  const normalized = name.normalize("NFC");
+  if (normalized === canonical) return 1;
+  const candidate = normalized.toLowerCase();
+  if (candidate === folded) return 2;
+  if (oneEditApart(candidate, folded)) return 3;
+  if (stem && candidate.slice(0, candidate.length - extname(candidate).length) === stem) return 4;
   if (Math.min(candidate.length, folded.length) >= 4
-      && (candidate.includes(folded) || folded.includes(candidate))) return 4;
+      && (candidate.includes(folded) || folded.includes(candidate))) return 5;
   return undefined;
 }
 
 /** Compare literal basenames in the directory authorized for this search.
  * The scan never descends into children or reads a candidate's contents. */
 export async function similarFiles(cwd: string, directory: string, requested: string, limit: number, signal: AbortSignal) {
-  const folded = requested.toLowerCase();
+  const canonical = requested.normalize("NFC");
+  const folded = canonical.toLowerCase();
   const stem = folded.slice(0, folded.length - extname(folded).length);
   const candidates: Array<{ name: string; rank: number }> = [];
   let entriesScanned = 0, entryLimitReached = false;
-  const dir = await fs.opendir(directory);
+  let unrepresentableEntries = 0;
+  const dir = await fs.opendir(directory, byteOpenDirOptions);
   for await (const entry of dir) {
     signal.throwIfAborted();
     if (entriesScanned === MAX_SIBLING_ENTRIES) { entryLimitReached = true; break; }
     entriesScanned++;
-    if (!entry.isFile() || entry.name === ".DS_Store" || entry.name === ".git" || entry.name === "node_modules") continue;
-    const score = rank(entry.name, requested, folded, stem);
-    if (score !== undefined) candidates.push({ name: entry.name, rank: score });
+    if (!entry.isFile()) continue;
+    const name = directoryEntryName(entry.name);
+    if (name === undefined) { unrepresentableEntries++; continue; }
+    if (!isSimilarBasename(name) || name === ".DS_Store" || name === ".git" || name === "node_modules") continue;
+    const score = rank(name, requested, canonical, folded, stem);
+    if (score !== undefined) candidates.push({ name, rank: score });
   }
   signal.throwIfAborted();
   candidates.sort((a, b) => a.rank - b.rank
     || Math.abs(a.name.length - requested.length) - Math.abs(b.name.length - requested.length)
     || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const limitReached = candidates.length > limit;
-  const summary: FileSearchSummary = { complete: !entryLimitReached && !limitReached, limitReached, entriesScanned,
+  const summary: FileSearchSummary = { complete: !entryLimitReached && !limitReached && unrepresentableEntries === 0, limitReached, entriesScanned,
+    ...(unrepresentableEntries ? { unrepresentableEntries } : {}),
     ...(entryLimitReached ? { entryLimitReached: true } : {}) };
   const hits = candidates.slice(0, limit).map(({ name }) => relative(cwd, join(directory, name)).split(sep).join("/"));
   return { summary, hits };

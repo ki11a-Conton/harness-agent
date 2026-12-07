@@ -1,3 +1,4 @@
+import { byteOpenDirOptions, directoryEntryName } from "./directory-entry-name.js";
 import { opendir, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
@@ -49,6 +50,7 @@ export interface LexicalScanSummary {
   scannedFiles: number;
   unreadableFiles: number;
   unreadableDirectories: number;
+  unrepresentableEntries?: number;
   skippedOversizedFiles: number;
   limitedLongLines: number;
   changedFiles: number;
@@ -353,7 +355,7 @@ async function listSourceFiles(dir: string, out: { files: string[]; hasUnindexed
   signal.throwIfAborted();
   let directory: Awaited<ReturnType<typeof opendir>> | undefined;
   try {
-    directory = await opendir(dir, { bufferSize: 64 });
+    directory = await opendir(dir, { ...byteOpenDirOptions, bufferSize: 64 });
     signal.throwIfAborted();
     while (true) {
       signal.throwIfAborted();
@@ -364,16 +366,22 @@ async function listSourceFiles(dir: string, out: { files: string[]; hasUnindexed
       summary.visitedEntries++;
       if (summary.visitedEntries % 1024 === 0) await yieldToEventLoop();
       signal.throwIfAborted();
+      const name = directoryEntryName(entry.name);
+      if (name === undefined) {
+        summary.unrepresentableEntries = (summary.unrepresentableEntries ?? 0) + 1;
+        summary.complete = false;
+        continue;
+      }
       if (entry.isDirectory()) {
-        if (SYMBOL_INDEX_SKIP_DIRS.has(entry.name)) continue;
+        if (SYMBOL_INDEX_SKIP_DIRS.has(name)) continue;
         if (depth >= MAX_INDEX_DEPTH) { summary.depthLimitReached = true; summary.complete = false; continue; }
-        await listSourceFiles(join(dir, entry.name), out, summary, signal, depth + 1);
+        await listSourceFiles(join(dir, name), out, summary, signal, depth + 1);
         if (summary.fileLimitReached || summary.entryLimitReached) return;
         continue;
       }
       if (!entry.isFile()) continue;
-      if (isIndexedSourceFile(entry.name)) {
-        out.files.push(join(dir, entry.name));
+      if (isIndexedSourceFile(name)) {
+        out.files.push(join(dir, name));
         if (out.files.length >= MAX_INDEX_FILES) { summary.fileLimitReached = true; summary.complete = false; return; }
       } else out.hasUnindexedFiles = true;
     }

@@ -14,6 +14,7 @@
  * callers must keep their existing fallback (scan all manifests) so behavior
  * is unchanged for non-monorepo repos.
  */
+import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
 import { promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseManifestJson } from "./manifest-json.js";
@@ -192,7 +193,7 @@ export async function listDirs(root: string, signal?: AbortSignal): Promise<stri
     signal?.throwIfAborted();
     let entries;
     try {
-      entries = await fs.readdir(join(root, dir), { withFileTypes: true });
+      entries = await fs.readdir(join(root, dir), byteDirectoryOptions);
     } catch {
       signal?.throwIfAborted();
       return;
@@ -200,8 +201,10 @@ export async function listDirs(root: string, signal?: AbortSignal): Promise<stri
     signal?.throwIfAborted();
     if (rel !== "") out.push(rel);
     for (const e of entries) {
-      if (!e.isDirectory() || SKIP_DIRS.has(e.name)) continue;
-      const subRel = rel ? `${rel}/${e.name}` : e.name;
+      if (!e.isDirectory()) continue;
+      const name = directoryEntryName(e.name);
+      if (name === undefined || SKIP_DIRS.has(name)) continue;
+      const subRel = rel ? `${rel}/${name}` : name;
       await walk(subRel, subRel);
     }
   }

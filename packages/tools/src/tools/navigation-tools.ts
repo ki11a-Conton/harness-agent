@@ -75,9 +75,9 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
       });
       // The legacy array cannot carry model-visible completeness diagnostics.
       // Do not let omitted files turn into a false negative assertion.
-      if (!detailed && (summary.skippedOversizedFiles > 0 || summary.unreadableFiles > 0 || summary.changedFiles || summary.unreadableDirectories > 0 || summary.unavailableScope)) {
+      if (!detailed && (summary.skippedOversizedFiles > 0 || summary.unreadableFiles > 0 || summary.changedFiles || summary.unreadableDirectories > 0 || summary.unrepresentableEntries || summary.unavailableScope)) {
         return { status: "failed", output: hits, metadata: { ...summary }, error: errorInfo("PROCESS_ERROR",
-          `SCAN_INCOMPLETE: search skipped ${summary.skippedOversizedFiles} oversized file(s), ${summary.unreadableFiles} unreadable file(s), ${summary.unreadableDirectories} unreadable directory(s)${summary.changedFiles ? `, ${summary.changedFiles} file(s) changed during the scan` : ""}${summary.unavailableScope ? "; selected scope is unavailable" : ""}. Returned hits are positive evidence only; use includeSummary=true, a targeted paged read_file, or an approved exec before claiming absence.`,
+          `SCAN_INCOMPLETE: search skipped ${summary.skippedOversizedFiles} oversized file(s), ${summary.unreadableFiles} unreadable file(s), ${summary.unreadableDirectories} unreadable directory(s)${summary.unrepresentableEntries ? `, ${summary.unrepresentableEntries} name(s) outside UTF-8` : ""}${summary.changedFiles ? `, ${summary.changedFiles} file(s) changed during the scan` : ""}${summary.unavailableScope ? "; selected scope is unavailable" : ""}. Returned hits are positive evidence only; use includeSummary=true, a targeted paged read_file, or an approved exec before claiming absence.`,
           { retryable: false, safeToRetry: false }) };
       }
       return {
@@ -104,6 +104,7 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
 export interface RepoTreeToolInput {
   path?: string;
   depth?: number;
+  depthBase?: "workspace" | "scope";
   maxEntries?: number;
   includeSummary?: boolean;
 }
@@ -117,6 +118,7 @@ export const repoTreeTool: ToolDefinition<RepoTreeToolInput, RepoTreeOutput> = {
   inputSchema: z.object({
     path: z.string().optional(),
     depth: z.number().int().min(0).max(12).optional(),
+    depthBase: z.enum(["workspace", "scope"]).optional().describe("With scope, count depth from the selected directory and return only its descendants. Entry paths and depth fields remain relative to the workspace."),
     maxEntries: z.number().int().positive().max(5000).optional(),
     includeSummary: z.boolean().optional().describe("Expose scan completeness and entry/depth limits with the tree entries."),
   }),
@@ -139,14 +141,19 @@ export const repoTreeTool: ToolDefinition<RepoTreeToolInput, RepoTreeOutput> = {
         root: context.cwd,
         relPath: input.path ?? ".",
         depth: input.depth ?? 6,
+        depthBase: input.depthBase,
         maxEntries: input.maxEntries ?? 500,
         signal: context.signal,
         summary,
       });
       context.signal.throwIfAborted();
-      if (!input.includeSummary && (summary.unavailableScope || summary.unreadableDirectories > 0)) {
+      if (!input.includeSummary && (summary.unavailableScope || summary.unreadableDirectories > 0 || summary.unrepresentableEntries)) {
+        const reasons: string[] = [];
+        if (summary.unavailableScope) reasons.push("selected scope is unavailable or is not a directory");
+        if (summary.unreadableDirectories) reasons.push(String(summary.unreadableDirectories) + " directory(s) could not be read");
+        if (summary.unrepresentableEntries) reasons.push(String(summary.unrepresentableEntries) + " name(s) outside UTF-8");
         return { status: "failed", output: tree, metadata: { ...summary }, error: errorInfo("PROCESS_ERROR",
-          `SCAN_INCOMPLETE: ${summary.unavailableScope ? "selected scope is unavailable or is not a directory" : `${summary.unreadableDirectories} directory(s) could not be read`}. Returned entries are positive evidence only; select an available directory or use includeSummary=true before claiming absence.`,
+          `SCAN_INCOMPLETE: ${reasons.join(", ")}. Returned entries are positive evidence only; select an available directory or use includeSummary=true before claiming absence.`,
           { retryable: false, safeToRetry: false }) };
       }
       return {

@@ -18,9 +18,10 @@
  * (.git / node_modules / .svg? no), cap output, and guard against binary and
  * oversized files. They are read-only.
  */
+import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
 import { promises as fs, type Dirent } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { matchGlob, normalizePath } from "@ar/security";
+import { matchNormalizedGlob, normalizePath } from "@ar/security";
 import { IndexedSourceError, readIndexedSource } from "./indexed-source-reader.js";
 import { RegexScanner, SymbolRegexScanner, type GrepMatchPosition } from "./regex-scanner.js";
 import { GREP_CONTEXT_HIT_BYTES, type GrepContext } from "./grep-context.js";
@@ -105,6 +106,7 @@ export interface GrepScanSummary {
   unreadableFiles: number;
   changedFiles?: number;
   unreadableDirectories: number;
+  unrepresentableEntries?: number;
   truncatedLines: number;
   /** Files with a proven extra matching line beyond their individual budget. */
   filesLimitedByPerFileCap?: number;
@@ -113,6 +115,11 @@ export interface GrepScanSummary {
   unavailableScope?: boolean;
   outputLimitReached?: true;
   contextTruncated?: true;
+}
+
+function markUnrepresentableEntry(summary: GrepScanSummary | RepoTreeSummary): void {
+  summary.unrepresentableEntries = (summary.unrepresentableEntries ?? 0) + 1;
+  summary.complete = false;
 }
 
 export function createGrepScanSummary(): GrepScanSummary {
@@ -173,26 +180,32 @@ export async function walkFiles(
   onUnreadableDirectory?: (path: string) => void,
   ignoredDirectories: ReadonlySet<string> = SKIP_DIRS,
   includeDirectory?: (relativeDirectory: string) => boolean,
+  onUnrepresentableEntry?: () => void,
 ): Promise<void> {
   // Keep the public void result; the private recursive result propagates a
   // callback's stop through every ancestor, including later sibling subtrees.
   async function visit(relDir: string): Promise<boolean> {
     signal?.throwIfAborted();
-    let entries: Dirent[];
+    let entries: Dirent<Buffer>[];
     try {
-      entries = await fs.readdir(join(root, relDir), { withFileTypes: true });
+      entries = await fs.readdir(join(root, relDir), byteDirectoryOptions);
     } catch {
       signal?.throwIfAborted();
       onUnreadableDirectory?.(join(root, relDir));
       return true; // an unreadable subtree does not stop its readable siblings
     }
     signal?.throwIfAborted();
-    if (onDir) onDir(entries.map((e) => e.name), join(root, relDir), relDir);
+    if (onDir) {
+      const names = entries.map(entry => directoryEntryName(entry.name)).filter(name => name !== undefined);
+      onDir(names, join(root, relDir), relDir);
+    }
     for (const e of entries) {
       signal?.throwIfAborted();
-      const child = relDir === "." ? e.name : `${relDir}/${e.name}`;
+      const name = directoryEntryName(e.name);
+      if (name === undefined) { onUnrepresentableEntry?.(); continue; }
+      const child = relDir === "." ? name : `${relDir}/${name}`;
       if (e.isDirectory()) {
-        if (ignoredDirectories.has(e.name) || includeDirectory?.(child) === false) continue;
+        if (ignoredDirectories.has(name) || includeDirectory?.(child) === false) continue;
         if (!(await visit(child))) return false;
       } else if (e.isFile()) {
         if ((await onFile(join(root, child), child)) === false) return false;
@@ -228,7 +241,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
     const literalStart = fileGlob.slice(dotPrefix.length).split(/[*?]/u, 1)[0]!;
     const directoryPrefix = literalStart.slice(0, literalStart.lastIndexOf("/") + 1);
     const includeDirectory = directoryPrefix ? (relDir: string) => {
-      const dir = normalizePath(relDir.slice(scopeOffset)) + "/";
+      const dir = relDir.slice(scopeOffset) + "/";
       return directoryPrefix.startsWith(dir) || dir.startsWith(directoryPrefix);
     } : undefined;
     let scanner: RegexScanner | undefined;
@@ -237,7 +250,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
       if (hits.length >= (input.maxHits ?? 200)) return false;
       if (fileGlob) {
         const candidate = matchesPath && scope.type === "directory" ? relFile.slice(scopeOffset) : basename(abs);
-        if (!matchGlob(fileGlob, dotPrefix + candidate)) return;
+        if (!matchNormalizedGlob(fileGlob, dotPrefix + candidate)) return;
       }
       const text = await read(abs);
       if (text === undefined) return;
@@ -297,7 +310,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
       if (scope.type === "file") await searchFile(scope.path, scope.relPath);
       else await walkFiles(scope.root, scope.relPath, searchFile, undefined, signal, () => {
         summary.unreadableDirectories++; summary.complete = false;
-      }, SKIP_DIRS, includeDirectory);
+      }, SKIP_DIRS, includeDirectory, () => markUnrepresentableEntry(summary));
       signal?.throwIfAborted();
       return hits;
     } finally {
@@ -379,7 +392,7 @@ export async function symbolSearch(input: SymbolSearchInput): Promise<{
     } else if (scope) {
       await walkFiles(scope.root, scope.relPath, searchFile, undefined, signal, () => {
         summary.unreadableDirectories++; summary.complete = false;
-      }, input.ignoredDirectories);
+      }, input.ignoredDirectories, undefined, () => markUnrepresentableEntry(summary));
     }
   } finally {
     await scanner?.close();
@@ -406,6 +419,7 @@ export interface RepoTreeInput {
   root: string;
   relPath?: string;
   depth?: number;
+  depthBase?: "workspace" | "scope";
   maxEntries?: number;
   signal?: AbortSignal;
   /** Caller-owned diagnostics; the utility's legacy array shape is unchanged. */
@@ -417,6 +431,7 @@ export interface RepoTreeSummary {
   limitReached: boolean;
   depthLimitReached: boolean;
   unreadableDirectories: number;
+  unrepresentableEntries?: number;
   unavailableScope: boolean;
 }
 
@@ -431,7 +446,8 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
   const start = resolve(root, relPath ?? ".");
   const base = resolve(root);
   const startRel = normalizeSlashes(relative(base, start)) || ".";
-  const maxDepth = input.depth ?? 6;
+  const scopeRelative = input.depthBase === "scope";
+  const maxDepth = (input.depth ?? 6) + (scopeRelative ? depthOf(startRel) : 0);
   const cap = input.maxEntries ?? 500;
   const summary = input.summary ?? createRepoTreeSummary();
   const out: RepoTreeEntry[] = [];
@@ -440,6 +456,11 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
   // instead of synthesizing them from a filename. The trusted root itself may
   // be a symlink; only user-selected descendants must not follow symlinks.
   const ancestors: RepoTreeEntry[] = [];
+  if (isAbsolute(startRel) || startRel === ".." || startRel.startsWith("../")) {
+    summary.complete = false;
+    summary.unavailableScope = true;
+    return out;
+  }
   if (startRel !== ".") {
     const parts = startRel.split("/");
     for (let i = 1; i <= parts.length; i += 1) {
@@ -450,7 +471,7 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
         summary.complete = false; summary.unavailableScope = true;
         return out;
       }
-      ancestors.push({ path, type: "dir", depth: depthOf(path) });
+      if (!scopeRelative) ancestors.push({ path, type: "dir", depth: depthOf(path) });
     }
   }
 
@@ -485,9 +506,9 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
 
   async function visit(relDir: string): Promise<boolean> {
     input.signal?.throwIfAborted();
-    let entries: Dirent[];
+    let entries: Dirent<Buffer>[];
     try {
-      entries = await fs.readdir(join(base, relDir), { withFileTypes: true });
+      entries = await fs.readdir(join(base, relDir), byteDirectoryOptions);
     } catch {
       input.signal?.throwIfAborted();
       summary.complete = false; summary.unreadableDirectories += 1;
@@ -497,8 +518,10 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
     for (const entry of entries) {
       input.signal?.throwIfAborted();
       if (!entry.isDirectory() && !entry.isFile()) continue;
-      if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
-      const path = relDir === "." ? entry.name : `${relDir}/${entry.name}`;
+      const name = directoryEntryName(entry.name);
+      if (name === undefined) { markUnrepresentableEntry(summary); continue; }
+      if (entry.isDirectory() && SKIP_DIRS.has(name)) continue;
+      const path = relDir === "." ? name : `${relDir}/${name}`;
       const depth = depthOf(path);
       if (depth > maxDepth) continue;
       if (!append({ path, type: entry.isDirectory() ? "dir" : "file", depth })) return false;
