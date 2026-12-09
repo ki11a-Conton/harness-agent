@@ -29,6 +29,8 @@ import { GREP_CONTEXT_HIT_BYTES, type GrepContext } from "./grep-context.js";
 const SKIP_DIRS = new Set([".git", "node_modules", ".DS_Store", "dist", "build", "coverage"]);
 const MAX_READ_BYTES = 512 * 1024; // skip files larger than this for text search
 const MAX_LINE = 2000;
+// Leave room for scan diagnostics in the 32 KiB files-only response.
+const MAX_GREP_PATH_BYTES = 31 * 1024;
 
 /** Resolve an approved search selection without following user-selected links.
  * Ancestor lstat calls only validate the path; source enumeration and reads
@@ -216,7 +218,9 @@ export async function walkFiles(
   await visit(rel === "" ? "." : rel);
 }
 
-export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
+export function grepFiles(input: GrepFilesInput & { outputMode: "files" }): Promise<string[]>;
+export function grepFiles(input: GrepFilesInput & { outputMode?: "content" }): Promise<GrepHit[]>;
+export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "files" }): Promise<GrepHit[] | string[]> {
   return (async () => {
     const { root, relPath, signal = new AbortController().signal, context } = input;
     signal?.throwIfAborted();
@@ -227,11 +231,16 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
       throw err; // exposed by caller as a schema/argument error
     }
     const hits: GrepHit[] = [];
+    const files: string[] = [];
+    const filesOnly = input.outputMode === "files";
+    const result = filesOnly ? files : hits;
+    const maxHits = input.maxHits ?? 200;
     let hitBytes = 0;
+    let pathBytes = 2; // JSON array brackets
     const summary = input.summary ?? createGrepScanSummary();
     const scope = await resolveSearchScope(root, relPath ?? ".");
     signal?.throwIfAborted();
-    if (!scope) { summary.complete = false; summary.unavailableScope = true; return hits; }
+    if (!scope) { summary.complete = false; summary.unavailableScope = true; return result; }
     const read = createSearchReader(scope.root, signal, summary);
     const fileGlob = normalizePath(input.fileGlob ?? "");
     const matchesPath = fileGlob.includes("/");
@@ -247,20 +256,21 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
     let scanner: RegexScanner | undefined;
     const searchFile = async (abs: string, relFile: string): Promise<boolean | void> => {
       signal?.throwIfAborted();
-      if (hits.length >= (input.maxHits ?? 200)) return false;
+      if (!filesOnly && hits.length >= maxHits) return false;
       if (fileGlob) {
         const candidate = matchesPath && scope.type === "directory" ? relFile.slice(scopeOffset) : basename(abs);
         if (!matchNormalizedGlob(fileGlob, dotPrefix + candidate)) return;
       }
       const text = await read(abs);
       if (text === undefined) return;
-      const lines = text.split(/\r?\n/);
+      // The regex worker already splits physical lines; paths need no snippets.
+      const lines = filesOnly && !input.literal ? [] : text.split(/\r?\n/);
       // Keep the same physical source lines as the regex worker and read_file.
       if (lines.at(-1) === "") lines.pop();
-      const remaining = (input.maxHits ?? 200) - hits.length;
+      const remaining = maxHits - hits.length;
       const fileLimit = Math.min(remaining, input.maxHitsPerFile ?? remaining);
       // One extra match proves this file was clipped. Never scan past the global stop.
-      const scanLimit = Math.min(remaining, fileLimit + 1);
+      const scanLimit = filesOnly ? 1 : Math.min(remaining, fileLimit + 1);
       let positions: GrepMatchPosition[];
       if (input.literal) {
         // Escaped fixed strings cannot introduce regex backtracking. Keep the
@@ -274,6 +284,20 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
         scanner ??= new RegexScanner(input.pattern, input.caseSensitive ?? false, signal);
         positions = await scanner.scan(text, scanLimit);
         signal?.throwIfAborted();
+      }
+      if (filesOnly) {
+        if (positions.length === 0) return;
+        // Another matching file proves that the returned path list is partial.
+        const bytes = Buffer.byteLength(JSON.stringify(relFile)) + (files.length ? 1 : 0);
+        if (files.length >= maxHits || pathBytes + bytes > MAX_GREP_PATH_BYTES) {
+          summary.complete = false;
+          summary.limitReached = true;
+          if (pathBytes + bytes > MAX_GREP_PATH_BYTES) summary.outputLimitReached = true;
+          return false;
+        }
+        files.push(relFile);
+        pathBytes += bytes;
+        return;
       }
       if (positions.length > fileLimit) {
         positions.pop();
@@ -299,7 +323,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
         if (context.truncated) summary.contextTruncated = true;
       }
       // Stop at the matching file itself, before reading another directory.
-      if (summary.outputLimitReached || hits.length >= (input.maxHits ?? 200)) {
+      if (summary.outputLimitReached || hits.length >= maxHits) {
         summary.complete = false;
         summary.limitReached = true;
         return false;
@@ -312,7 +336,7 @@ export function grepFiles(input: GrepFilesInput): Promise<GrepHit[]> {
         summary.unreadableDirectories++; summary.complete = false;
       }, SKIP_DIRS, includeDirectory, () => markUnrepresentableEntry(summary));
       signal?.throwIfAborted();
-      return hits;
+      return result;
     } finally {
       await scanner?.close();
     }

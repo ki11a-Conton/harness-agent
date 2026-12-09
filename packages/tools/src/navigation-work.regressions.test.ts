@@ -517,3 +517,79 @@ describe("long-line grep excerpts", () => {
     expect(hit!.text.slice(found.index - start, found.index - start + match)).toBe(found[0].slice(0, visible));
   });
 });
+
+describe("grep_search files output", () => {
+  it.each([true, false])("reports unique readable paths and exact file coverage, literal=%s", async literal => {
+    await write("source/dense.ts", "shared marker with private snippet\n".repeat(20));
+    await write("source/副本.ts", "SHARED MARKER\n");
+    await write("source/unrelated.ts", "other");
+    await write("source/skip.md", "shared marker");
+    await write("outside.ts", "shared marker");
+    const args = { outputMode: "files", pattern: literal ? "shared marker" : "^shared\\smarker",
+      path: "source", fileGlob: "*.ts", literal, maxResults: 2 };
+    const exact = await run("grep_search", args);
+    const output = exact.output as { files: string[]; summary: { complete: boolean } };
+    expect(exact.status).toBe("success");
+    expect(output).toMatchObject({ summary: { complete: true, limitReached: false, scannedFiles: 3 } });
+    expect(output.files.sort()).toEqual(["source/dense.ts", "source/副本.ts"]);
+    expect(JSON.stringify(output)).not.toContain("private snippet");
+    expect(output).not.toHaveProperty("hits");
+    expect((await run("read_file", { path: "source/副本.ts" })).output).toBe("SHARED MARKER\n");
+    expect((await run("grep_search", { ...args, caseSensitive: true })).output)
+      .toMatchObject({ files: ["source/dense.ts"], summary: { complete: true } });
+    const limited = await run("grep_search", { ...args, maxResults: 1 });
+    expect(limited.output).toMatchObject({ files: [expect.any(String)], summary: { complete: false, limitReached: true } });
+    expect((await run("grep_search", { ...args, pattern: "absent" })).output)
+      .toMatchObject({ files: [], summary: { complete: true } });
+  });
+
+  it("retains partial evidence when a selected text source cannot be scanned", async () => {
+    await write("ok.txt");
+    await write("large.txt", "z".repeat(512 * 1024 + 1));
+    await write("binary.txt", "needle\u0000");
+    const args = { pattern: "needle", outputMode: "files", literal: true };
+    expect((await run("grep_search", args)).output).toMatchObject({ files: ["ok.txt"],
+      summary: { complete: false, limitReached: false, skippedOversizedFiles: 1, skippedBinaryFiles: 1 } });
+    expect((await run("grep_search", { ...args, path: "missing" })).output)
+      .toMatchObject({ files: [], summary: { complete: false, unavailableScope: true } });
+    expect((await run("grep_search", { ...args, path: "ok.txt", maxResults: 1 })).output)
+      .toMatchObject({ files: ["ok.txt"], summary: { complete: true, limitReached: false } });
+  });
+
+  it("caps serialized UTF-8 paths on whole entries and says why the scan stopped", async () => {
+    const expected = new Set<string>();
+    for (let i = 0; i < 225; i++) {
+      const path = String(i) + "-" + "界".repeat(49) + ".txt";
+      expected.add(path);
+      await write(path);
+    }
+    const result = await run("grep_search", { outputMode: "files", pattern: "needle", maxResults: 400, literal: true });
+    const output = result.output as { files: string[]; summary: object };
+    expect(output.summary).toMatchObject({ complete: false, limitReached: true, outputLimitReached: true });
+    expect(Buffer.byteLength(JSON.stringify(output))).toBeLessThanOrEqual(32 * 1024);
+    expect(output.files.length).toBeGreaterThan(0);
+    expect(new Set(output.files).size).toBe(output.files.length);
+    expect(output.files.length).toBeLessThan(expected.size);
+    expect(output.files.every(path => expected.has(path))).toBe(true);
+  });
+
+  it("preserves default line output and validates incompatible line options before reading", async () => {
+    await write("ok.txt");
+    const args = { pattern: "needle", literal: true };
+    const legacy = await run("grep_search", args);
+    expect(legacy.output).toEqual([{ file: "ok.txt", line: 1, column: 1, text: "needle" }]);
+    expect((await run("grep_search", { ...args, outputMode: "content" })).output).toEqual(legacy.output);
+    const reads = vi.spyOn(sourceReader, "readIndexedSource");
+    for (const extra of [{ contextLines: 1 }, { maxResultsPerFile: 1 }]) {
+      expect((await run("grep_search", { ...args, outputMode: "files", ...extra })).status).toBe("failed");
+    }
+    const denied = await run("grep_search", { ...args, outputMode: "files" },
+      { ...context(), permissions: { rules: [], defaultEffect: "deny" } });
+    expect(denied.status).toBe("denied");
+    const controller = new AbortController();
+    controller.abort();
+    expect((await run("grep_search", { ...args, outputMode: "files" }, { ...context(), signal: controller.signal })).status)
+      .toBe("cancelled");
+    expect(reads).not.toHaveBeenCalled();
+  });
+});
