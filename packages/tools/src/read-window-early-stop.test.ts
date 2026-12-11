@@ -38,7 +38,7 @@ async function invoke(args: Record<string, unknown>, options: { signal?: AbortSi
     call: { id, name: "read_file", args: { path: "target.txt", ...args } } }, ctx);
 }
 
-function measureReads(onRead?: () => void) {
+function measureReads(onRead?: () => void | Promise<void>) {
   const open = fs.open.bind(fs);
   const handles: Awaited<ReturnType<typeof fs.open>>[] = [];
   let bytes = 0;
@@ -49,7 +49,7 @@ function measureReads(onRead?: () => void) {
     vi.spyOn(handle, "read").mockImplementation((async (buffer: Buffer, offset: number, length: number, position: number | null) => {
       const result = await read(buffer, offset, length, position);
       bytes += result.bytesRead;
-      onRead?.();
+      await onRead?.();
       return result;
     }) as typeof handle.read);
     return handle;
@@ -211,4 +211,93 @@ it("omits a preview when the page returned a whole line", async () => {
   const result = await invoke({ versioned: true, limit: 2, maxBytes: 8 });
   expect(result.output).toMatchObject({ content: "ok", nextOffset: 2 });
   expect(result.output).not.toHaveProperty("firstLinePreview");
+});
+
+it("reads distant and overlapping ranges from one descriptor, in source order with a shared digest", async () => {
+  const middle = "unrequested\n".repeat(24000);
+  const file = "intro\r\nfirst😀\r\n\r\nthird\n" + middle + "last\r";
+  await fs.writeFile(join(cwd, "target.txt"), file);
+  const meter = measureReads();
+  const result = await invoke({ versioned: true, ranges: [
+    { startLine: 24005, endLine: 24005 }, { startLine: 3, endLine: 4 }, { startLine: 2, endLine: 3 },
+  ] });
+  expect(result.output).toEqual({ path: join(cwd, "target.txt"), bytes: Buffer.byteLength(file),
+    sha256: createHash("sha256").update(file).digest("hex"), ranges: [
+      { startLine: 2, endLine: 4, content: "first😀\r\n\r\nthird" },
+      { startLine: 24005, endLine: 24005, content: "last\r" },
+    ] });
+  expect(meter.handles).toHaveLength(1);
+  expect(meter.handles[0]?.fd).toBe(-1);
+  expect(meter.bytes()).toBe(Buffer.byteLength(file));
+});
+
+it("stops an unversioned range read after its last line and preserves CRLF split between chunks", async () => {
+  const file = "x".repeat(65531) + "\nabc\r\n\nend\n" + "unrelated\n".repeat(50000);
+  await fs.writeFile(join(cwd, "target.txt"), file);
+  const meter = measureReads();
+  const result = await invoke({ ranges: [{ startLine: 2, endLine: 2 }, { startLine: 3, endLine: 4 }], maxBytes: 7 });
+  expect(result.output).toEqual({ path: join(cwd, "target.txt"), ranges: [
+    { startLine: 2, endLine: 2, content: "abc" }, { startLine: 3, endLine: 4, content: "\nend" },
+  ] });
+  expect(meter.bytes()).toBe(2 * 65536);
+});
+
+it("charges one decoded byte budget across excerpts, including invalid UTF-8 and blank lines", async () => {
+  await fs.writeFile(join(cwd, "target.txt"), Buffer.from([65, 10, 10, 0xff, 13, 10]));
+  const ranges = [{ startLine: 1, endLine: 1 }, { startLine: 3, endLine: 3 }];
+  const exact = await invoke({ ranges, maxBytes: 4 });
+  expect(exact.output).toMatchObject({ ranges: [{ content: "A" }, { content: "�" }] });
+  const over = await invoke({ ranges, maxBytes: 3, versioned: true });
+  expect(over.status).toBe("failed");
+  expect(over.error?.message).toContain("maxBytes");
+  expect(over.output).toBeUndefined();
+  expect((await invoke({ maxBytes: 1, ranges: [{ startLine: 1, endLine: 1 }, { startLine: 2, endLine: 2 }] })).output)
+    .toMatchObject({ ranges: [{ content: "A" }, { content: "" }] });
+});
+
+it.each([["", 1], ["first\n", 2], ["first\nsecond", 3]] as const)("reports a requested range beyond EOF", async (file, endLine) => {
+  await fs.writeFile(join(cwd, "target.txt"), file);
+  const res = await invoke({ versioned: true, ranges: [{ startLine: 1, endLine }] });
+  expect(res.status).toBe("failed");
+  expect(res.error?.message).toContain("beyond end of file");
+  expect(res.output).toBeUndefined();
+});
+
+it("rejects invalid or mixed range requests and respects read permissions before opening a file", async () => {
+  await fs.writeFile(join(cwd, "target.txt"), "one\n");
+  const meter = measureReads();
+  const ranges = [{ startLine: 1, endLine: 1 }];
+  for (const args of [{ ranges: [] }, { ranges: Array(17).fill(ranges[0]) }, { ranges: [{ startLine: 2, endLine: 1 }] },
+    { ranges: [{ startLine: 0, endLine: 1 }] }, { ranges, offset: 1 }, { ranges, limit: 2 }, { ranges, scan: "window" }]) {
+    expect((await invoke(args)).status).toBe("failed");
+  }
+  expect((await invoke({ ranges }, { deny: true })).status).toBe("denied");
+  expect(meter.handles).toHaveLength(0);
+});
+
+it("cancels a versioned range scan and closes the file without publishing partial content", async () => {
+  await fs.writeFile(join(cwd, "target.txt"), "one\n" + "unrelated\n".repeat(20000));
+  const controller = new AbortController();
+  const meter = measureReads(() => controller.abort());
+  const res = await invoke({ versioned: true, ranges: [{ startLine: 1, endLine: 1 }] }, { signal: controller.signal });
+  expect(res.status).toBe("cancelled");
+  expect(res.output).toBeUndefined();
+  expect(meter.handles).toHaveLength(1);
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it("withholds the digest if another writer changes the file during a versioned range read", async () => {
+  const path = join(cwd, "target.txt");
+  await fs.writeFile(path, "first\n" + "tail\n".repeat(20000));
+  let changed = false;
+  const meter = measureReads(async () => {
+    if (changed) return;
+    changed = true;
+    await fs.appendFile(path, "one more line\n");
+  });
+  const result = await invoke({ ranges: [{ startLine: 1, endLine: 1 }], versioned: true });
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toContain("READ_FILE_CHANGED");
+  expect(result.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
 });

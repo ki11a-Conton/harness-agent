@@ -106,6 +106,18 @@ export function readWindow(content: string, offset = 1, limit = DEFAULT_READ_LIN
   return { ...windowResult(page, offset, lines.length, exceeded), totalLines: lines.length };
 }
 
+/** The caller owns the descriptor. The yielded view is valid until the next read. */
+export async function* fileChunks(handle: FileHandle, signal: AbortSignal): AsyncGenerator<Buffer> {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  for (;;) {
+    signal.throwIfAborted();
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    signal.throwIfAborted();
+    if (bytesRead === 0) return;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
 /** Scan an owned descriptor with bounded memory. By default count all lines
  * and optionally hash the whole file. Window mode only scans until it has the
  * page and evidence of continuation, or sees EOF. The caller owns the handle. */
@@ -117,7 +129,6 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
   const maxBytes = options.maxBytes ?? DEFAULT_READ_BYTES;
   const earlyStop = options.scan === "window";
   const digest = options.versioned ? createHash("sha256") : undefined;
-  const buffer = Buffer.allocUnsafe(64 * 1024);
   const selected = new PageLines(maxBytes);
   let currentLine = 1, totalBytes = 0, lineBytes = 0;
   let lastLineByte: number | undefined;
@@ -172,13 +183,8 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
     }
     lineBytes = 0; lastLineByte = undefined; currentLine++;
   };
-  for (;;) {
-    options.signal.throwIfAborted();
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-    options.signal.throwIfAborted();
-    if (bytesRead === 0) break;
-    const chunk = buffer.subarray(0, bytesRead);
-    totalBytes += bytesRead; digest?.update(chunk);
+  for await (const chunk of fileChunks(handle, options.signal)) {
+    totalBytes += chunk.length; digest?.update(chunk);
     let position = 0;
     while (position < chunk.length) {
       // Any byte after a completed page proves another line exists, even

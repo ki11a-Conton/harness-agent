@@ -61,6 +61,8 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 
 大型文件使用 `read_file` 的 1-based `offset` / `limit` / `maxBytes`；分页返回的 SHA256 仍覆盖整个原文件。grep 要用 `includeSummary=true` 检查 `complete` 后才把“没找到”当负证据；字面搜索优先 `literal=true`。正则计算超时/取消明确失败，不伪装成空结果。
 
+同一文件的多个片段可以一次读取。例如 `{"path":"src/config.ts","ranges":[{"startLine":3,"endLine":5},{"startLine":81,"endLine":89}],"versioned":true}` 返回这两个片段和一个全文 SHA-256，可用于后续编辑。`ranges` 使用从 1 开始的闭区间，结果按行号排序，重叠区间合并。所有片段的正文共用 `maxBytes`，默认 50 KiB。行号越界或超出预算时，工具会提示调整请求。
+
 只需要匹配文件的路径时，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"outputMode":"files","maxResults":20}`。`files` 中的路径相对于当前工作目录，可直接传给 `read_file`。此模式下，`summary.complete` 表示匹配文件清单是否完整。文件数或输出字节数超限都会保留已找到的完整路径，并将清单标为不完整。
 
 要按文件取样并查看首个匹配行，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"maxResults":6,"maxResultsPerFile":1}`。这会返回最多 6 个文件的首个匹配行，同时给出 `summary`。随后把 `path` 缩到目标文件并去掉单文件上限，即可查看那里的其他匹配。每文件取样可能需要读取更多文件。
