@@ -21,7 +21,7 @@ function mergeOverlaps(input: readonly LineRange[]): LineRange[] {
 }
 
 export async function readRangesFromHandle(handle: FileHandle, input: readonly LineRange[], options: {
-  signal: AbortSignal; maxBytes?: number; versioned?: boolean;
+  signal: AbortSignal; expectedBytes?: number; maxBytes?: number; versioned?: boolean;
 }): Promise<RangedRead> {
   const requested = mergeOverlaps(input);
   const ranges: RangedRead["ranges"] = [];
@@ -43,7 +43,7 @@ export async function readRangesFromHandle(handle: FileHandle, input: readonly L
     used = 0;
   }
 
-  for await (const chunk of fileChunks(handle, options.signal)) {
+  for await (const chunk of fileChunks(handle, options.signal, options.expectedBytes)) {
     digest?.update(chunk);
     totalBytes += chunk.length;
     let pos = 0;

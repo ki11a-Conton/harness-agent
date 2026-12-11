@@ -170,9 +170,20 @@ async function verifyOpenVersion(
   }
   throwIfFileCancelled(signal);
   if (bytesRead !== before.size || hash.digest("hex") !== expected.toLowerCase()) throw new FileVersionConflict(path);
-  const current = await fs.stat(path, { bigint: true });
-  if (current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size
-    || current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs) throw new FileVersionConflict(path);
+  if (!await matchesFileSnapshot(path, before)) throw new FileVersionConflict(path);
+}
+
+/** Recheck the path while the original descriptor is still open. A second
+ * fstat alone misses a replacement of the file's containing directory. */
+export async function matchesFileSnapshot(path: string, before: BigIntStats): Promise<boolean> {
+  let current: BigIntStats;
+  try { current = await fs.stat(path, { bigint: true }); }
+  catch (error) {
+    if (missingVersionTarget(error)) return false;
+    throw error;
+  }
+  return current.isFile() && current.dev === before.dev && current.ino === before.ino && current.size === before.size
+    && current.mtimeNs === before.mtimeNs && current.ctimeNs === before.ctimeNs;
 }
 
 function missingVersionTarget(error: unknown): boolean {

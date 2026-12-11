@@ -106,14 +106,23 @@ export function readWindow(content: string, offset = 1, limit = DEFAULT_READ_LIN
   return { ...windowResult(page, offset, lines.length, exceeded), totalLines: lines.length };
 }
 
-/** The caller owns the descriptor. The yielded view is valid until the next read. */
-export async function* fileChunks(handle: FileHandle, signal: AbortSignal): AsyncGenerator<Buffer> {
+export function readFileChanged(): Error {
+  return new Error("READ_FILE_CHANGED: file changed during the read. Reread before using its contents.");
+}
+
+/** The caller owns the descriptor. The yielded view is valid until the next read.
+ * Probe at most one byte past the initial size so a scan cannot tail a writer.
+ * Early-stop callers may finish without reaching EOF. */
+export async function* fileChunks(handle: FileHandle, signal: AbortSignal, expectedBytes?: number): AsyncGenerator<Buffer> {
   const buffer = Buffer.allocUnsafe(64 * 1024);
+  let remaining = expectedBytes ?? Infinity;
   for (;;) {
     signal.throwIfAborted();
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, remaining + 1), null);
     signal.throwIfAborted();
+    if (bytesRead > remaining || (bytesRead === 0 && expectedBytes !== undefined && remaining > 0)) throw readFileChanged();
     if (bytesRead === 0) return;
+    remaining -= bytesRead;
     yield buffer.subarray(0, bytesRead);
   }
 }
@@ -122,7 +131,7 @@ export async function* fileChunks(handle: FileHandle, signal: AbortSignal): Asyn
  * and optionally hash the whole file. Window mode only scans until it has the
  * page and evidence of continuation, or sees EOF. The caller owns the handle. */
 export async function readWindowFromHandle(handle: FileHandle, options: {
-  offset?: number; limit?: number; maxBytes?: number; versioned?: boolean; scan?: "window"; signal: AbortSignal;
+  expectedBytes?: number; offset?: number; limit?: number; maxBytes?: number; versioned?: boolean; scan?: "window"; signal: AbortSignal;
 }): Promise<ScannedReadWindow> {
   const offset = options.offset ?? 1;
   const limit = options.limit ?? DEFAULT_READ_LINES;
@@ -183,7 +192,7 @@ export async function readWindowFromHandle(handle: FileHandle, options: {
     }
     lineBytes = 0; lastLineByte = undefined; currentLine++;
   };
-  for await (const chunk of fileChunks(handle, options.signal)) {
+  for await (const chunk of fileChunks(handle, options.signal, options.expectedBytes)) {
     totalBytes += chunk.length; digest?.update(chunk);
     let position = 0;
     while (position < chunk.length) {

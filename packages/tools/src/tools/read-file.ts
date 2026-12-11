@@ -3,8 +3,8 @@ import { isSimilarBasename } from "../similar-files.js";
 import { basename, dirname } from "node:path";
 import { errorInfo, isNodeErrorCode } from "@ar/contracts";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
-import { fileSha256, FileOperationCancelled, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
-import { MAX_READ_PAGE_BYTES, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
+import { fileSha256, FileOperationCancelled, matchesFileSnapshot, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
+import { MAX_READ_PAGE_BYTES, readFileChanged, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
 import { readRangesFromHandle, type LineRange, type RangedRead } from "../read-ranges.js";
 import type { FileHandle } from "node:fs/promises";
 
@@ -104,34 +104,30 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
         const handle = await open(target, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
         try {
           throwIfFileCancelled(context.signal);
-          const stat = await handle.stat();
+          const stat = await handle.stat({ bigint: true });
           throwIfFileCancelled(context.signal);
           if (!stat.isFile()) throw new Error(stat.isDirectory() ? directoryHint(input.path) : "read_file requires a regular file");
           const paged = input.scan === "window" || input.offset !== undefined || input.limit !== undefined || input.maxBytes !== undefined;
+          const expectedBytes = Number(stat.size);
           let output: ReadFileOutput;
           if (input.ranges !== undefined) {
-            const excerpts = await readRangesFromHandle(handle, input.ranges, { ...input, signal: context.signal });
-            throwIfFileCancelled(context.signal);
-            if (input.versioned) {
-              const after = await handle.stat();
-              throwIfFileCancelled(context.signal);
-              if (stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs || excerpts.bytes !== after.size) {
-                throw new Error("READ_FILE_CHANGED: file changed during the range read. Reread before editing.");
-              }
-            }
+            const excerpts = await readRangesFromHandle(handle, input.ranges, { ...input, expectedBytes, signal: context.signal });
             output = { path: target, ...excerpts };
           } else if (paged) {
-            const { content: page, ...window } = await readWindowFromHandle(handle, { ...input, signal: context.signal });
-            throwIfFileCancelled(context.signal);
+            const { content: page, ...window } = await readWindowFromHandle(handle, { ...input, expectedBytes, signal: context.signal });
             // Control fields precede potentially large text in the model-facing JSON.
             output = { path: target, ...window, content: page };
           } else {
             if (stat.size > MAX_FULL_READ_BYTES) throw tooLarge();
             const bytes = await readFullFile(handle, context.signal);
             throwIfFileCancelled(context.signal);
+            if (input.versioned && bytes.length !== expectedBytes) throw readFileChanged();
             const content = bytes.toString("utf8");
             output = input.versioned ? { path: target, content, sha256: fileSha256(bytes), bytes: bytes.length } : content;
           }
+          throwIfFileCancelled(context.signal);
+          if (!await matchesFileSnapshot(target, stat)) throw readFileChanged();
+          throwIfFileCancelled(context.signal);
           return {
             status: "success",
             output,

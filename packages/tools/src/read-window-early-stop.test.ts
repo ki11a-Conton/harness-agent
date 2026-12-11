@@ -301,3 +301,124 @@ it("withholds the digest if another writer changes the file during a versioned r
   expect(result.output).toBeUndefined();
   expect(meter.handles[0]?.fd).toBe(-1);
 });
+
+const firstRange = [{ startLine: 1, endLine: 1 }];
+
+it.each([
+  { mode: "full", args: {} },
+  { mode: "versioned full", args: { versioned: true } },
+  { mode: "page", args: { limit: 1 } },
+  { mode: "versioned page", args: { versioned: true, limit: 1 } },
+  { mode: "window", args: { scan: "window", limit: 1 } },
+  { mode: "ranges", args: { ranges: firstRange } },
+  { mode: "versioned ranges", args: { versioned: true, ranges: firstRange } },
+])("discards a $mode read across a same-size overwrite and allows a fresh read", async ({ args }) => {
+  const path = join(cwd, "target.txt");
+  const before = "old\n" + "a".repeat(90000);
+  const after = "new\n" + "b".repeat(90000);
+  await fs.writeFile(path, before);
+  // Distinct even on a filesystem with coarse timestamp resolution.
+  await fs.utimes(path, 1000000000, 1000000000);
+  let changed = false;
+  const meter = measureReads(async () => {
+    if (changed) return;
+    changed = true;
+    await fs.writeFile(path, after);
+  });
+  const result = await invoke(args);
+  expect(changed).toBe(true);
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toContain("READ_FILE_CHANGED");
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+  const retry = await invoke({ versioned: true, limit: 1 });
+  expect(retry.output).toMatchObject({ content: "new", sha256: createHash("sha256").update(after).digest("hex") });
+});
+
+it.skipIf(process.platform === "win32")("rejects a stale range digest when a parent directory is replaced", async () => {
+  const src = join(cwd, "src");
+  const next = join(cwd, "next");
+  await fs.mkdir(src);
+  await fs.mkdir(next);
+  await fs.writeFile(join(src, "target.txt"), "old\n");
+  await fs.writeFile(join(next, "target.txt"), "new\n");
+  let swapped = false;
+  const meter = measureReads(async () => {
+    if (swapped) return;
+    // Moving only the parent leaves the opened file's identity and times intact.
+    await fs.rename(src, join(cwd, "old-src"));
+    await fs.rename(next, src);
+    swapped = true;
+  });
+  const result = await invoke({ path: "src/target.txt", ranges: firstRange, versioned: true });
+  expect(swapped).toBe(true);
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toContain("READ_FILE_CHANGED");
+  expect(result.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it("reports a removed path as a changed read without a spelling hint", async () => {
+  const path = join(cwd, "target.txt");
+  await fs.writeFile(path, "old\nnext\n");
+  const meter = measureReads(() => fs.unlink(path));
+  const result = await invoke({ scan: "window", limit: 1 });
+  expect(result.error?.message).toContain("READ_FILE_CHANGED");
+  expect(result.error?.message).not.toContain("search_files");
+  expect(result.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it.each([
+  { mode: "page", args: { limit: 1 } },
+  { mode: "versioned page", args: { versioned: true, limit: 1 } },
+  { mode: "versioned ranges", args: { ranges: firstRange, versioned: true } },
+])("does not keep following appends during a $mode scan", async ({ args }) => {
+  const path = join(cwd, "target.txt");
+  const block = "a\n".repeat(32768);
+  await fs.writeFile(path, block);
+  let appends = 0;
+  const meter = measureReads(async () => {
+    if (appends++ < 8) await fs.appendFile(path, block);
+  });
+  const result = await invoke(args);
+  expect(meter.bytes()).toBeLessThanOrEqual(block.length + 1);
+  expect(result.error?.message).toContain("READ_FILE_CHANGED");
+  expect(result.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it.each([
+  { mode: "full", args: { versioned: true } },
+  { mode: "window", args: { scan: "window", offset: 40000 } },
+  { mode: "ranges", args: { ranges: [{ startLine: 40000, endLine: 40000 }] } },
+])("distinguishes truncation during a $mode read from a stable EOF", async ({ args }) => {
+  const path = join(cwd, "target.txt");
+  await fs.writeFile(path, "a\n".repeat(40000));
+  const meter = measureReads(() => fs.truncate(path, 0));
+  const result = await invoke(args);
+  expect(result.error?.message).toContain("READ_FILE_CHANGED");
+  expect(result.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it("honors cancellation while rechecking the path and closes the descriptor", async () => {
+  const path = join(cwd, "target.txt");
+  await fs.writeFile(path, "first\nsecond\n");
+  const owner = new AbortController();
+  let read = false;
+  const meter = measureReads(() => { read = true; });
+  const stat = fs.stat.bind(fs);
+  vi.spyOn(fs, "stat").mockImplementation((async (...args: Parameters<typeof fs.stat>) => {
+    const result = await stat(...args);
+    if (read && args[0] === path) owner.abort();
+    return result;
+  }) as typeof fs.stat);
+  const result = await invoke({ limit: 1 }, { signal: owner.signal });
+  expect(owner.signal.aborted).toBe(true);
+  expect(result.status).toBe("cancelled");
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
