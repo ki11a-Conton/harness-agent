@@ -114,8 +114,66 @@ function localEol(content: string, offset: number, newline = content.indexOf("\n
   return newline > 0 && content[newline - 1] === "\r" ? "\r\n" : "\n";
 }
 
-function replacementEol(text: string, eol: string): string {
-  return text.replace(/\r\n|\n/g, eol);
+function breakCount(text: string): number {
+  let count = 0;
+  for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) count++;
+  return count;
+}
+
+/** Choose where to insert/skip the surplus terminators. Moving the split
+ * one line later exchanges one shifted match for one positional match.
+ * Maximize unchanged lines, preferring positional order on ties. The three
+ * cursors move only forward, even for a block of millions of empty lines. */
+function alignedPrefix(short: string, long: string, delta: number): number {
+  let shifted = 0;
+  for (let i = 0; i < delta; i++) shifted = long.indexOf("\n", shifted) + 1;
+  let pos = 0, line = 0, best = 0, score = 0, peak = 0;
+  for (let start = 0, lf = short.indexOf("\n"); lf >= 0; lf = short.indexOf("\n", start)) {
+    const value = short.slice(start, short[lf - 1] === "\r" ? lf - 1 : lf);
+    const posLF = long.indexOf("\n", pos), shiftedLF = long.indexOf("\n", shifted);
+    if (posLF - pos - Number(long[posLF - 1] === "\r") === value.length && long.startsWith(value, pos)) score++;
+    if (shiftedLF - shifted - Number(long[shiftedLF - 1] === "\r") === value.length && long.startsWith(value, shifted)) score--;
+    line++;
+    if (score >= peak) { best = line; peak = score; }
+    start = lf + 1;
+    pos = posLF + 1;
+    shifted = shiftedLF + 1;
+  }
+  return best;
+}
+
+/** A copied read may mix LF and CRLF. Map each original separator once,
+ * using the local EOL at the insertion point for additional lines. */
+function replacementEol(text: string, original: string, fallback: string): string {
+  if (!text.includes("\n") || text === original) return text;
+  let extra = breakCount(text) - breakCount(original);
+  const split = extra > 0 ? alignedPrefix(original, text, extra)
+    : extra < 0 ? alignedPrefix(text, original, -extra) : 0;
+  let oldLF = original.indexOf("\n"), line = 0, eol = fallback;
+  let cursor = 0;
+  const chunks: string[] = [], parts: string[] = [];
+  for (let lf = text.indexOf("\n"); lf >= 0; lf = text.indexOf("\n", lf + 1)) {
+    const cr = text[lf - 1] === "\r";
+    const end = cr ? lf - 1 : lf;
+    if (line === split) {
+      while (extra < 0) { oldLF = original.indexOf("\n", oldLF + 1); extra++; }
+    }
+    // At the end of a block inherit the last touched separator, never the untouched tail.
+    if (oldLF >= 0) eol = original[oldLF - 1] === "\r" ? "\r\n" : "\n";
+    if (cr !== (eol === "\r\n")) {
+      parts.push(text.slice(cursor, end), eol);
+      cursor = lf + 1;
+      // Bound temporary fragments even for millions of short lines.
+      if (parts.length >= 4096) { chunks.push(parts.join("")); parts.length = 0; }
+    }
+    if (line >= split && extra > 0) extra--;
+    else oldLF = original.indexOf("\n", oldLF + 1);
+    line++;
+  }
+  if (!cursor) return text;
+  parts.push(text.slice(cursor));
+  chunks.push(parts.join(""));
+  return chunks.join("");
 }
 
 /**
@@ -169,7 +227,7 @@ export function applyReplace(
     if (hasLineBreak && start > lineEnd) {
       const newline = body.indexOf("\n", start);
       lineEnd = newline < 0 ? body.length : newline;
-      inserted = replacementEol(replacement, localEol(body, start, newline));
+      inserted = replacementEol(replacement, body.slice(start, end), localEol(body, start, newline));
     }
     parts.push(body.slice(cursor, start), inserted);
     // Dense replaceAll can produce millions of tiny slices. Join batches so
@@ -307,7 +365,7 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
   for (const edit of planned) {
     const start = view.nextOriginalOffset(edit.start);
     const end = view.nextOriginalOffset(edit.end);
-    const replacement = edit.text.includes("\n") ? replacementEol(edit.text, localEol(body, start)) : edit.text;
+    const replacement = edit.text.includes("\n") ? replacementEol(edit.text, body.slice(start, end), localEol(body, start)) : edit.text;
     parts.push(body.slice(cursor, start), replacement);
     if (end - start !== replacement.length || !body.startsWith(replacement, start)) {
       batchSpans.push({ start: bom.length + start, end: bom.length + end, insertedLength: replacement.length });
@@ -317,7 +375,7 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
   parts.push(body.slice(cursor));
   const next = parts.join("");
   if (next === content) return fail("batch replacements produced no change");
-  return { ok: true, content: next, count: planned.length, matched: planned.length, batchSpans };
+  return { ok: true, content: next, count: batchSpans.length, matched: planned.length, batchSpans };
 }
 
 /** Structured line-range edit: replace lines [lineStart..lineEnd] (1-based,
@@ -358,19 +416,19 @@ export function applyLineRange(
   const end = hasFollowingLine ? offset : body.length;
   const removedCount = Math.max(0, Math.min(lineEnd, line) - lineStart + 1);
   const eol = localEol(body, start);
-  let inserted = replacementEol(bom && start === 0 && replacement.startsWith(bom) ? replacement.slice(bom.length) : replacement, eol);
+  const text = bom && start === 0 && replacement.startsWith(bom) ? replacement.slice(bom.length) : replacement;
+  // The boundary with the untouched tail (or retained final newline) is
+  // appended separately, so it cannot participate in internal line alignment.
+  const retainEnd = hasFollowingLine || (body.endsWith("\n") && !text.endsWith("\n"));
+  const boundary = retainEnd ? (body[end - 2] === "\r" ? "\r\n" : "\n") : "";
+  let inserted = replacementEol(text, body.slice(start, end - boundary.length), eol);
   let head = body.slice(0, start);
   if (inserted.length > 0) {
     if (startOffset === undefined) {
       // Preserve the legacy out-of-bounds start behavior: append a new line.
       inserted = eol + inserted;
-    } else if (hasFollowingLine) {
-      // The final touched line separates replacement from the untouched tail.
-      const boundary = body[end - 2] === "\r" ? "\r\n" : "\n";
+    } else {
       inserted += boundary;
-    } else if (body.endsWith("\n") && !inserted.endsWith("\n")) {
-      // Replacing through EOF retains the original terminal newline.
-      inserted += body.endsWith("\r\n") ? "\r\n" : "\n";
     }
   } else if (!hasFollowingLine && !body.endsWith("\n") && head.endsWith("\n")) {
     // Removing the final unterminated line keeps the preceding line

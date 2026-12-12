@@ -121,3 +121,86 @@ it.each(["permission", "sandbox"])("no-op detection retains the actual orchestra
     agentId: context.agentId, call: { id, name: "edit_file", args: { path: "source.txt", oldText: "alpha", newText: "alpha" } } }, context);
   expect(result.status).toBe("denied"); expect(f.writes()).toBe(0); expect(await fs.readFile(f.path, "utf8")).toBe("alpha\n");
 });
+
+const mixed = "first\r\nsecond\nthird";
+const normalized = "first\nsecond\nthird";
+it.each<{ name: string; input: Omit<EditFileInput, "path"> }>([
+  { name: "copied anchor", input: { oldText: mixed, newText: mixed } },
+  { name: "LF anchor", input: { oldText: normalized, newText: normalized } },
+  { name: "normalized batch", input: { edits: [{ oldText: mixed, newText: normalized }] } },
+  { name: "line range", input: { lineStart: 1, lineEnd: 3, replacement: normalized } },
+  { name: "range through EOF", input: { lineStart: 1, lineEnd: 99, replacement: mixed + "\n" } },
+])("rejects a mixed-EOL no-op without writing: $name", async ({ input }) => {
+  const body = "\ufeff" + mixed + "\n";
+  const f = await fixture(body);
+  const result = await f.edit(input);
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toMatch(/identical|no change/i);
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+  expect(f.writes()).toBe(0);
+  expect(await fs.readFile(f.path)).toEqual(Buffer.from(body));
+});
+
+it.each<{ name: string; input: Omit<EditFileInput, "path"> }>([
+  { name: "text", input: { oldText: normalized, newText: normalized.replace("first", "前🙂") } },
+  { name: "batch", input: { edits: [{ oldText: normalized, newText: normalized.replace("first", "前🙂") }] } },
+  { name: "line range", input: { lineStart: 2, lineEnd: 4, replacement: normalized.replace("first", "前🙂") } },
+])("preserves context bytes and excludes unchanged lines from a $name receipt", async ({ input }) => {
+  const body = "\ufeffhead\n" + mixed + "\r\ntail\n";
+  const f = await fixture(body);
+  const result = await f.edit(input);
+  const expected = body.replace("first", "前🙂");
+  expect(result.status).toBe("success");
+  expect(f.writes()).toBe(1);
+  expect(await fs.readFile(f.path)).toEqual(Buffer.from(expected));
+  expect(result.output).toMatchObject({ sha256: digest(expected), diff: ["- first\r", "+ 前🙂\r"] });
+});
+
+it.each([
+  ["all", { replaceAll: true }, "X\r\nsecond\nthird\nX\nsecond\r\nthird"],
+  ["second", { occurrence: 2 }, "first\r\nsecond\nthird\nX\nsecond\r\nthird"],
+] as const)("maps each selected mixed-EOL occurrence independently: %s", async (_name, selector, expected) => {
+  const f = await fixture(mixed + "\nfirst\nsecond\r\nthird");
+  const result = await f.edit({ oldText: normalized, newText: "X\nsecond\nthird", ...selector });
+  expect(result.status).toBe("success");
+  expect(await fs.readFile(f.path, "utf8")).toBe(expected);
+  expect(result.output?.sha256).toBe(digest(expected));
+});
+
+it("reports only changed replacements when a mixed-EOL anchor is unchanged", async () => {
+  const body = mixed + "\ntail";
+  const f = await fixture(body);
+  const result = await f.edit({ edits: [
+    { oldText: normalized, newText: normalized }, { oldText: "tail", newText: "end" },
+  ] });
+  expect(result.status).toBe("success");
+  expect(await fs.readFile(f.path, "utf8")).toBe(mixed + "\nend");
+  expect(result.output).toMatchObject({ replacements: 1, diff: ["- tail", "+ end"] });
+});
+
+it.each([
+  ["insert", "a\r\nb\nc\r\nd", "a\nx\nb\nc\nd", "a\r\nx\nb\nc\r\nd"],
+  ["remove", "a\r\nx\nb\nc\r\nd", "a\nb\nc\nd", "a\r\nb\nc\r\nd"],
+  ["change and insert", "a\r\nb\nc\r\nd", "A\nb\nx\nc\nd", "A\r\nb\nx\r\nc\r\nd"],
+  ["change and remove", "a\r\nb\nx\r\nc\r\nd", "A\nb\nc\nd", "A\r\nb\nc\r\nd"],
+  ["append", "a\r\nb\nc", "A\nb\nc\nd", "A\r\nb\nc\nd"],
+  ["literal CR", "a\r\r\nb\nc", "a\r\r\nb\nC", "a\r\r\nb\nC"],
+])("keeps unchanged context around a mixed-EOL %s", async (_label, body, replacement, expected) => {
+  const f = await fixture(body);
+  const result = await f.edit({ oldText: body, newText: replacement });
+  expect(result.status).toBe("success");
+  expect(await fs.readFile(f.path, "utf8")).toBe(expected);
+  expect(result.output?.sha256).toBe(digest(expected));
+});
+
+it("counts a changed batch entry separately from an identical plain-text entry", async () => {
+  const f = await fixture("keep\ntail");
+  const result = await f.edit({ edits: [
+    { oldText: "keep", newText: "keep" }, { oldText: "tail", newText: "end" },
+  ] });
+  expect(result.status).toBe("success");
+  expect(result.output).toMatchObject({ replacements: 1, diff: ["- tail", "+ end"] });
+  expect(f.writes()).toBe(1);
+  expect(await fs.readFile(f.path, "utf8")).toBe("keep\nend");
+});
