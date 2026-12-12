@@ -97,10 +97,17 @@ test("a real delayed source read overlaps and the identical repair command reuse
           assert(Date.now() < turn.startedAt + 5000, "original command budget exhausted");
           await new Promise(resolve => setTimeout(resolve, 5));
         }
+        gate.watchForSuccessfulRead(h.events, { sessionId: session.id, turnId: turn.id });
         stage = "observe"; yield* call("read_file", { path: "source.cjs" }); return;
       }
       if (stage === "observe") {
-        if (!gate.isReleased()) gate.releaseAfterSuccessfulRead(await h.events.list(session.id), { sessionId: session.id, turnId: turn.id });
+        // Hold the next model response until the native process records its
+        // exit. The read journal alone must advance the gate.
+        while (await readFile(join(cwd, "exits.jsonl"), "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error; }) === "") {
+          assert(Date.now() < turn.startedAt + 5000, "no exit without another model response");
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.equal(gate.isReleased(), true);
         if (state === "running") { yield* call("exec_poll", { jobId, pollToken, waitMs: 1000 }); return; }
         failedId = jobId; stage = "retry";
         yield* call("edit_file", { path: "source.cjs", oldText: "module.exports=0;", newText: "module.exports=1;" }); return;
@@ -132,4 +139,49 @@ test("a real delayed source read overlaps and the identical repair command reuse
     assert.equal(gate.snapshot().releaseProof.kind, "correlated-successful-read");
     assert.equal(gate.snapshot().releaseProof.toolCallId, proof.reads[0].toolCallId);
   } finally { await h?.close(); await gate.close(); await rm(cwd, { recursive: true, force: true }); }
+});
+
+test("journal monitoring waits for the correct owner even without a subsequent model request", { timeout: 5000 }, async () => {
+  const sourcePath = "/fixture/source.cjs", owner = { sessionId: "session", turnId: "turn" };
+  const gate = await createCheckReadBarrier({ sourcePath });
+  try {
+    const response = fetch(gate.url);
+    await gate.connection;
+    let polls = 0;
+    gate.watchForSuccessfulRead({ async list(sessionId) {
+      assert.equal(sessionId, owner.sessionId);
+      polls++;
+      if (polls === 1) return readEvents(sourcePath, sessionId, "other-turn");
+      if (polls === 2) return [readEvents(sourcePath)[0]];
+      return readEvents(sourcePath);
+    } }, owner);
+    assert.equal((await response).status, 200);
+    assert.equal(polls, 3);
+    assert.equal(gate.snapshot().releaseProof.turnId, owner.turnId);
+  } finally { await gate.close(); }
+});
+
+test("closing the gate cancels an in-flight journal check without releasing it", async () => {
+  const sourcePath = "/fixture/source.cjs", owner = { sessionId: "session", turnId: "turn" };
+  const gate = await createCheckReadBarrier({ sourcePath });
+  const started = Promise.withResolvers(), events = Promise.withResolvers();
+  try {
+    gate.watchForSuccessfulRead({ list() { started.resolve(); return events.promise; } }, owner);
+    await started.promise;
+    await gate.close();
+    events.resolve(readEvents(sourcePath));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(gate.isReleased(), false);
+    assert.equal(gate.snapshot().releaseProof, undefined);
+  } finally { await gate.close(); }
+});
+
+test("a journal failure blocks release and reaches the fixture cleanup result", async () => {
+  const sourcePath = "/fixture/source.cjs", owner = { sessionId: "session", turnId: "turn" };
+  const gate = await createCheckReadBarrier({ sourcePath });
+  gate.watchForSuccessfulRead({ async list() { throw new Error("bad journal"); } }, owner);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.throws(() => gate.releaseAfterSuccessfulRead(readEvents(sourcePath), owner), /journal check failed/);
+  await assert.rejects(gate.close(), /journal check failed/);
+  assert.equal(gate.isReleased(), false);
 });

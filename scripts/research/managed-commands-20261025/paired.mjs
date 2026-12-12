@@ -214,6 +214,9 @@ for (const kind of registration.kinds)
             }
             if (stage === "read") {
               stage = "observe";
+              if (kind !== "http-service" && arm === "candidate") {
+                checkBarrier.watchForSuccessfulRead(h.events, ownerIdentity);
+              }
               yield* call("read_file", {
                 path: kind === "http-service" ? "port.txt" : "source.cjs",
               });

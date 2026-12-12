@@ -36,31 +36,58 @@ export async function createCheckReadBarrier({ sourcePath, preReleased = false }
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); });
   });
+  let watching = false, timer, watchError;
+  function releaseIfReady(events, { sessionId, turnId }) {
+    if (closed) throw new Error("read barrier is closed");
+    if (watchError) throw watchError;
+    if (released) return releaseProof;
+    const read = observeReadOverlap({ events, sourcePath }).reads.find(
+      read => read.sessionId === sessionId && read.turnId === turnId,
+    );
+    if (!read) return;
+    clearTimeout(timer);
+    releaseProof = { kind: "correlated-successful-read", ...read, releasedAt: Date.now() };
+    released = true;
+    for (const response of responses) response.end("actual read completed");
+    return releaseProof;
+  }
   return {
     url: `http://127.0.0.1:${server.address().port}/read-completed`,
     connection,
     isReleased: () => released,
-    releaseAfterSuccessfulRead(events, { sessionId, turnId }) {
+    // The event store exposes snapshots. Check the in-memory journal only
+    // while a read is pending, with at most one snapshot request in flight.
+    // A slow next model invocation must not keep an already proven read gated.
+    watchForSuccessfulRead(store, owner) {
       if (closed) throw new Error("read barrier is closed");
-      if (released) return releaseProof;
-      const read = observeReadOverlap({ events, sourcePath }).reads.find(
-        read => read.sessionId === sessionId && read.turnId === turnId,
-      );
-      if (!read) throw new Error("read barrier requires a correlated successful source-file read");
-      releaseProof = { kind: "correlated-successful-read", ...read, releasedAt: Date.now() };
-      released = true;
-      for (const response of responses) response.end("actual read completed");
-      return releaseProof;
+      if (watching || released) return;
+      watching = true;
+      async function poll() {
+        try {
+          const events = await store.list(owner.sessionId);
+          if (closed || released || releaseIfReady(events, owner)) return;
+          timer = setTimeout(poll, 20);
+        } catch (error) {
+          if (!closed && !released) watchError = new Error("read barrier journal check failed", { cause: error });
+        }
+      }
+      void poll();
+    },
+    releaseAfterSuccessfulRead(events, owner) {
+      const proof = releaseIfReady(events, owner);
+      if (!proof) throw new Error("read barrier requires a correlated successful source-file read");
+      return proof;
     },
     snapshot: () => ({ released, closed, releaseProof, pendingConnections: responses.size }),
     close() {
       if (closing) return closing;
       closed = true;
+      clearTimeout(timer);
       closing = new Promise((resolve, reject) => {
         // A cleanup cannot manufacture a successful gate acknowledgement.
         for (const response of responses) response.destroy();
         server.closeAllConnections();
-        server.close(error => error ? reject(error) : resolve());
+        server.close(error => (error || watchError) ? reject(error || watchError) : resolve());
       });
       return closing;
     },

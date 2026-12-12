@@ -135,3 +135,19 @@ test("observer preserves all caller-owned evidence", () => {
   const value = fixture(), original = structuredClone(value);
   assert.equal(observed(value), true); assert.deepEqual(value, original);
 });
+
+test("two successful completions of one call cannot move an earlier read into the interval", () => {
+  const value = fixture(90);
+  value.events.push({ ...structuredClone(completion(fixture(150))), sequence: 13 });
+  assert.deepEqual(observeReadOverlap(value).reads, []);
+  assert.equal(observed(value), false);
+});
+
+test("contradictory file timestamps in a single read receipt are ambiguous", () => {
+  const value = fixture(90);
+  completion(value).timestamp = 160;
+  value.events[2].timestamp = 161;
+  completion(value).payload.evidence.push({ ...evidence(value), timestamp: 150 });
+  assert.deepEqual(observeReadOverlap(value).reads, []);
+  assert.equal(observed(value), false);
+});

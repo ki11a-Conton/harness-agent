@@ -39,7 +39,7 @@ function commandIntervals(starts, exits) {
  */
 function successfulReads(events, sourcePath) {
   if (!Array.isArray(events) || !nonempty(sourcePath)) return [];
-  const started = new Map(), invalidCalls = new Set();
+  const started = new Map(), completed = new Set(), invalidCalls = new Set();
   for (const event of events) {
     const key = keyOf(event);
     if (key === undefined) continue;
@@ -47,9 +47,14 @@ function successfulReads(events, sourcePath) {
       if (started.has(key)) invalidCalls.add(key);
       else started.set(key, event);
     }
-    if (event.type === "tool.failed"
-      || (event.type === "tool.completed" && event.payload.status !== undefined
-        && (event.payload.status !== "success" || event.payload.tool !== "read_file"))) invalidCalls.add(key);
+    if (event.type === "tool.failed") invalidCalls.add(key);
+    if (event.type === "tool.completed" && event.payload.status !== undefined) {
+      // A call can have a metadata span but only one authoritative result.
+      if (completed.has(key) || event.payload.status !== "success" || event.payload.tool !== "read_file") {
+        invalidCalls.add(key);
+      }
+      completed.add(key);
+    }
   }
   const reads = [];
   for (const event of events) {
@@ -64,12 +69,14 @@ function successfulReads(events, sourcePath) {
     if ((start.sequence !== undefined || event.sequence !== undefined)
       && (!Number.isSafeInteger(start.sequence) || !Number.isSafeInteger(event.sequence)
         || start.sequence >= event.sequence)) continue;
-    for (const evidence of event.payload.evidence) {
-      if (evidence?.type === "file" && evidence.source === sourcePath && validTime(evidence.timestamp)
-        && start.timestamp <= evidence.timestamp && evidence.timestamp <= event.timestamp) {
-        reads.push({ toolCallId: event.payload.toolCallId, sessionId: event.sessionId,
-          turnId: event.turnId, at: evidence.timestamp });
-      }
+    // read_file emits one source receipt. Never choose between competing
+    // timestamps for the same file to manufacture an overlap.
+    const files = event.payload.evidence.filter(e => e?.type === "file" && e.source === sourcePath);
+    if (files.length !== 1) continue;
+    const at = files[0].timestamp;
+    if (validTime(at) && start.timestamp <= at && at <= event.timestamp) {
+      reads.push({ toolCallId: event.payload.toolCallId, sessionId: event.sessionId,
+        turnId: event.turnId, at });
     }
   }
   return reads;
