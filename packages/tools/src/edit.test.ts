@@ -47,6 +47,22 @@ describe("P2-28 applyReplace", () => {
     expect(result).toMatchObject({ ok: false, content, count: 0 });
   });
 
+  it("allows sparse mixed-EOL matches even if a dense upper bound exceeds the string limit", () => {
+    const gap = "b".repeat(600_000);
+    const original = "\ufeffa\r\n" + gap + "a\n";
+    const result = applyReplace(original, "a", "\n".repeat(1024), { replaceAll: true });
+    expect(result).toMatchObject({ ok: true, count: 2, matched: 2 });
+    expect(result.content).toBe("\ufeff" + "\r\n".repeat(1025) + gap + "\n".repeat(1025));
+  });
+
+  it("keeps occurrence selection independent of the size of replacing every match", () => {
+    const original = "a".repeat(524_288);
+    const text = "X".repeat(1024);
+    const result = applyReplace(original, "a", text, { occurrence: original.length });
+    expect(result).toMatchObject({ ok: true, count: 1, matched: original.length });
+    expect(result.content).toBe(original.slice(1) + text);
+  });
+
   it("replaceAll replaces every occurrence", () => {
     const r = applyReplace(content, "a", "X", { replaceAll: true });
     expect(r.content).toBe("X b X c X");

@@ -119,3 +119,32 @@ it("refuses a repeated unversioned strict replaceAll before expanding the replac
     expect(await fs.readFile(target, "utf8")).toBe(body);
   } finally { await fs.rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); }
 });
+
+it.each(["plain", "CRLF"] as const)("rejects an impossible %s replaceAll before joining chunks in a 64 MiB heap", async mode => {
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "ar-edit-expansion-")));
+  const target = join(root, "source.txt");
+  // Both rendered results exceed the runtime limit. The CRLF case would
+  // fit if each new line were incorrectly measured as just one code unit.
+  const crlf = mode === "CRLF";
+  const body = "a".repeat(crlf ? 262_144 : 524_288) + (crlf ? "\r\n" : "");
+  try {
+    await fs.writeFile(target, body);
+    const program = `
+      import assert from "node:assert/strict";
+      import { createHash } from "node:crypto";
+      import { readFile } from "node:fs/promises";
+      import { editFileTool } from ${JSON.stringify(new URL("../dist/tools/edit-file.js", import.meta.url).href)};
+      const [path, cwd, mode] = process.argv.slice(1);
+      const expectedSha256 = createHash("sha256").update(await readFile(path)).digest("hex");
+      const result = await editFileTool.execute({
+        path, profile: "strict", expectedSha256, oldText: "a", newText: (mode === "CRLF" ? "\\n" : "X").repeat(1024), replaceAll: true,
+      }, { cwd, signal: new AbortController().signal });
+      assert.equal(result.status, "failed");
+      assert.match(result.error.message, /string length limit.*no writes/i);
+      assert.equal(result.output, undefined);
+      assert.equal(result.evidence, undefined);
+    `;
+    await execute(process.execPath, ["--max-old-space-size=64", "--input-type=module", "-e", program, target, root, mode], { timeout: 20000 });
+    expect(await fs.readFile(target, "utf8")).toBe(body);
+  } finally { await fs.rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); }
+});

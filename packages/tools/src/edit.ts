@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from "node:buffer";
 import { createEditLocator, MAX_RECOVERY_ANCHOR, type EditReadWindow } from "./edit-recovery.js";
 import { DEFAULT_READ_BYTES } from "./read-window.js";
 
@@ -73,18 +74,19 @@ function lfView(content: string): { text: string; nextOriginalOffset: (index: nu
   }
   spans.push(content.slice(start));
   chunks.push(spans.join(""));
+  return { text: chunks.join(""), nextOriginalOffset: offsetCursor(content, nextCr) };
+}
+
+/** Monotone cursor over disjoint spans in the LF view. At LF the original
+ * boundary precedes CR; just past LF it includes CR. */
+function offsetCursor(content: string, nextCr = content.indexOf("\r\n")) {
   let removed = 0;
-  return {
-    text: chunks.join(""),
-    // Both edit paths request disjoint spans in ascending order. At the LF
-    // itself the original boundary precedes CR; just past LF it includes CR.
-    nextOriginalOffset(index) {
-      while (nextCr >= 0 && nextCr - removed < index) {
-        removed++;
-        nextCr = content.indexOf("\r\n", nextCr + 2);
-      }
-      return index + removed;
-    },
+  return (index: number) => {
+    while (nextCr >= 0 && nextCr - removed < index) {
+      removed++;
+      nextCr = content.indexOf("\r\n", nextCr + 2);
+    }
+    return index + removed;
   };
 }
 
@@ -176,6 +178,43 @@ function replacementEol(text: string, original: string, fallback: string): strin
   return chunks.join("");
 }
 
+/** Both passes visit disjoint matches in order. Reuse the rendered
+ * replacement until the original line changes. */
+function replacementRenderer(body: string, replacement: string) {
+  if (!replacement.includes("\n")) return () => replacement;
+  let lineEnd = -1, inserted = replacement;
+  return (start: number, end: number) => {
+    if (start > lineEnd) {
+      const newline = body.indexOf("\n", start);
+      lineEnd = newline < 0 ? body.length : newline;
+      inserted = replacementEol(replacement, body.slice(start, end), localEol(body, start, newline));
+    }
+    return inserted;
+  };
+}
+
+/** Only scan twice if a dense replaceAll could exceed V8's hard limit.
+ * Count real disjoint matches, untouched gaps and locally rendered EOLs.
+ * Return the match count on overflow without joining any output chunks. */
+function oversizedReplaceAll(body: string, bomLength: number, text: string, first: number, anchor: string, replacement: string): number | undefined {
+  const limit = bufferConstants.MAX_STRING_LENGTH;
+  const growth = replacement.length * (replacement.includes("\n") ? 2 : 1) - anchor.length;
+  const maxMatches = Math.floor((text.length - first) / anchor.length);
+  if (body.length + bomLength + growth * maxMatches <= limit) return;
+
+  const offset = offsetCursor(body);
+  const render = replacementRenderer(body, replacement);
+  let length = bomLength, cursor = 0, matched = 0;
+  for (let index = first; index >= 0; index = text.indexOf(anchor, index + anchor.length)) {
+    matched++;
+    if (length > limit) continue;
+    const start = offset(index), end = offset(index + anchor.length);
+    length += start - cursor + render(start, end).length;
+    cursor = end;
+  }
+  if (length + body.length - cursor > limit) return matched;
+}
+
 /**
  * Text-anchor replace. Defaults to first occurrence (backward compatible).
  * When `occurrence` is given, it must be within range or the call fails loudly
@@ -207,9 +246,14 @@ export function applyReplace(
   // replaceAll does not homogenize an existing mixed-EOL file.
   const occurrence = options.occurrence ?? 1;
   const replacement = includesBom && newText.startsWith(bom) ? newText.slice(bom.length) : newText;
-  const hasLineBreak = replacement.includes("\n");
-  let lineEnd = -1;
-  let inserted = replacement;
+  if (options.replaceAll && first >= 0 && !includesBom && !options.requireUnique) {
+    const overflow = oversizedReplaceAll(body, bom.length, view.text, first, anchor, replacement);
+    if (overflow !== undefined) return {
+      ok: false, content, count: 0, matched: overflow,
+      error: "replaceAll would exceed the Node.js string length limit; narrow the edit or shorten the replacement. No writes made",
+    };
+  }
+  const render = replacementRenderer(body, replacement);
   let matched = 0;
   let count = 0;
   let cursor = 0;
@@ -222,14 +266,7 @@ export function applyReplace(
     if (!options.replaceAll && matched !== occurrence) continue;
     const start = view.nextOriginalOffset(index);
     const end = view.nextOriginalOffset(index + anchor.length);
-    // Match starts advance monotonically. Reuse the rendered replacement
-    // until the original line changes, even for many matches on a single line.
-    if (hasLineBreak && start > lineEnd) {
-      const newline = body.indexOf("\n", start);
-      lineEnd = newline < 0 ? body.length : newline;
-      inserted = replacementEol(replacement, body.slice(start, end), localEol(body, start, newline));
-    }
-    parts.push(body.slice(cursor, start), inserted);
+    parts.push(body.slice(cursor, start), render(start, end));
     // Dense replaceAll can produce millions of tiny slices. Join batches so
     // temporary array slots stay bounded independently of the match count.
     if (parts.length >= 4096) {
