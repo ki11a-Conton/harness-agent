@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { newAgentId, newSessionId, newToolCallId, newTurnId, type ToolExecutionContext } from "@ar/contracts";
 import { applyBatchReplace, MAX_BATCH_EDITS, type TextEdit } from "./edit.js";
 import { editFileTool, type EditFileInput } from "./tools/edit-file.js";
+import { readFileTool } from "./tools/read-file.js";
 import { ToolRegistry } from "./registry.js";
 import { ToolOrchestrator } from "./orchestrator.js";
 
@@ -308,4 +309,56 @@ it("shows each touched line once when several anchors share it", async () => {
     { oldText: "20", newText: "21" }, { oldText: "10", newText: "11" }, { oldText: "last", newText: "final" },
   ] }, f.context);
   expect(result.output?.diff).toEqual(["- a=10, b=20", "- last", "+ a=11, b=21", "+ final"]);
+});
+
+it("recovers distant failed edits from one authorized reread and rejects a stale retry", async () => {
+  const first = "function first() {\r\n  preserve();\r\n  return 1;\r\n}";
+  const second = "function second() {\n  audit();\n  return 2;\n}";
+  const content = "\ufeffhead\n" + first + "\n" + "// gap\n".repeat(100) + second + "\n";
+  const f = await fixture(content);
+  const path = "code.ts";
+  const registry = new ToolRegistry();
+  registry.register(editFileTool); registry.register(readFileTool);
+  const orchestrator = new ToolOrchestrator({ registry, workspaceRoot: f.root });
+  const invoke = (name: string, args: Record<string, unknown>, deny = false) => {
+    const id = newToolCallId(), ctx = f.context;
+    return orchestrator.execute({ id, sessionId: ctx.sessionId, turnId: ctx.turnId, agentId: ctx.agentId,
+      call: { id, name, args } }, deny ? { ...ctx, permissions: { rules: [{ action: "read", resource: "file", effect: "deny" }] } } : ctx);
+  };
+  const edits = [
+    { oldText: second.replace("audit();", "obsolete();"), newText: "unused" },
+    { oldText: "head", newText: "title" },
+    { oldText: first.replace("  preserve();\r\n", ""), newText: "unused" },
+  ];
+  const fail = await invoke("edit_file", { path, expectedSha256: f.expectedSha256, edits });
+  expect(fail.status).toBe("failed");
+  expect(fail.output).toBeUndefined();
+  expect(fail.evidence).toBeUndefined();
+  expect(writes.count).toBe(0);
+  expect(await readFile(f.path, "utf8")).toBe(content);
+  const message = fail.error!.message;
+  expect(message).not.toMatch(/preserve|audit|obsolete|unused|return |gap/);
+  expect(message).toContain("edits[0]");
+  expect(message).toContain("edits[2]");
+  const json = /read_file (\{.*\})/.exec(message)?.[1];
+  expect(json).toBeDefined();
+  const args = JSON.parse(json!);
+  expect(args).toEqual({ path, versioned: true, ranges: [{ startLine: 2, endLine: 5 }, { startLine: 106, endLine: 109 }] });
+  expect((await invoke("read_file", args, true)).status).toBe("denied");
+  const read = await invoke("read_file", args);
+  const current = read.output as { sha256: string; ranges: Array<{ content: string }> };
+  expect(current.ranges.map(r => r.content)).toEqual([first, second]);
+  const retry = { path, expectedSha256: current.sha256, edits: [
+    edits[1], ...current.ranges.map(({ content: oldText }) => ({ oldText, newText: oldText.replace(/return \d/, "return 3") })),
+  ] };
+  await writeFile(f.path, content + "// later\n");
+  const conflict = await invoke("edit_file", retry);
+  expect(conflict.error?.message).toContain("version changed");
+  expect(conflict.error?.message).not.toContain("ranges");
+  expect(await readFile(f.path, "utf8")).toBe(content + "// later\n");
+  const fresh = await invoke("read_file", args);
+  const result = await invoke("edit_file", { ...retry, expectedSha256: (fresh.output as typeof current).sha256 });
+  expect(result.status).toBe("success");
+  expect(writes.count).toBe(1);
+  expect(await readFile(f.path, "utf8")).toBe((content + "// later\n").replace("head", "title").replace(/return \d/g, "return 3"));
 });

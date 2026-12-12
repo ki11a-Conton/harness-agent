@@ -1,3 +1,4 @@
+import { createEditLocator, MAX_RECOVERY_ANCHOR, type EditReadWindow } from "./edit-recovery.js";
 import { DEFAULT_READ_BYTES } from "./read-window.js";
 
 /**
@@ -47,7 +48,8 @@ export interface ApplyResult {
   batchSpans?: ReplacementSpan[];
   ambiguous?: true;
   /** Diagnostic read window only; it never authorizes a replacement. */
-  reread?: { offset: number; limit: number };
+  reread?: EditReadWindow;
+  rereadRanges?: { editIndex: number; startLine: number; endLine: number }[];
   error?: string;
 }
 
@@ -104,38 +106,6 @@ function duplicateAnchor(text: string, anchor: string, first: number, bomLength:
     return `line ${line}, column ${column}`;
   }
   return `anchor is ambiguous at ${location(first)} and ${location(second)}; read the target lines and use a unique anchor`;
-}
-
-/** An exact miss may still identify a useful read window. Compare whole
- * lines, ignoring only leading ASCII spaces and tabs. A partial scan cannot
- * establish uniqueness, so over-budget inputs get the ordinary miss. */
-function indentationReadWindow(text: string, anchor: string, anchoredAtStart: boolean): ApplyResult["reread"] {
-  if (!anchor || anchor.length > 4096 || text.length > 256 * 1024) return;
-  const requiresNewline = anchor.endsWith("\n");
-  const withoutIndent = (line: string) => line.replace(/^[ \t]+/, "");
-  const wanted = (requiresNewline ? anchor.slice(0, -1) : anchor).split("\n").map(withoutIndent);
-  if (wanted.length > 32 || !wanted.some(line => line.length > 0)) return;
-
-  const lines = text.split("\n", 8193);
-  if (lines.length > 8192) return;
-  const endsWithNewline = text.endsWith("\n");
-  if (endsWithNewline) lines.pop();
-  const normalized = lines.map(withoutIndent);
-  const eligibleLines = lines.length - (requiresNewline && !endsWithNewline ? 1 : 0);
-  const lastStart = eligibleLines - wanted.length;
-  let start: number | undefined;
-  for (let i = 0; i <= lastStart; i++) {
-    if (anchoredAtStart && i > 0) break;
-    if (!wanted.every((line, j) => normalized[i + j] === line)) continue;
-    if (start !== undefined) return;
-    start = i;
-  }
-  if (start === undefined) return;
-  // The suggested page must fit the default reader, including a possible
-  // BOM and a CR at each original line ending removed by lfView.
-  const block = lines.slice(start, start + wanted.length).join("\n");
-  if (Buffer.byteLength(block) + 3 + wanted.length > DEFAULT_READ_BYTES) return;
-  return { offset: start + 1, limit: wanted.length };
 }
 
 /** Prefer the touched line's terminator, then the preceding line, then LF. */
@@ -214,7 +184,7 @@ export function applyReplace(
   if (matched === 0) {
     return {
       ok: false, content, count: 0, matched, error: "anchor not found",
-      reread: indentationReadWindow(view.text, anchor, includesBom),
+      reread: createEditLocator(view.text)(anchor, includesBom)?.window,
     };
   }
   if (count === 0) {
@@ -256,7 +226,9 @@ function selectedLineOffsets(text: string, lines: Set<number>): Map<number, numb
  * perform fuzzy/Unicode matching. License: third_party/coding-tools/pi-LICENSE.
  * This pure preflight never returns a partially changed string on failure. */
 export function applyBatchReplace(content: string, edits: readonly TextEdit[]): ApplyResult {
-  const fail = (error: string): ApplyResult => ({ ok: false, content, count: 0, matched: 0, error });
+  // Keep the original failure if a later edit cannot join the recovery request.
+  let firstMiss: ApplyResult | undefined;
+  const fail = (error: string): ApplyResult => firstMiss ?? { ok: false, content, count: 0, matched: 0, error };
   if (!Array.isArray(edits) || edits.length === 0 || edits.length > MAX_BATCH_EDITS) {
     return fail(`edits must contain 1..${MAX_BATCH_EDITS} replacements`);
   }
@@ -276,6 +248,9 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
   const body = content.slice(bom.length);
   const view = lfView(body);
   const offsets = selectedLineOffsets(view.text, lines);
+  const hints: NonNullable<ApplyResult["rereadRanges"]> = [];
+  let remaining = DEFAULT_READ_BYTES;
+  let locate: ReturnType<typeof createEditLocator> | undefined;
   const planned: { start: number; end: number; text: string; editIndex: number }[] = [];
   for (const [editIndex, edit] of edits.entries()) {
     const includesBom = bom.length > 0 && edit.oldText.startsWith(bom);
@@ -294,11 +269,20 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
     }
     const first = view.text.indexOf(anchor, firstOffset);
     if (first < 0 || first > lastStart || (includesBom && first !== 0)) {
-      if (edit.startLine !== undefined) {
-        return fail(`edits[${editIndex}] anchor not found on line ${edit.startLine} in the original snapshot`);
+      const where = edit.startLine === undefined ? "" : ` on line ${edit.startLine}`;
+      const miss = fail(`edits[${editIndex}] anchor not found${where} in the original snapshot`);
+      locate ??= createEditLocator(view.text);
+      const location = locate(anchor, includesBom, edit.startLine);
+      if (!location || location.bytes > remaining) return miss;
+      const { offset, limit } = location.window;
+      if (!firstMiss) {
+        firstMiss = { ...miss, reread: location.window };
+        // Limit additional preflight work and keep the suggestion short.
+        if (edits.length > 8 || edits.some(e => e.oldText.length > MAX_RECOVERY_ANCHOR)) return firstMiss;
       }
-      return { ...fail(`edits[${editIndex}] anchor not found in the original snapshot`),
-        reread: indentationReadWindow(view.text, anchor, includesBom) };
+      remaining -= location.bytes;
+      hints.push({ editIndex, startLine: offset, endLine: offset + limit - 1 });
+      continue;
     }
     if (!includesBom) {
       const error = duplicateAnchor(view.text, anchor, first, bom.length, lastStart);
@@ -306,6 +290,11 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
     }
     const text = includesBom && edit.newText.startsWith(bom) ? edit.newText.slice(bom.length) : edit.newText;
     planned.push({ start: first, end: first + anchor.length, text, editIndex });
+  }
+  if (firstMiss) {
+    hints.sort((a, b) => a.startLine - b.startLine);
+    if (hints.length < 2 || hints.some((hint, i) => i > 0 && hint.startLine <= hints[i - 1]!.endLine)) return firstMiss;
+    return { ...firstMiss, reread: undefined, rereadRanges: hints };
   }
   planned.sort((a, b) => a.start - b.start);
   for (let i = 1; i < planned.length; i++) {

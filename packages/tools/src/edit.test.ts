@@ -132,3 +132,72 @@ describe("P2-28 lineDiff", () => {
     expect(d.some((l) => l.startsWith("…"))).toBe(true);
   });
 });
+
+describe("read locations for missed blocks", () => {
+  const oldText = "function run() {\n  const old = 1;\n  return value;\n}";
+  const edit = { oldText, newText: "unused" };
+  it.each([
+    ["changed", oldText.replace("old", "current"), 4],
+    ["inserted", oldText.replace("  return", "  check();\n  return"), 5],
+    ["removed", oldText.replace("  const old = 1;\n", ""), 3],
+    ["reindented", oldText.replace("old", "current").replaceAll("  ", "\t"), 4],
+    ["trailing spaces", oldText.replace("run() {", "run() {  "), 4],
+  ] as const)("locates a unique block with %s lines without editing it", (_name, block, limit) => {
+    const content = "\ufeffheader\r\n" + block.replaceAll("\n", "\r\n") + "\nfooter";
+    for (const result of [applyReplace(content, oldText, "unused"), applyBatchReplace(content, [edit])]) {
+      expect(result).toMatchObject({ ok: false, content, count: 0, matched: 0, reread: { offset: 2, limit } });
+    }
+  });
+
+  it.each([
+    ["two possible blocks", oldText.replace("old", "a") + "\n" + oldText.replace("old", "b"), oldText],
+    ["only braces", "{\nsecret\n}", "{\nplaceholder\n}"],
+    ["one informative line", "run() {\nsecret\n}", "run() {\nplaceholder\n}"],
+    ["repeated context", "line\nsecret\nline", "line\nplaceholder\nline"],
+    ["missing blank line", "x\ny", "  x\n\n  y"],
+    ["extra blank line", "first\n \nlast", "first\nlast"],
+    ["two changed lines", "first\nother\nchanged\nlast", "first\nold\nvalue\nlast"],
+    ["changed boundary", "new\nsame\nlast", "old\nsame\nlast"],
+    ["missing newline", "first\nother\nlast", "first\nold\nlast\n"],
+    ["explicit BOM on another line", "\ufeffheader\nfirst\nother\nlast", "\ufefffirst\nold\nlast"],
+    ["oversized UTF-8 excerpt", "first\n" + "大".repeat(18000) + "\nlast", "first\nold\nlast"],
+    ["overlapping locations", "a\nx\nb\na\ny\nb\na", "a\nz\nb\na"],
+    ["over 32 anchor lines", "first\n" + "a\n".repeat(31) + "last", "first\n" + "a\n".repeat(30) + "b\nlast"],
+  ] as const)("withholds an unreliable location for %s", (_name, content, anchor) => {
+    const result = applyReplace(content, anchor, "unused");
+    expect(result.ok).toBe(false);
+    expect(result.reread).toBeUndefined();
+  });
+
+  it("respects startLine even when another block matches exactly", () => {
+    const content = oldText.replace("old", "a") + "\n" + oldText;
+    expect(applyBatchReplace(content, [{ ...edit, startLine: 1 }]))
+      .toMatchObject({ ok: false, content, reread: { offset: 1, limit: 4 } });
+    expect(applyBatchReplace(content, [{ ...edit, startLine: 2 }]).reread).toBeUndefined();
+    expect(applyBatchReplace(content, [edit]).content).toBe(oldText.replace("old", "a") + "\nunused");
+  });
+
+  it("orders eight missed locations by source line and preserves their original edit indices", () => {
+    const content = Array.from({ length: 8 }, (_, i) => "  item" + i).join("\n");
+    const edits = Array.from({ length: 8 }, (_, i) => ({ oldText: "\titem" + (7 - i), newText: "unused" }));
+    const result = applyBatchReplace(content, edits);
+    expect(result).toMatchObject({ ok: false, content, count: 0 });
+    expect(result.rereadRanges).toEqual(edits.map((_, i) => ({ editIndex: 7 - i, startLine: i + 1, endLine: i + 1 })));
+    expect(result.reread).toBeUndefined();
+  });
+
+  it("keeps only the first hint when combined ranges exceed reader limits, overlap or cannot all be located", () => {
+    const cases = [
+      { content: " ".repeat(30000) + "a\n" + " ".repeat(30000) + "b", anchors: ["\ta", "\tb"] },
+      { content: "  a\n  b\n  c", anchors: ["\ta\n\tb", "\tb\n\tc"] },
+      { content: "  a\n  b", anchors: ["\ta", "missing"] },
+      { content: Array.from({ length: 9 }, (_, i) => "  item" + i).join("\n"),
+        anchors: Array.from({ length: 9 }, (_, i) => "\titem" + i) },
+    ];
+    for (const { content, anchors } of cases) {
+      const result = applyBatchReplace(content, anchors.map(oldText => ({ oldText, newText: "x" })));
+      expect(result).toMatchObject({ ok: false, content, reread: { offset: 1 } });
+      expect(result).not.toHaveProperty("rereadRanges");
+    }
+  });
+});

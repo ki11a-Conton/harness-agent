@@ -158,9 +158,18 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
             `strict edits of repeated anchors require expectedSha256; ${res.error}. Use read_file with versioned=true before retrying.`) };
         }
         if (!res.ok) {
-          const hint = res.reread
-            ? `. One block matches after ignoring indentation. Inspect this path using read_file with offset=${res.reread.offset}, limit=${res.reread.limit}, versioned=true before retrying.`
-            : "";
+          let hint = "";
+          if (res.rereadRanges) {
+            const indices = res.rereadRanges.map(r => `edits[${r.editIndex}]`).join(", ");
+            const ranges = res.rereadRanges.map(({ startLine, endLine }) => ({ startLine, endLine }));
+            const request = { path: input.path, versioned: true, ranges };
+            hint = `. No writes made. Inspect possible locations for ${indices} in this order with read_file ${JSON.stringify(request)}. Recalculate the entire batch using the returned sha256.`;
+          } else if (res.reread) {
+            const reason = res.reread.changedLine
+              ? "One block has matching context around a changed line."
+              : "One block matches after ignoring leading and trailing spaces and tabs.";
+            hint = `. No writes made. ${reason} Inspect this path using read_file with offset=${res.reread.offset}, limit=${res.reread.limit}, versioned=true before retrying.`;
+          }
           return {
             status: "failed",
             error: errorInfo(
