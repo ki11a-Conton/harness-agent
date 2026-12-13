@@ -176,6 +176,8 @@ export interface MultiStageCompactorOptions {
 }
 
 const DEFAULT_PREVIEW_MAX_BYTES = 16 * 1024;
+// The marker is outside the body budget. Retain only a bounded byte count.
+const PREVIEW_SUFFIX = /\n# \[previewed at \d{1,16} bytes — full content in artifact\]\n?$/;
 
 /** P17-5: the production compactor — a fixed-cost-ordered state machine:
  *   1. offload/preview oversized evidence (cheapest: rewrite, no drops)
@@ -215,13 +217,17 @@ export class MultiStageCompactor implements Compactor {
       if ((block.category ?? DEFAULT_CONTEXT_CATEGORY) !== "evidence" || !canReduce(block)) return block;
       const bytes = Buffer.byteLength(block.content, "utf8");
       if (bytes <= this.previewMaxBytes) return block;
-      const content = truncateAtLineBoundary(block.content, this.previewMaxBytes) + "\n" + previewMarker(bytes) + "\n";
+      // A returned preview may be over the threshold solely due to its
+      // marker. Only reclip when the body no longer fits; keep the source size.
+      const suffix = PREVIEW_SUFFIX.exec(block.content)?.[0];
+      if (suffix && bytes - Buffer.byteLength(suffix) <= this.previewMaxBytes) return block;
+      const content = truncateAtLineBoundary(block.content, this.previewMaxBytes) + (suffix ?? `\n${previewMarker(bytes)}\n`);
       const preview = {
         ...block,
         content,
         tokens: this.estimator.estimate(content),
       };
-      originalContents.set(preview, block.content);
+      if (!suffix) originalContents.set(preview, block.content);
       return preview;
     });
     const offloaded = previewed.filter((b, i) => b.content !== current[i]!.content).length;
@@ -243,7 +249,7 @@ export class MultiStageCompactor implements Compactor {
       const block = current[i]!;
       if ((block.category ?? DEFAULT_CONTEXT_CATEGORY) === "evidence" && canReduce(block)) {
         const original = originalContents.get(block);
-        const previouslyPreviewed = original === undefined && /\n# \[previewed at \d+ bytes — full content in artifact\]\n?$/.test(block.content);
+        const previouslyPreviewed = original === undefined && PREVIEW_SUFFIX.test(block.content);
         if (previouslyPreviewed) {
           micro.push(block);
           continue;

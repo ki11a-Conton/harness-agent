@@ -99,6 +99,35 @@ describe("context compaction: bounded previews and preservation", () => {
     expect(output.map((candidate) => candidate.id)).toEqual(["one", "two"]);
   });
 
+  it("keeps distinct MCP previews and their original sizes across repeated pipeline compactions", async () => {
+    const context = pipeline();
+    const compact = async (prior: ContextBlock[]) => {
+      context.requestCompaction("preview");
+      const result = await context.build({ ...buildOpts(prior, 12_000), telemetrySessionId: "preview" });
+      expect(result.manualCompaction).toBe(true);
+      expect(result.report.dropped).toBe(0);
+      return result.blocks.filter(candidate => candidate.source === "mcp");
+    };
+    const first = await compact(["A", "B"].map(id => block({ id, content: "🌾".repeat(5000) + "-" + id })));
+    expect(first.map(candidate => candidate.id)).toEqual(["A", "B"]);
+    expect(first[0]!.content).toBe(first[1]!.content);
+    expect(first[0]!.content).toContain(previewMarker(20_002));
+    const repeated = await compact(first);
+    expect(repeated.map(candidate => candidate.id)).toEqual(["A", "B"]);
+    expect(repeated).toEqual(first);
+  });
+
+  it("can tighten a prior preview budget without deduping by the clipped content", async () => {
+    const input = ["A", "B"].map(id => block({ id, content: "界".repeat(300) + id }));
+    const first = await new MultiStageCompactor({ previewMaxBytes: 64 }).compact(input, summary());
+    const tighter = await new MultiStageCompactor({ previewMaxBytes: 16 }).compact(first, summary());
+    expect(tighter.map(candidate => candidate.id)).toEqual(["A", "B"]);
+    for (const candidate of tighter) {
+      expect(candidate.content).toBe(`${"界".repeat(5)}\n${previewMarker(901)}\n`);
+      expect(candidate.tokens).toBe(DEFAULT_TOKEN_ESTIMATOR.estimate(candidate.content));
+    }
+  });
+
   it("retains duplicate original evidence only once even when previewed", async () => {
     const content = "large evidence\n".repeat(100);
     const output = await new MultiStageCompactor({ previewMaxBytes: 32 }).compact([block({ id: "old", content }), block({ id: "new", content })], summary());
