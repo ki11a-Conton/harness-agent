@@ -89,13 +89,34 @@ it("presents Harness Agent component metadata while retaining actual module iden
 });
 
 it("the real wall-clock timer durably admits one reminder and the actual actor executes it", async () => {
-  const stack = await setup({ clock: "real" }); const task = await stack.create(); await stack.activity.start();
-  const turns = await eventually(() => stack.harness.store.listTurns(stack.id), values => values.length === 1 && values[0]?.status === "completed");
-  expect(turns[0]!.input.text).toBe("run coding followup");
+  const stack = await setup({ clock: "real" }); const task = await stack.create();
+  const cursor = stack.publications.length, started = performance.now();
+  const dispatchPublished = () => stack.publications.slice(cursor).some(event => event.topic === "schedule/changed");
+  let statuses: string[] = [];
+  onTestFailed(() => console.error("Error: activity-timer", JSON.stringify({
+    elapsedMs: Math.round(performance.now() - started), submissions: stack.submissions.length, published: dispatchPublished(), statuses,
+  })));
+  await stack.activity.start();
+  // The one-second timer consumes much of a 400 × 5 ms polling window. After
+  // admission the actor and the schedule receipt commit can finish in either
+  // order. Observe both under one deadline; never call drive() to assist.
+  const turn = await vi.waitUntil(async () => {
+    const turns = await stack.harness.store.listTurns(stack.id);
+    statuses = turns.slice(0, 4).map(item => item.status);
+    if (turns.length > 1 || statuses.some(status => status !== "running" && status !== "completed")) {
+      throw new Error(`Unexpected reminder turns: ${statuses.join(", ")}`);
+    }
+    if (!dispatchPublished()) return;
+    expect(stack.submissions.length).toBe(1);
+    return turns[0]?.status === "completed" ? turns[0] : undefined;
+  }, { timeout: 10_000, interval: 50 });
+  expect(turn.input.text).toBe("run coding followup");
   const catalog = await stack.activity.call("schedule/catalog", {}, stack.signal) as Array<{ id: string; status: string; lastDelivery: { messageId: string } }>;
   expect(catalog).toMatchObject([{ id: task.id, status: "inactive" }]);
   const inbox = await stack.harness.inbox.listAll(stack.id);
   expect(inbox).toHaveLength(1); expect(catalog[0]!.lastDelivery.messageId).toBe(inbox[0]!.id);
+  expect(inbox[0]!.admittedAt).toBeGreaterThanOrEqual(Date.parse(task.scheduledAt));
+  expect(inbox[0]!.promotedTurnId).toBe(turn.id);
   expect((await stack.harness.store.listMessages(stack.id)).filter(message => message.role === "assistant").map(message => message.content)).toContain("真实执行 completed");
   const disk = JSON.parse(await readFile(stack.path, "utf8")) as { tasks: Record<string, { claim?: unknown; deliveries: unknown[] }> };
   expect(disk.tasks[task.id]!.claim).toBeUndefined(); expect(disk.tasks[task.id]!.deliveries).toHaveLength(1);
