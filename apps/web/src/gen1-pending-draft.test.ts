@@ -21,7 +21,8 @@ class Element {
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
   appendChild(node: Element) { this.append(node); }
   replaceChildren() { this.children = []; }
-  contains() { return false; }
+  contains(other?: Element): boolean { return this === other || this.children.some((child) => child.contains(other)); }
+  focus() {}
   setAttribute() {}
   removeAttribute() {}
   toggleAttribute() {}
@@ -40,7 +41,9 @@ async function browser(storage = new Map([
     return nodes.get(id)!;
   }
   const posts: { signal: AbortSignal; body: string; reply: (status: number) => void; abort: () => void }[] = [];
+  const copied: string[] = [];
   const globals = {
+    navigator: { clipboard: { async writeText(value: string) { copied.push(value); } } },
     document: {
       getElementById: node, createElement: () => new Element(), createElementNS: () => new Element(),
       body: new Element(), documentElement: new Element(), addEventListener() {},
@@ -65,14 +68,14 @@ async function browser(storage = new Map([
       }));
     },
   };
-  const app = runInNewContext(raw.replace(/void init\(\);\s*$/, "({ ready: init(), switchSession, sendMessage });"), globals) as {
-    ready: Promise<void>; switchSession(from: string): Promise<void>; sendMessage(): Promise<void>;
+  const app = runInNewContext(raw.replace(/void init\(\);\s*$/, "({ ready: init(), switchSession, sendMessage, refresh: () => loadHistoryForView(state.view) });"), globals) as {
+    ready: Promise<void>; switchSession(from: string): Promise<void>; sendMessage(): Promise<void>; refresh(): Promise<void>;
   };
   await app.ready;
   const input = node("input");
   function type(value: string) { input.value = value; input.listeners.get("input")!(); }
   function send(message = prompt) { type(message); return app.sendMessage(); }
-  return { storage, posts, node, input, type, send, navigate: app.switchSession,
+  return { storage, posts, node, input, type, send, navigate: app.switchSession, refresh: app.refresh, copied,
     drafts: () => JSON.parse(storage.get("harness.web.drafts")!) };
 }
 
@@ -189,4 +192,91 @@ it.each([400, 408, 503])("retains a failed POST alongside a newer draft across n
   expect(notice.textContent).toContain(status === 400 ? "发送失败" : "未确认");
   expect(notice.children.some((n) => n.textContent === prompt)).toBe(true);
   expect(web.posts).toHaveLength(1);
+});
+
+it("never overwrites a later composition from an old rejected message's edit button", async () => {
+  const web = await browser();
+  const pending = web.send();
+  web.posts[0]!.reply(400);
+  await pending;
+  const row = web.node("message-list").children[0]!;
+  const retry = row.children.find((node) => node.textContent === "重新编辑")!;
+  web.type("a new unsent message");
+  retry.listeners.get("click")!();
+  retry.listeners.get("click")!();
+  expect(web.input.value).toBe("a new unsent message");
+  expect(web.drafts()[a]).toBe("a new unsent message");
+  const copies = row.children.filter((node) => node.textContent === "复制消息");
+  expect(copies).toHaveLength(1);
+  await copies[0]!.listeners.get("click")!();
+  expect(web.copied).toEqual([prompt]);
+  web.type("");
+  retry.listeners.get("click")!();
+  expect(web.input.value).toBe(prompt);
+  expect(web.drafts()[a]).toBe(prompt);
+  expect(web.posts).toHaveLength(1);
+});
+
+it.each(["abort", 408, 503] as const)("keeps the delivery warning through repeated reloads after restoring the composer (%s)", async (status) => {
+  const web = await browser();
+  const pending = web.send();
+  if (status === "abort") web.posts[0]!.abort();
+  else web.posts[0]!.reply(status);
+  await pending;
+  expect(web.input.value).toBe(prompt);
+  const first = await browser(new Map(web.storage));
+  expect(first.input.value).toBe(prompt);
+  expect(first.node("message-list").children[0]?.textContent).toContain("未确认");
+  first.type("later text");
+  const second = await browser(new Map(first.storage));
+  expect(second.input.value).toBe("later text");
+  const list = second.node("message-list");
+  expect(list.children[0]?.textContent).toContain("未确认");
+  expect(list.children[0]?.children.some((node) => node.textContent === prompt)).toBe(true);
+  list.children[0]!.children.find((node) => node.textContent === "忽略")!.listeners.get("click")!();
+  expect(list.children).toHaveLength(0);
+  const afterDismiss = await browser(new Map(second.storage));
+  expect(afterDismiss.input.value).toBe("later text");
+  expect(afterDismiss.node("message-list").children).toHaveLength(0);
+  expect([web, first, second, afterDismiss].map((page) => page.posts.length)).toEqual([1, 0, 0, 0]);
+});
+
+it("recreates a detached warning on history refresh, without duplicates or stale dismissals", async () => {
+  const web = await browser();
+  const pending = web.send();
+  web.type("later text");
+  web.posts[0]!.abort();
+  await pending;
+  const list = web.node("message-list");
+  const staleDismiss = list.children[0]!.children.find((node) => node.textContent === "忽略")!;
+  await web.refresh();
+  expect(list.children).toHaveLength(1);
+  list.replaceChildren();
+  await web.refresh();
+  expect(list.children).toHaveLength(1);
+  staleDismiss.listeners.get("click")!();
+  const reloaded = await browser(new Map(web.storage));
+  expect(reloaded.input.value).toBe("later text");
+  expect(reloaded.node("message-list").children[0]?.textContent).toContain("未确认");
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("does not revive an unconfirmed prompt after the user clears the restored draft and sends another message", async () => {
+  const web = await browser();
+  const pending = web.send();
+  web.posts[0]!.reply(503);
+  await pending;
+  web.type("");
+  await web.navigate(b);
+  await web.navigate(a);
+  expect(web.input.value).toBe("");
+  const another = web.send("ordinary message");
+  web.posts[1]!.reply(200);
+  await another;
+  const reloaded = await browser(new Map(web.storage));
+  expect(reloaded.input.value).toBe("");
+  const notices = reloaded.node("message-list").children;
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.children.some((node) => node.textContent === prompt)).toBe(true);
+  expect(reloaded.posts).toHaveLength(0);
 });

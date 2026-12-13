@@ -88,7 +88,8 @@ function recoverUnconfirmed(from) {
   const view = state.view;
   const active = view?.from === from && isCurrent(view);
   for (const item of state.unconfirmed.get(from) ?? []) {
-    if (state.pendingPosts.get(from) === item || (active && view.recoveryNotices.has(item))) continue;
+    const prior = active && view.recoveryNotices.get(item);
+    if (state.pendingPosts.get(from) === item || (prior && $("message-list").contains(prior))) continue;
     if (!item.copyOnly && !state.drafts.has(from)) saveDraft(from, item.text);
     if (!active) continue;
     const input = $("input");
@@ -99,18 +100,21 @@ function recoverUnconfirmed(from) {
     const notice = el("div", "line warning-line", item.rejected
       ? "这条消息发送失败。"
       : "这条消息发送状态未确认，请先核对会话记录，避免重复发送。");
-    if (!item.copyOnly && input.value === item.text) {
-      forgetUnconfirmed(from, item); // The editable draft now owns the text.
+    if (item.rejected && !item.copyOnly && input.value === item.text) {
+      forgetUnconfirmed(from, item); // A definite rejection can live in the draft alone.
     } else {
-      // A newer draft wins. Keep a separate copy across reloads and later
-      // successful sends until the user explicitly dismisses this notice.
-      item.copyOnly = true;
-      saveRecord(LS_UNCONFIRMED, state.unconfirmed);
-      view.recoveryNotices.add(item);
+      // Restoring text is not confirmation of delivery. Keep the warning
+      // until dismissed, but never refill a draft the user later clears.
+      if (!item.copyOnly) {
+        item.copyOnly = true;
+        saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+      }
+      view.recoveryNotices.set(item, notice);
       const dismiss = el("button", "copy-button", "忽略");
       dismiss.type = "button";
       dismiss.addEventListener("click", () => {
-        if (!isCurrent(view) || !view.recoveryNotices.delete(item)) return;
+        if (!isCurrent(view) || view.recoveryNotices.get(item) !== notice) return;
+        view.recoveryNotices.delete(item);
         forgetUnconfirmed(from, item);
         notice.remove();
       });
@@ -184,7 +188,7 @@ async function switchSession(from) {
     assistantMessages: new Map(),
     messageIds: new Set(),
     optimisticUsers: [],
-    recoveryNotices: new Set(),
+    recoveryNotices: new Map(),
     lastSequence: -1,
     eventIds: new Set(),
     approvals: new Map(),
@@ -696,8 +700,17 @@ async function sendMessage() {
     resizeInput();
     forgetUnconfirmed(view.from, token);
     const retry = el("button", "copy-button", "重新编辑");
+    let copy;
     retry.addEventListener("click", () => {
       if (!isCurrent(view)) return;
+      if (input.value && input.value !== draft) {
+        if (!copy) {
+          copy = copyButton("复制消息", () => draft, view);
+          row?.appendChild(copy);
+          warningLine("输入框中已有新草稿。可复制原消息，或清空输入框后再点「重新编辑」。");
+        }
+        return;
+      }
       input.value = draft;
       saveDraft(view.from, draft);
       resizeInput();
