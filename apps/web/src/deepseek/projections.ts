@@ -164,6 +164,7 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
   let active: Attempt | undefined;
   let currentTurn = 0;
   let currentStep = 0;
+  let nextSeedStep = 0;
   let currentStepKey: string | undefined;
   let stepOpen = false;
   let openTurnStartSeq: number | null = null;
@@ -408,7 +409,12 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
         break;
       }
       case "session.forked": {
-        for (const message of anchored) publishMessage(message, event);
+        // The chat view keys assistant nodes by turn:step. Keep inherited
+        // replies distinct in turn zero without inventing live boundaries.
+        for (const message of anchored) {
+          if (message.role === "assistant" && message.contextCheckpoint === undefined) currentStep = nextSeedStep++;
+          publishMessage(message, event);
+        }
         // Keep the existing cursor and lineage, not a second raw copy of
         // model-only reference snapshots or legacy checkpoint text.
         const { historyMessage: _history, ...payload } = event.payload;

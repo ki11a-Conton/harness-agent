@@ -1,13 +1,14 @@
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, rm, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import vm from "node:vm";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
 import type { AgentEvent, ApprovalRequest, ModelProvider, SessionId, TurnId } from "@ar/contracts";
 import { createDeepseekComposition } from "./composition.js";
-import { projectSessionHistory } from "./projections.js";
+import { projectSessionHistory, type SessionHistoryRecord } from "./projections.js";
 import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -407,4 +408,62 @@ it("review PR13: an idle replaced stable draft owner must not replay the full ph
     controller.abort(); await running.catch(error => { if (error?.name !== "AbortError") throw error; }); spy.mockRestore();
   }
   expect(fullPhysicalReads).toBeLessThanOrEqual(1);
+});
+
+// Run the shipped conversation assembler and assistant renderer, stopping at
+// the view-node boundary. Counting assistant/message records alone misses
+// collisions in the client's per-step render keys.
+async function chatReplies(records: SessionHistoryRecord[]): Promise<string[]> {
+  async function region(name: string, from: string, to: string) {
+    const source = await readFile(new URL(`../../public/deepseek/harness-brand/plugins/dsh-client-ui-${name}/client.js`, import.meta.url), "utf8");
+    const start = source.indexOf("//#region lib/types/client/" + from);
+    const end = source.indexOf("//#region lib/types/client/" + to, start);
+    if (start < 0 || end <= start) throw new Error("Missing client region: " + from);
+    return source.slice(start, end);
+  }
+  const assembler = await region("conversation", "contract/conversation.js", "conversation/definition-registry.js");
+  const renderer = await region("chat", "conversation-nodes/common.js", "contract/chat-nodes.js");
+  return vm.runInNewContext(assembler + renderer + `
+    const engine = new ConversationNodeAssembler(
+      { entries: () => [assistantDefinition], fallbackEntry: () => undefined },
+      { entries: () => [{ target: "chat", create: () => ({ replace: ({ nodes }) => nodes }) }] });
+    engine.replaceWindow(records, false);
+    engine.activateTarget("chat");
+    engine.snapshot("chat").filter(node => node.visibility === "visible").map(node => node.data.blocks[0].text);
+  `, { records });
+}
+
+it("the shipped chat keeps every copied assistant reply when forking after multiple turns", async () => {
+  let calls = 0;
+  const provider: ModelProvider = { id: "fork-render", listModels: async () => [{ id: "scripted-model" }],
+    createClient: () => ({ async *generate() { yield* ScriptedModelProvider.text("Answer " + ++calls); } }),
+  };
+  const stack = await fixture(provider);
+  const { sessions, harness } = stack.composition;
+  const parent = await stack.createSession();
+  const send = async (sessionId: SessionId, text: string) => {
+    const actor = await harness.sessions.load(sessionId);
+    const turn = await actor.createTurn({ sessionId, text });
+    expect((await actor.runTurn(turn.id)).status).toBe("completed");
+  };
+  const page = async (sessionId: SessionId) => {
+    const { asOfSeq } = await sessions.call("session/projections", { request: { sessionId } }, signal()) as { asOfSeq: number };
+    const result = await sessions.call("session/page", { request: { address: { kind: "session", sessionId }, throughSeq: asOfSeq } }, signal()) as { records: SessionHistoryRecord[] };
+    return result.records;
+  };
+  await send(parent, "First topic");
+  await send(parent, "Second topic");
+  const atSeq = (await page(parent)).findLast(record => record.event.type === "turn/end")!.event.seq;
+  await send(parent, "Leave this out");
+  const { sessionId: branch } = await sessions.call("session/fork", { request: { sessionId: parent, atSeq } }, signal()) as { sessionId: SessionId };
+  const seed = await page(branch);
+  expect(seed.filter(record => record.event.type === "assistant/message")).toHaveLength(2);
+  expect(seed.some(record => record.event.type === "turn/start" || record.event.type === "step/start")).toBe(false);
+  expect(await chatReplies(seed)).toEqual(["Answer 1", "Answer 2"]);
+  expect(calls).toBe(3);
+  await send(branch, "Continue here");
+  const fresh = await page(branch);
+  expect(fresh.slice(0, seed.length)).toEqual(seed);
+  expect(await chatReplies(fresh)).toEqual(["Answer 1", "Answer 2", "Answer 4"]);
+  expect(await harness.store.listTurns(branch)).toHaveLength(1);
 });
