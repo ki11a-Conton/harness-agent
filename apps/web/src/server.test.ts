@@ -361,6 +361,16 @@ describe("WebServer HTTP", () => {
     expect(html).toContain("/deepseek/transport.js");
   });
 
+  it("serves the legacy Web entry at the documented /legacy/ URL", async () => {
+    const h = await makeHarness();
+    const res = await fetch(`${h.base}/legacy/`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const html = await res.text();
+    expect(html).toContain("/legacy/app.js");
+    expect(html).toBe(await (await fetch(`${h.base}/legacy/index.html`)).text());
+  });
+
   it("bootstrap returns a valid from and echoes a valid one", async () => {
     const h = await makeHarness();
     const generated = (await (await fetch(`${h.base}/api/bootstrap`)).json()) as { from: string };

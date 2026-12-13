@@ -267,6 +267,7 @@ export class WebServer {
 
     if (req.method === "GET") {
       if (path.startsWith("/deepseek/plugins/") && await this.serveModuleAlias(req, res, url)) return;
+      if (path === "/legacy/") return this.serveVendor(res, "legacy/index.html");
       const asset = path === "/" ? "index.html" : path.slice(1);
       if (Object.hasOwn(STATIC_FILES, asset)) return this.serveStatic(res, asset as StaticFile);
       if (/^(?:deepseek|legacy)\/[A-Za-z0-9@._/-]+$/.test(asset) && !asset.split("/").some(part => !part || part === "." || part === ".." || part.startsWith("."))) return this.serveVendor(res, asset);
