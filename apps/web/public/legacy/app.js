@@ -29,7 +29,7 @@ function storageGet(key) {
   try { return localStorage.getItem(key); } catch { return null; }
 }
 function storageSet(key, value) {
-  try { localStorage.setItem(key, value); } catch { /* The active view still works if storage is unavailable. */ }
+  try { localStorage.setItem(key, value); return true; } catch { return false; }
 }
 function loadFroms() {
   try {
@@ -71,15 +71,23 @@ async function postJson(path, body, view) {
     return { ok: false, status: 0, body: { error: error?.name === "AbortError" ? "请求已取消" : "网络错误" } };
   }
 }
-function saveDraft(from, text) {
-  if (!from) return;
-  if (text) state.drafts.set(from, text);
-  else state.drafts.delete(from);
-  // Update this conversation only. Another tab may have edited other drafts.
+function saveDraft(from, text, expected) {
+  if (!from) return false;
+  // Typing edits the shared draft. A send may clear only the submitted text,
+  // and automatic recovery may fill only an empty slot, even in the same chat.
   const drafts = loadRecord(LS_DRAFTS);
-  if (text) drafts.set(from, text);
-  else drafts.delete(from);
-  storageSet(LS_DRAFTS, JSON.stringify(Object.fromEntries(drafts)));
+  if (expected !== undefined && (drafts.get(from) ?? "") !== expected) {
+    if (!text) state.drafts.delete(from); // This tab still cleared its composer.
+    return false;
+  }
+  if (text) {
+    state.drafts.set(from, text);
+    drafts.set(from, text);
+  } else {
+    state.drafts.delete(from);
+    drafts.delete(from);
+  }
+  return storageSet(LS_DRAFTS, JSON.stringify(Object.fromEntries(drafts)));
 }
 function groupedUnconfirmed() {
   return loadRecord(LS_UNCONFIRMED, (items) =>
@@ -109,7 +117,7 @@ function persistUnconfirmed(from, item, action) {
   if (action === "add" || storageGet(key) !== null) {
     if (action === "remove") {
       try { localStorage.removeItem(key); } catch { /* Storage may be disabled. */ }
-    } else storageSet(key, JSON.stringify(item));
+    } else return storageSet(key, JSON.stringify(item));
     return;
   }
   // Older entries use the grouped format; update only the matching row.
@@ -170,17 +178,17 @@ function recoverUnconfirmed(from) {
     const prior = active && view.recoveryNotices.get(item);
     if (state.pendingPosts.get(from) === item || (prior && $("message-list").contains(prior))) continue;
     const lookup = hasReceipt(item);
-    if (!lookup && !item.copyOnly && !state.drafts.has(from)) saveDraft(from, item.text);
+    if (!lookup && !item.copyOnly && !state.drafts.has(from)) saveDraft(from, item.text, "");
     if (!active) continue;
     const input = $("input");
-    if (!lookup && !item.copyOnly && !input.value) {
+    if (!lookup && !item.copyOnly && !input.value && state.drafts.get(from) === item.text) {
       input.value = item.text;
       resizeInput();
     }
     const notice = el("div", "line warning-line", item.rejected
       ? "这条消息发送失败。"
       : "这条消息发送状态未确认，请先核对会话记录，避免重复发送。");
-    if (item.rejected && !item.copyOnly && input.value === item.text) {
+    if (item.rejected && !item.copyOnly && input.value === item.text && loadRecord(LS_DRAFTS).get(from) === item.text) {
       forgetUnconfirmed(from, item); // A definite rejection can live in the draft alone.
     } else {
       // Restoring text is not confirmation of delivery. Keep the warning
@@ -760,14 +768,23 @@ async function sendMessage() {
   const token = { text: draft, requestId };
   // Local identity only: no receipt checks or ID sent on older clients.
   if (!requestId) token.localId = Date.now().toString(36) + "." + Math.random().toString(36).slice(2);
+  // Near the storage limit there may be room for the draft or its recovery
+  // record, not both. Retry the local write (never the POST) after clearing
+  // our own draft. If it still won't fit, restore the draft before dispatch.
+  const stored = persistUnconfirmed(view.from, token, "add");
+  const cleared = saveDraft(view.from, "", draft);
+  if (!stored && cleared && !persistUnconfirmed(view.from, token, "add")) {
+    saveDraft(view.from, draft, "");
+    errorLine("浏览器存储空间不足，消息未发送。请释放空间后重试。");
+    return;
+  }
+  if (!stored && !cleared) warningLine("无法保存发送记录，刷新后可能无法找回这条消息。");
   state.pendingPosts.set(view.from, token);
   const row = appendUserBubble(text, undefined, view);
   const optimistic = { row, text };
   view.optimisticUsers.push(optimistic);
   state.unconfirmed.set(view.from, [...(state.unconfirmed.get(view.from) ?? []), token]);
-  persistUnconfirmed(view.from, token, "add");
   input.value = "";
-  saveDraft(view.from, "");
   resizeInput();
   updateControls(view);
   try {
@@ -782,32 +799,32 @@ async function sendMessage() {
       if (token.rejected) persistUnconfirmed(view.from, token, "update");
       return;
     }
-    const useRecoveryNotice = !token.rejected || !!input.value;
+    const restored = token.rejected && !input.value && saveDraft(view.from, draft, "");
     const optimisticIndex = view.optimisticUsers.indexOf(optimistic);
     if (optimisticIndex >= 0) {
       view.optimisticUsers.splice(optimisticIndex, 1);
-      if (useRecoveryNotice) row?.remove();
+      if (!restored) row?.remove();
     }
-    if (useRecoveryNotice) return;
+    if (!restored) return;
     errorLine(`发送失败：${res.body?.error ?? "未知错误"}`);
     input.value = draft;
-    saveDraft(view.from, draft);
     resizeInput();
     forgetUnconfirmed(view.from, token);
     const retry = el("button", "copy-button", "重新编辑");
     let copy;
     retry.addEventListener("click", () => {
       if (!isCurrent(view)) return;
-      if (input.value && input.value !== draft) {
+      const shared = loadRecord(LS_DRAFTS).get(view.from);
+      if ((input.value && input.value !== draft) || (shared && shared !== draft)) {
         if (!copy) {
           copy = copyButton("复制消息", () => draft, view);
           row?.appendChild(copy);
-          warningLine("输入框中已有新草稿。可复制原消息，或清空输入框后再点「重新编辑」。");
+          warningLine("此会话已有新草稿。可复制原消息，或先处理新草稿后再点「重新编辑」。");
         }
         return;
       }
       input.value = draft;
-      saveDraft(view.from, draft);
+      saveDraft(view.from, draft, shared ?? "");
       resizeInput();
       updateControls(view);
       input.focus();

@@ -85,7 +85,7 @@ async function browser(storage = new Map([
   const input = node("input");
   function type(value: string) { input.value = value; input.listeners.get("input")!(); }
   function send(message = prompt) { type(message); return app.sendMessage(); }
-  return { storage, posts, node, input, type, send, navigate: app.switchSession, refresh: app.refresh, copied, receiptQueries,
+  return { storage, posts, node, input, type, send, submit: app.sendMessage, navigate: app.switchSession, refresh: app.refresh, copied, receiptQueries,
     drafts: () => JSON.parse(storage.get("harness.web.drafts")!) };
 }
 
@@ -428,4 +428,142 @@ it("can still open an interrupted local-only send after a stale tab replaces the
   await reloaded.navigate(a);
   expect(reloaded.node("message-list").children[0]?.textContent).toContain("未确认");
   expect(reloaded.posts).toHaveLength(0);
+});
+
+it("clears only the submitted draft when another tab has since edited the same conversation", async () => {
+  const statuses = new Map<string, string>();
+  const first = await browser(undefined, statuses);
+  first.type(prompt);
+  const second = await browser(first.storage, statuses);
+  second.type("replacement in the same conversation");
+  const sent = first.submit(); // No input event in the stale tab before clicking Send.
+  first.posts[0]!.reply(200);
+  await sent;
+  expect(first.input.value).toBe("");
+  await first.navigate(b);
+  const reloaded = await browser(second.storage, statuses);
+  await reloaded.navigate(a);
+  expect(reloaded.input.value).toBe("replacement in the same conversation");
+  expect(reloaded.node("message-list").children).toHaveLength(0);
+  expect([first, second, reloaded].map(page => page.posts.length)).toEqual([1, 0, 0]);
+});
+
+it.each(["rejected", "rejected after switching", "interrupted without IDs"])(
+  "keeps another tab's newer same-session draft when the earlier POST is %s", async scenario => {
+    const statuses = scenario === "interrupted without IDs" ? undefined : new Map<string, string>();
+    const first = await browser(undefined, statuses);
+    const second = await browser(first.storage, statuses);
+    const sent = first.send();
+    second.type("keep this later draft");
+    if (scenario === "rejected after switching") await first.navigate(b);
+    if (statuses) first.posts[0]!.reply(400);
+    else first.posts[0]!.abort();
+    await sent;
+    const reloaded = await browser(first.storage, statuses);
+    await reloaded.navigate(a);
+    expect(reloaded.input.value).toBe("keep this later draft");
+    const [notice] = reloaded.node("message-list").children;
+    expect(notice?.textContent).toContain(statuses ? "发送失败" : "未确认");
+    expect(notice?.children.some(node => node.textContent === prompt)).toBe(true);
+    expect(reloaded.receiptQueries).toHaveLength(0);
+    expect([first, second, reloaded].map(page => page.posts.length)).toEqual([1, 0, 0]);
+  },
+);
+
+it("retains a pending send on refresh when storage has room for one copy but not two", async () => {
+  const statuses = new Map<string, string>();
+  const first = await browser(undefined, statuses);
+  const set = first.storage.set.bind(first.storage);
+  first.storage.set = (key, value) => {
+    if (key.startsWith("harness.web.unconfirmed:") && first.drafts()[a]) throw new Error("QuotaExceededError");
+    return set(key, value);
+  };
+  const sent = first.send();
+  const reloaded = await browser(first.storage, statuses);
+  first.posts[0]!.abort();
+  await sent;
+  expect(reloaded.input.value).toBe("");
+  expect(reloaded.receiptQueries[0]).toContain(JSON.parse(first.posts[0]!.body).requestId);
+  expect(reloaded.node("message-list").children[0]?.children.some(node => node.textContent === prompt)).toBe(true);
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("offers a copy instead of replacing a newer shared draft from a stale rejection's Edit button", async () => {
+  const first = await browser();
+  const second = await browser(first.storage);
+  const sent = first.send();
+  first.posts[0]!.reply(400);
+  await sent;
+  first.type("");
+  second.type("new draft elsewhere");
+  const row = first.node("message-list").children[0]!;
+  row.children.find(node => node.textContent === "重新编辑")!.listeners.get("click")!();
+  expect(first.input.value).toBe("");
+  expect(first.drafts()[a]).toBe("new draft elsewhere");
+  await row.children.find(node => node.textContent === "复制消息")!.listeners.get("click")!();
+  expect(first.copied).toEqual([prompt]);
+});
+
+it("restores the saved draft without a POST when even the single recovery record cannot fit", async () => {
+  const web = await browser(undefined, new Map());
+  const set = web.storage.set.bind(web.storage);
+  web.storage.set = (key, value) => {
+    if (key.startsWith("harness.web.unconfirmed:")) throw new Error("QuotaExceededError");
+    return set(key, value);
+  };
+  const sent = web.send();
+  web.posts[0]?.reply(200);
+  await sent;
+  expect(web.posts).toHaveLength(0);
+  expect(web.input.value).toBe(prompt);
+  expect(web.node("message-list").children[0]?.textContent).toContain("未发送");
+  const reloaded = await browser(web.storage);
+  expect(reloaded.input.value).toBe(prompt);
+  expect(reloaded.node("message-list").children).toHaveLength(0);
+});
+
+it("does not discard the only saved copy if a rejected POST cannot move back to draft storage", async () => {
+  const web = await browser(undefined, new Map());
+  const sent = web.send();
+  const set = web.storage.set.bind(web.storage);
+  web.storage.set = (key, value) => {
+    if (key === "harness.web.drafts") throw new Error("QuotaExceededError");
+    return set(key, value);
+  };
+  web.posts[0]!.reply(400);
+  await sent;
+  const reloaded = await browser(new Map(web.storage), new Map());
+  const notice = reloaded.node("message-list").children[0];
+  expect(notice?.textContent).toContain("发送失败");
+  expect(notice?.children.some(node => node.textContent === prompt)).toBe(true);
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("still sends and recovers in memory when the browser denies storage entirely", async () => {
+  const web = await browser(undefined, new Map());
+  web.storage.get = web.storage.set = () => { throw new Error("Storage disabled"); };
+  const sent = web.send();
+  web.posts[0]!.abort();
+  await sent;
+  expect(web.node("message-list").children.some(node => node.textContent.includes("无法保存"))).toBe(true);
+  await web.navigate(b);
+  await web.navigate(a);
+  expect(web.node("message-list").children[0]?.children.some(node => node.textContent === prompt)).toBe(true);
+  expect(web.posts).toHaveLength(1);
+});
+
+it("does not write back a restored matching draft on navigation after a different tab edits it", async () => {
+  const first = await browser();
+  const second = await browser(first.storage);
+  const sent = first.send();
+  first.posts[0]!.reply(400);
+  await sent;
+  first.type("");
+  second.type(prompt);
+  const row = first.node("message-list").children[0]!;
+  row.children.find(node => node.textContent === "重新编辑")!.listeners.get("click")!();
+  expect(first.input.value).toBe(prompt);
+  second.type("keep this edit");
+  await first.navigate(b);
+  expect(first.drafts()[a]).toBe("keep this edit");
 });
