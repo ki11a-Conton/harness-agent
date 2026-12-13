@@ -23,13 +23,16 @@ import { promises as fs, type Dirent } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { matchNormalizedGlob, normalizePath } from "@ar/security";
 import { IndexedSourceError, readIndexedSource } from "./indexed-source-reader.js";
-import { RegexScanner, SymbolRegexScanner, type GrepMatchPosition } from "./regex-scanner.js";
+import { GrepCounts, type GrepCountOutput } from "./grep-counts.js";
+import { RegexCountScanner, RegexScanner, SymbolRegexScanner, type GrepMatchPosition } from "./regex-scanner.js";
 import { GREP_CONTEXT_HIT_BYTES, type GrepContext } from "./grep-context.js";
+
+export type { GrepCount, GrepCountOutput } from "./grep-counts.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".DS_Store", "dist", "build", "coverage"]);
 const MAX_READ_BYTES = 512 * 1024; // skip files larger than this for text search
 const MAX_LINE = 2000;
-// Leave room for scan diagnostics in the 32 KiB files-only response.
+// Leave room for scan diagnostics in the 32 KiB path and count responses.
 const MAX_GREP_PATH_BYTES = 31 * 1024;
 
 /** Resolve an approved search selection without following user-selected links.
@@ -167,7 +170,7 @@ export interface GrepFilesInput {
   maxHits?: number;
   maxHitsPerFile?: number;
   signal?: AbortSignal;
-  /** Caller-owned diagnostics; hits remain a plain JSON-serializable array. */
+  /** Caller-owned diagnostics. Count mode also returns coverage and totals. */
   summary?: GrepScanSummary;
   context?: GrepContext;
 }
@@ -218,9 +221,10 @@ export async function walkFiles(
   await visit(rel === "" ? "." : rel);
 }
 
+export function grepFiles(input: GrepFilesInput & { outputMode: "count" }): Promise<GrepCountOutput>;
 export function grepFiles(input: GrepFilesInput & { outputMode: "files" }): Promise<string[]>;
 export function grepFiles(input: GrepFilesInput & { outputMode?: "content" }): Promise<GrepHit[]>;
-export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "files" }): Promise<GrepHit[] | string[]> {
+export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "files" | "count" }): Promise<GrepHit[] | string[] | GrepCountOutput> {
   return (async () => {
     const { root, relPath, signal = new AbortController().signal, context } = input;
     signal?.throwIfAborted();
@@ -235,12 +239,17 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
     const filesOnly = input.outputMode === "files";
     const result = filesOnly ? files : hits;
     const maxHits = input.maxHits ?? 200;
+    const counts = input.outputMode === "count" ? new GrepCounts(maxHits) : undefined;
     let hitBytes = 0;
     let pathBytes = 2; // JSON array brackets
     const summary = input.summary ?? createGrepScanSummary();
     const scope = await resolveSearchScope(root, relPath ?? ".");
     signal?.throwIfAborted();
-    if (!scope) { summary.complete = false; summary.unavailableScope = true; return result; }
+    if (!scope) {
+      summary.complete = false;
+      summary.unavailableScope = true;
+      return counts?.finish(summary, MAX_GREP_PATH_BYTES) ?? result;
+    }
     const read = createSearchReader(scope.root, signal, summary);
     const fileGlob = normalizePath(input.fileGlob ?? "");
     const matchesPath = fileGlob.includes("/");
@@ -254,19 +263,37 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
       return directoryPrefix.startsWith(dir) || dir.startsWith(directoryPrefix);
     } : undefined;
     let scanner: RegexScanner | undefined;
+    let counter: RegexCountScanner | undefined;
     const searchFile = async (abs: string, relFile: string): Promise<boolean | void> => {
       signal?.throwIfAborted();
-      if (!filesOnly && hits.length >= maxHits) return false;
+      if (!filesOnly && !counts && hits.length >= maxHits) return false;
       if (fileGlob) {
         const candidate = matchesPath && scope.type === "directory" ? relFile.slice(scopeOffset) : basename(abs);
         if (!matchNormalizedGlob(fileGlob, dotPrefix + candidate)) return;
       }
       const text = await read(abs);
       if (text === undefined) return;
+      // Count every eligible file even after the ranking fills. A later
+      // file can still outrank the current leaders.
+      if (counts && !input.literal) {
+        counter ??= new RegexCountScanner(input.pattern, input.caseSensitive ?? false, signal);
+        counts.add(relFile, await counter.count(text));
+        signal.throwIfAborted();
+        return;
+      }
       // The regex worker already splits physical lines; paths need no snippets.
       const lines = filesOnly && !input.literal ? [] : text.split(/\r?\n/);
       // Keep the same physical source lines as the regex worker and read_file.
       if (lines.at(-1) === "") lines.pop();
+      if (counts) {
+        let matchingLines = 0;
+        for (const line of lines) {
+          signal.throwIfAborted();
+          if (re.test(line)) matchingLines++;
+        }
+        counts.add(relFile, matchingLines);
+        return;
+      }
       const remaining = maxHits - hits.length;
       const fileLimit = Math.min(remaining, input.maxHitsPerFile ?? remaining);
       // One extra match proves this file was clipped. Never scan past the global stop.
@@ -336,8 +363,9 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
         summary.unreadableDirectories++; summary.complete = false;
       }, SKIP_DIRS, includeDirectory, () => markUnrepresentableEntry(summary));
       signal?.throwIfAborted();
-      return result;
+      return counts?.finish(summary, MAX_GREP_PATH_BYTES) ?? result;
     } finally {
+      await counter?.close();
       await scanner?.close();
     }
   })();

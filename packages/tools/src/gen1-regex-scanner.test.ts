@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RegexScanner } from "./regex-scanner.js";
+import { RegexCountScanner, RegexScanner } from "./regex-scanner.js";
 import { grepFiles } from "./navigate.js";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -60,4 +60,23 @@ describe("Gen1 regex computation isolation", () => {
     const ac = new AbortController(); ac.abort();
     expect(() => scanner("needle", false, ac.signal)).toThrow();
   });
+});
+
+it("cancels a pending count without returning a partial total", async () => {
+  const ac = new AbortController();
+  const counter = new RegexCountScanner("needle", false, ac.signal);
+  try {
+    expect(await counter.count("needle needle\nNEEDLE")).toBe(2);
+    const pending = counter.count("needle\n".repeat(60000));
+    ac.abort();
+    await expect(pending).rejects.toThrow("cancelled");
+  } finally { await counter.close(); }
+});
+
+it("applies the same total deadline to every file in a count scan", async () => {
+  const counter = new RegexCountScanner("hello", false, undefined, 100);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    await expect(counter.count("hello")).rejects.toThrow("REGEX_SEARCH_LIMIT");
+  } finally { await counter.close(); }
 });

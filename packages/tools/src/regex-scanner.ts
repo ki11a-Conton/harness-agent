@@ -60,6 +60,17 @@ parentPort.on("message", ({ text, maxHits }) => {
   const lines = text.split(/\r?\n/);
   // EOF is a boundary, including in an empty file. Only search physical lines.
   if (lines.at(-1) === "") lines.pop();
+  if (workerData.mode === "count") {
+    // Keep only the scalar. Even a small source can match half a million
+    // empty lines, which must not become a position array or an IPC payload.
+    let count = 0;
+    for (const line of lines) {
+      if (count >= maxHits) break;
+      if (expression.test(line)) count++;
+    }
+    parentPort.postMessage(count);
+    return;
+  }
   const matches = [];
   for (let i = 0; i < lines.length && matches.length < maxHits; i++) {
     const match = expression.exec(lines[i]);
@@ -128,6 +139,17 @@ class RegexComputeWorker<T> {
 export class RegexScanner extends RegexComputeWorker<GrepMatchPosition[]> {
   constructor(pattern: string, caseSensitive: boolean, signal?: AbortSignal, budgetMs = REGEX_SEARCH_BUDGET_MS) {
     super({ mode: "grep", pattern, caseSensitive }, signal, budgetMs);
+  }
+}
+
+export class RegexCountScanner extends RegexComputeWorker<number> {
+  constructor(pattern: string, caseSensitive: boolean, signal?: AbortSignal, budgetMs = REGEX_SEARCH_BUDGET_MS) {
+    super({ mode: "count", pattern, caseSensitive }, signal, budgetMs);
+  }
+
+  count(text: string): Promise<number> {
+    // Every physical line consumes at least one code unit, even a bare LF.
+    return this.scan(text, text.length);
   }
 }
 

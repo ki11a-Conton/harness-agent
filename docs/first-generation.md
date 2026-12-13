@@ -65,6 +65,11 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 
 只需要匹配文件的路径时，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"outputMode":"files","maxResults":20}`。`files` 中的路径相对于当前工作目录，可直接传给 `read_file`。此模式下，`summary.complete` 表示匹配文件清单是否完整。文件数或输出字节数超限都会保留已找到的完整路径，并将清单标为不完整。
 
+要找引用集中在哪些文件，可以调用 `grep_search`，例如 `{"path":"src","fileGlob":"*.ts","pattern":"createSession","literal":true,"outputMode":"count","maxResults":5}`。工具扫描所选范围内符合条件的文本文件，按匹配行数从多到少返回 `counts`。同一行多次命中只计一行。同分时按相对路径排序。每项包含 `file` 和 `matchingLines`，不包含源码。可以用返回的路径进一步搜索或调用带版本的 `read_file`。
+
+- `summary.matchingFiles` 和 `summary.matchingLines` 覆盖已扫描的文本文件。只有 `summary.scanComplete=true` 才能把它们当作所选范围内的总数。源文件在读取期间变化、不可读、超过 512 KiB 等情况会使统计不完整。二进制文件单独计入 `skippedBinaryFiles`。
+- `maxResults` 只限制展示的文件数，默认 200。清单受 32 KiB 输出上限约束。即使 `scanComplete=true`，展示不下全部匹配文件时 `summary.complete` 也会为 `false`。要降低扫描成本，可缩小 `path` 或 `fileGlob`。`contextLines` 和 `maxResultsPerFile` 仅适用于正文模式。
+
 要按文件取样并查看首个匹配行，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"maxResults":6,"maxResultsPerFile":1}`。这会返回最多 6 个文件的首个匹配行，同时给出 `summary`。随后把 `path` 缩到目标文件并去掉单文件上限，即可查看那里的其他匹配。每文件取样可能需要读取更多文件。
 
 搜索超长行时，`truncated: true` 表示返回的是摘录。`column` 是匹配起点，`matchEndColumn` 是匹配终点（不含），`textStartColumn` 是摘录起点。三者都按原行从 1 开始的 UTF-16 列计算。若 `matchEndColumn <= textStartColumn + text.length`，可用 `text.slice(column - textStartColumn, matchEndColumn - textStartColumn)` 取出完整命中。更长的匹配可按返回的文件和行号重读。[设计与源码对照](research/grep-match-excerpts.md)
