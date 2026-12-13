@@ -4,6 +4,7 @@ const LS_FROMS = "harness.web.froms";
 const LS_ACTIVE = "harness.web.activeFrom";
 const LS_TITLES = "harness.web.titles";
 const LS_DRAFTS = "harness.web.drafts";
+const LS_UNCONFIRMED = "harness.web.unconfirmed";
 const LS_THEME = "harness.web.theme";
 const LS_SIDEBAR = "harness.web.sidebarCollapsed";
 const FROM_RE = /^[A-Za-z0-9-]{8,64}$/;
@@ -12,6 +13,8 @@ const state = {
   froms: loadFroms(),
   titles: loadRecord(LS_TITLES),
   drafts: loadRecord(LS_DRAFTS),
+  unconfirmed: loadRecord(LS_UNCONFIRMED, (items) =>
+    Array.isArray(items) && items.every((item) => typeof item?.text === "string")),
   pendingPosts: new Map(),
   activeFrom: null,
   view: null,
@@ -33,11 +36,11 @@ function loadFroms() {
     return Array.isArray(raw) ? [...new Set(raw.filter((from) => typeof from === "string" && FROM_RE.test(from)))].slice(-50) : [];
   } catch { return []; }
 }
-function loadRecord(key) {
+function loadRecord(key, valid = (value) => typeof value === "string") {
   try {
     const raw = JSON.parse(storageGet(key) ?? "{}");
     return raw && typeof raw === "object" && !Array.isArray(raw)
-      ? new Map(Object.entries(raw).filter(([from, value]) => FROM_RE.test(from) && typeof value === "string"))
+      ? new Map(Object.entries(raw).filter(([from, value]) => FROM_RE.test(from) && valid(value)))
       : new Map();
   } catch { return new Map(); }
 }
@@ -72,6 +75,49 @@ function saveDraft(from, text) {
   if (text) state.drafts.set(from, text);
   else state.drafts.delete(from);
   saveRecord(LS_DRAFTS, state.drafts);
+}
+// Keep the original composition separate: the user can type a new draft
+// before the POST settles. A navigation abort does not prove non-delivery.
+function forgetUnconfirmed(from, item) {
+  const remaining = state.unconfirmed.get(from).filter((entry) => entry !== item);
+  if (remaining.length) state.unconfirmed.set(from, remaining);
+  else state.unconfirmed.delete(from);
+  saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+}
+function recoverUnconfirmed(from) {
+  const view = state.view;
+  const active = view?.from === from && isCurrent(view);
+  for (const item of state.unconfirmed.get(from) ?? []) {
+    if (state.pendingPosts.get(from) === item || (active && view.recoveryNotices.has(item))) continue;
+    if (!item.copyOnly && !state.drafts.has(from)) saveDraft(from, item.text);
+    if (!active) continue;
+    const input = $("input");
+    if (!item.copyOnly && !input.value) {
+      input.value = item.text;
+      resizeInput();
+    }
+    const notice = el("div", "line warning-line", item.rejected
+      ? "这条消息发送失败。"
+      : "这条消息发送状态未确认，请先核对会话记录，避免重复发送。");
+    if (!item.copyOnly && input.value === item.text) {
+      forgetUnconfirmed(from, item); // The editable draft now owns the text.
+    } else {
+      // A newer draft wins. Keep a separate copy across reloads and later
+      // successful sends until the user explicitly dismisses this notice.
+      item.copyOnly = true;
+      saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+      view.recoveryNotices.add(item);
+      const dismiss = el("button", "copy-button", "忽略");
+      dismiss.type = "button";
+      dismiss.addEventListener("click", () => {
+        if (!isCurrent(view) || !view.recoveryNotices.delete(item)) return;
+        forgetUnconfirmed(from, item);
+        notice.remove();
+      });
+      notice.append(el("div", "", item.text), copyButton("复制消息", () => item.text, view), dismiss);
+    }
+    appendNode(notice);
+  }
 }
 function setSessionTitle(from, text) {
   if (state.titles.has(from) || !text.trim()) return;
@@ -138,6 +184,7 @@ async function switchSession(from) {
     assistantMessages: new Map(),
     messageIds: new Set(),
     optimisticUsers: [],
+    recoveryNotices: new Set(),
     lastSequence: -1,
     eventIds: new Set(),
     approvals: new Map(),
@@ -172,6 +219,7 @@ async function switchSession(from) {
     $("messages").setAttribute("aria-busy", "false");
     $("agent-status").textContent = "等待连接就绪…";
     warningLine("连接尚未就绪，正在等待重连。会话连接完成后自动加载历史。");
+    recoverUnconfirmed(from);
   }
 }
 async function loadHistoryForView(view) {
@@ -197,6 +245,7 @@ async function loadHistoryForView(view) {
       $("agent-status").textContent = "就绪";
       const frames = view.buffer.splice(0);
       for (const frame of frames) dispatch(frame, view);
+      recoverUnconfirmed(view.from);
       updateControls(view);
       if (view.historyRefreshAgain) {
         view.historyRefreshAgain = false;
@@ -608,38 +657,59 @@ function mergeKnownSessions(sessions) {
 async function sendMessage() {
   const view = state.view;
   const input = $("input");
-  const text = input.value.trim();
+  const draft = input.value;
+  const text = draft.trim();
   if (!view || !isCurrent(view) || !text || view.historyLoading || state.pendingPosts.has(view.from)) return;
-  const token = {};
+  const token = { text: draft };
   state.pendingPosts.set(view.from, token);
   const row = appendUserBubble(text, undefined, view);
   const optimistic = { row, text };
   view.optimisticUsers.push(optimistic);
+  state.unconfirmed.set(view.from, [...(state.unconfirmed.get(view.from) ?? []), token]);
+  saveRecord(LS_UNCONFIRMED, state.unconfirmed);
   input.value = "";
   saveDraft(view.from, "");
   resizeInput();
   updateControls(view);
   try {
     const res = await postJson("/api/messages", { from: view.from, text }, view);
-    if (!isCurrent(view)) return;
-    if (!res.ok) {
-      const optimisticIndex = view.optimisticUsers.indexOf(optimistic);
-      if (optimisticIndex >= 0) view.optimisticUsers.splice(optimisticIndex, 1);
-      errorLine(`发送失败：${res.body?.error ?? "未知错误"}`);
-      if (!input.value) { input.value = text; saveDraft(view.from, text); resizeInput(); }
-      const retry = el("button", "copy-button", "重新编辑");
-      retry.addEventListener("click", () => {
-        if (!isCurrent(view)) return;
-        input.value = text;
-        saveDraft(view.from, text);
-        resizeInput();
-        updateControls(view);
-        input.focus();
-      });
-      row?.appendChild(retry);
+    if (res.ok) {
+      forgetUnconfirmed(view.from, token);
+      return;
     }
+    // A timeout, lost response or server error may follow admission.
+    token.rejected = res.status >= 400 && res.status < 500 && res.status !== 408;
+    if (!isCurrent(view)) {
+      if (token.rejected) saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+      return;
+    }
+    const useRecoveryNotice = !token.rejected || !!input.value;
+    const optimisticIndex = view.optimisticUsers.indexOf(optimistic);
+    if (optimisticIndex >= 0) {
+      view.optimisticUsers.splice(optimisticIndex, 1);
+      if (useRecoveryNotice) row?.remove();
+    }
+    if (useRecoveryNotice) return;
+    errorLine(`发送失败：${res.body?.error ?? "未知错误"}`);
+    input.value = draft;
+    saveDraft(view.from, draft);
+    resizeInput();
+    forgetUnconfirmed(view.from, token);
+    const retry = el("button", "copy-button", "重新编辑");
+    retry.addEventListener("click", () => {
+      if (!isCurrent(view)) return;
+      input.value = draft;
+      saveDraft(view.from, draft);
+      resizeInput();
+      updateControls(view);
+      input.focus();
+    });
+    row?.appendChild(retry);
   } finally {
-    if (state.pendingPosts.get(view.from) === token) state.pendingPosts.delete(view.from);
+    if (state.pendingPosts.get(view.from) === token) {
+      state.pendingPosts.delete(view.from);
+      recoverUnconfirmed(view.from);
+    }
     if (state.view?.from === view.from) updateControls(state.view);
   }
 }
