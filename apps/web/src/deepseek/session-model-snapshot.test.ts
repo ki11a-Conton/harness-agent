@@ -7,13 +7,14 @@ import { ScriptedModelProvider } from "@ar/model";
 import { createHostTools } from "./host-tools.js";
 import { createOwnerManager } from "./owners.js";
 import { createSessionService } from "./session.js";
+import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 function gate() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 const signal = () => new AbortController().signal;
 
-it("an existing follow and all snapshot reads wait for committed model-generation activation", async () => {
+async function prepareSnapshot() {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-model-snapshot-")));
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   const original = new ScriptedModelProvider([ScriptedModelProvider.text("original")]);
@@ -42,23 +43,34 @@ it("an existing follow and all snapshot reads wait for committed model-generatio
   const session = await owners.createSession(undefined, signal());
   const controller = new AbortController();
   const following = sessions.stream("session/follow", { request: { address: { kind: "session", sessionId: session.id } } }, controller.signal)[Symbol.asyncIterator]();
+  cleanup.push(async () => { controller.abort(); await following.return?.(); });
   const opening = (await following.next()).value as { type: string; cursor: number; records: unknown[] };
-  expect(opening).toMatchObject({ type: "snapshot", projections: { values: { modelSelection: { next: { model: "original" } } } } });
   const selecting = owners.selectModel(session.id, { providerKey: "chosen-route", modelId: "chosen" }, signal());
-  await entered.promise;
-  // The durable alias CAS has happened, but the real frozen replacement is
-  // still intentionally failed/private until its activation commits.
-  const reads = [following.next(), sessions.summary(session.id),
-    sessions.call("session/projections", { request: { sessionId: session.id } }, signal()),
-    sessions.call("session/page", { request: { address: { kind: "session", sessionId: session.id }, throughSeq: 0 } }, signal())];
-  const observed = reads.map(async promise => {
-    try { return { settled: true, value: await promise }; } catch (error) { return { settled: true, error }; }
-  });
+  // The replacement acquires its own lease before reaching the activation
+  // gate. Surface a refusal immediately, while this attempt can still unwind.
+  await Promise.race([entered.promise, selecting.then(() => {
+    throw new Error("Expected held activation before selection completion");
+  })]);
+  return { sessions, session, following, opening, selecting, activate };
+}
+
+it("an existing follow and all snapshot reads wait for committed model-generation activation", async () => {
+  const { sessions, session, following, opening, selecting, activate } =
+    await allocateAvailableLeaseFixture(prepareSnapshot, cleanup);
+  let observed;
   try {
-    const early = await Promise.race([Promise.all(observed), new Promise<null>(done => setTimeout(() => done(null), 80))]);
+    expect(opening).toMatchObject({ type: "snapshot", projections: { values: { modelSelection: { next: { model: "original" } } } } });
+    // The durable alias CAS has happened, but the real frozen replacement is
+    // still intentionally failed/private until its activation commits.
+    const reads = [following.next(), sessions.summary(session.id),
+      sessions.call("session/projections", { request: { sessionId: session.id } }, signal()),
+      sessions.call("session/page", { request: { address: { kind: "session", sessionId: session.id }, throughSeq: 0 } }, signal())];
+    observed = reads.map(async promise => {
+      try { return { settled: true, value: await promise }; } catch (error) { return { settled: true, error }; }
+    });
+    const early = await Promise.race([...observed, new Promise<null>(done => setTimeout(() => done(null), 80))]);
     expect(early).toBeNull();
-  } finally { activate.resolve(); }
-  await selecting;
+  } finally { activate.resolve(); await selecting; }
   const results = await Promise.all(observed);
   expect(results.every(item => !("error" in item))).toBe(true);
   expect(results[1]!.value).toMatchObject({ agentAvailable: true, blank: true });
@@ -67,5 +79,4 @@ it("an existing follow and all snapshot reads wait for committed model-generatio
   const first = results[0]!.value as { value: { type: string; event: { seq: number } } };
   expect(first.value.event.seq).toBeGreaterThan(opening.cursor);
   expect((await following.next()).value).toMatchObject({ type: "event", event: { type: "model/selection", data: { model: "chosen" } } });
-  controller.abort(); await following.return?.();
 });

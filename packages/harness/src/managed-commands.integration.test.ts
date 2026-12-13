@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, realpath, readFile, writeFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type ServerResponse } from "node:http";
@@ -199,23 +199,43 @@ async function create(
   };
 }
 it("default-off leaves the old tool list, prompt and blocking execution unchanged", async () => {
-  const f = await create(false);
+  // Check completion at the next model request rather than spending 900 ms
+  // of the same 10 s turn on a sleep. Keep the real child, journal and verifier.
+  const f = await create(false, "finish", {}, 0);
   try {
     expect(f.h.managedCommands).toBeUndefined();
     expect(f.h.registry.has("exec_start")).toBe(false);
     expect(f.h.agents[0]!.systemPrompt).not.toContain("Managed commands:");
     const result = await f.run();
     if (result.status !== "completed") {
-      // This fixed local fixture has no user prompts or credentials. Keep only
-      // outcome metadata so CI can diagnose a native failure without raw logs.
+      // Offsets distinguish slow child startup from journal, model and
+      // verification delays. Never include raw commands, paths or tool output.
+      const elapsedMs = Date.now() - f.turn.startedAt;
+      const markerMs = (name: string) => stat(join(f.cwd, name)).then(
+        (s) => Math.round(s.mtimeMs - f.turn.startedAt), () => null,
+      );
+      const phasesMs = await f.h.events.list(f.session.id).then(
+        (events) => events.filter((e) => e.turnId === f.turn.id && [
+          "model.started", "model.completed", "tool.requested", "tool.started",
+          "tool.completed", "tool.failed", "verification.step_started",
+          "verification.step_completed", "turn.failed",
+        ].includes(e.type)).slice(-24).map((e) => [
+          e.type, e.timestamp - f.turn.startedAt,
+          ...(e.payload.tool === "exec" || e.payload.tool === "read_file" ? [e.payload.tool] : []),
+        ]),
+        () => null,
+      );
       throw new Error("MANAGED_DEFAULT_OFF_ERROR_JSON=" + JSON.stringify({
         status: result.status, statusDetail: result.statusDetail, grade: result.grade,
         terminationReason: result.terminationReason, toolCalls: result.toolCalls, iterations: result.iterations,
         code: result.error?.code, message: result.error?.message.replace(/[\u0000-\u001f]+/gu, " ").slice(0, 500),
-        elapsedMs: Date.now() - f.turn.startedAt,
+        elapsedMs, childStartedMs: await markerMs("started"), childCompleteMs: await markerMs("complete"), phasesMs,
       }));
     }
     expect(result.status).toBe("completed");
+    expect(result.grade).toBe("verified_complete");
+    expect(f.requests[1]?.messages.some((m) => m.role === "tool" && m.content.includes("CHECK_OK"))).toBe(true);
+    expect(f.requests[2]?.messages.some((m) => m.role === "tool" && m.content.includes("RELATED"))).toBe(true);
     expect(await readFile(join(f.cwd, "starts"), "utf8")).toBe("1");
   } finally {
     await f.close();
