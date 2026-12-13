@@ -277,6 +277,32 @@ describe("file discovery boundaries", () => {
       .toMatchObject({ hits: [] });
   });
 
+  it.each(["*.ts", "**/*.ts", "./**.ts"])("matches native line terminators in directory names with %s across file and grep searches", async fileGlob => {
+    const separators = ["\u2028", "\u2029", ...(process.platform === "win32" ? [] : ["\n", "\r"])];
+    const path = "names";
+    const expected = ["names/pick.ts", "names/ab/pick.ts", ...separators.map(ch => `names/a${ch}b/pick.ts`)].sort();
+    for (const file of expected) await write(file, "marker");
+    await write("names/a\u2028b/skip.md", "marker");
+
+    const found = await invoke("search_files", { path, pattern: fileGlob, includeSummary: true });
+    expect(found.output).toMatchObject({ summary: { complete: true } });
+    expect((found.output as { hits: string[] }).hits.sort()).toEqual(expected);
+
+    const grep = { path, fileGlob, pattern: "marker", literal: true };
+    const summary = { complete: true, scannedFiles: expected.length };
+    const content = await invoke("grep_search", { ...grep, includeSummary: true });
+    expect(content.output).toMatchObject({ summary });
+    expect((content.output as { hits: { file: string }[] }).hits.map(hit => hit.file).sort()).toEqual(expected);
+    const files = await invoke("grep_search", { ...grep, outputMode: "files" });
+    expect(files.output).toMatchObject({ summary });
+    expect((files.output as { files: string[] }).files.sort()).toEqual(expected);
+    const count = await invoke("grep_search", { ...grep, outputMode: "count" });
+    expect(count.output).toMatchObject({
+      summary: { ...summary, scanComplete: true, matchingFiles: expected.length, matchingLines: expected.length },
+      counts: expected.map(file => ({ file, matchingLines: 1 })),
+    });
+  });
+
   it.skipIf(process.platform !== "linux")("preserves valid replacement characters and reports unrepresentable entries across navigation tools", async () => {
     const valid = "bytes/rate�.ts";
     const content = "export const RateValue = 2;";

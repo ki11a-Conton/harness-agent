@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { newAgentId, newSessionId } from "@ar/contracts";
-import { globToRegex, matchGlob, normalizePath } from "./glob.js";
+import { globToRegex, matchGlob, matchNormalizedGlob, matchNormalizedSearchGlob, normalizePath } from "./glob.js";
 import { DeterministicPermissionEngine } from "./permission.js";
 
 function legacyMatch(pattern: string, target: string): boolean {
@@ -57,6 +57,18 @@ describe("glob matching preserves permission semantics with bounded backtracking
     expect(matchGlob("**", newline)).toBe(false);
     expect(matchGlob("**/a", `${newline}/a`)).toBe(false);
     expect(matchGlob("a", `a${newline}`)).toBe(false);
+  });
+
+  it.each(["\n", "\r", "\u2028", "\u2029"])("only search globstars consume %j inside a directory", newline => {
+    const target = `src/a${newline}b/file.ts`;
+    for (const pattern of ["src/**/*.ts", "src/**.ts", "src/**/**/file.ts"]) {
+      expect(matchNormalizedSearchGlob(pattern, target)).toBe(true);
+      expect(matchNormalizedGlob(pattern, target)).toBe(false);
+      expect(matchGlob(pattern, target)).toBe(false);
+      expect(globToRegex(pattern).test(target)).toBe(false);
+    }
+    expect(matchNormalizedSearchGlob("src/*.ts", target)).toBe(false);
+    expect(matchNormalizedSearchGlob("src/**/ab/file.ts", target)).toBe(false);
   });
 
   it("finishes adversarial missing-suffix matches under an out-of-process watchdog", () => {
