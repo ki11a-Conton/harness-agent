@@ -307,6 +307,75 @@ describe("SqliteRuntimeStore (P5-3)", () => {
 });
 
 describe("P5-5: cross-process correctness (WAL + BEGIN IMMEDIATE)", () => {
+  it.each([true, false])("only accepts a contested journal upgrade if the other opener enabled WAL (%s)", async (enabled) => {
+    const file = join(await freshDir(), "runtime.db");
+    const peer = new DatabaseSync(file);
+    const db = new DatabaseSync(file);
+    try {
+      // An outstanding RESERVED lock makes the competing PRAGMA fail with
+      // SQLITE_BUSY immediately, even with a busy handler. Let the real peer
+      // finish its startup at that exact boundary, before the error unwinds.
+      peer.exec("BEGIN IMMEDIATE");
+      const exec = db.exec.bind(db);
+      let conflicts = 0;
+      db.exec = (sql) => {
+        try {
+          exec(sql);
+        } catch (err) {
+          if (/journal_mode\s*=\s*WAL/i.test(sql)) {
+            expect(err).toMatchObject({ errcode: 5 });
+            conflicts++;
+            peer.exec("ROLLBACK");
+            if (enabled) peer.exec("PRAGMA journal_mode=WAL");
+          }
+          throw err;
+        }
+      };
+      if (enabled) {
+        const store = new SqliteRuntimeStore({ db });
+        expect(db.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
+        expect(db.prepare("PRAGMA busy_timeout").get()?.timeout).toBe(5000);
+        // A busy event write is *not* a startup handoff. Preserve ownership
+        // and surface the error without replaying the write.
+        peer.exec("BEGIN IMMEDIATE");
+        db.exec("PRAGMA busy_timeout=0");
+        const sid = newSessionId();
+        await expect(store.append(event(sid))).rejects.toMatchObject({ errcode: 5 });
+        expect(peer.isTransaction).toBe(true);
+        peer.exec("ROLLBACK");
+        expect(await store.list(sid)).toEqual([]);
+      } else {
+        expect(() => new SqliteRuntimeStore({ db })).toThrow(/database is locked/);
+        expect(db.prepare("SELECT name FROM sqlite_schema").all()).toEqual([]);
+      }
+      expect(conflicts).toBe(1);
+      expect(db.isTransaction).toBe(false);
+    } finally {
+      peer.close();
+      db.close();
+    }
+  });
+
+  it("preserves a schema marker inserted by another opener after the empty check", async () => {
+    const file = join(await freshDir(), "runtime.db");
+    const peer = new DatabaseSync(file);
+    const db = new DatabaseSync(file);
+    try {
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql) => {
+        if (/INSERT INTO schema_migrations/i.test(sql)) {
+          peer.exec("INSERT INTO schema_migrations (version, applied_at) VALUES (1, 42)");
+        }
+        return prepare(sql);
+      };
+      new SqliteRuntimeStore({ db });
+      expect(db.prepare("SELECT * FROM schema_migrations").all()).toEqual([{ version: 1, applied_at: 42 }]);
+    } finally {
+      peer.close();
+      db.close();
+    }
+  });
+
   it("two connections interleaved on one file never collide on sequences", async () => {
     const dir = await freshDir();
     const sid = newSessionId();
