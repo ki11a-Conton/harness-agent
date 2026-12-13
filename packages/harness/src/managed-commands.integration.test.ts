@@ -199,7 +199,9 @@ async function create(
   };
 }
 it("default-off leaves the old tool list, prompt and blocking execution unchanged", async () => {
-  const f = await create(false);
+  // Exercise the real child, reads and verification within the same turn
+  // budget. The next case covers the persistent command journal separately.
+  const f = await create(false, "finish", { dataDir: undefined });
   try {
     expect(f.h.managedCommands).toBeUndefined();
     expect(f.h.registry.has("exec_start")).toBe(false);
@@ -216,6 +218,11 @@ it("default-off leaves the old tool list, prompt and blocking execution unchange
       }));
     }
     expect(result.status).toBe("completed");
+    // A blocking exec must deliver the child's final output before the model
+    // can issue its next call, even when managed commands are available in code.
+    expect(f.requests[1]?.messages.some(
+      (m) => m.role === "tool" && m.content.includes("CHECK_OK"),
+    )).toBe(true);
     expect(await readFile(join(f.cwd, "starts"), "utf8")).toBe("1");
   } finally {
     await f.close();
