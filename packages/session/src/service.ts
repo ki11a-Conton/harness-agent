@@ -133,7 +133,8 @@ export class SessionService {
       initialStatus: "failed",
     });
     await this.inheritFrozenState(parentId, session.id);
-    const copied: Message[] = [];
+    const replay: Message[] = [];
+    const branchIds = new Map<MessageId, MessageId>();
     for (const message of messages) {
       // These identities belong to the parent's exactly-once queue/ask/turn
       // lineage. The branch carries their text as history, never live work.
@@ -145,10 +146,19 @@ export class SessionService {
         id: newMessageId(),
         sessionId: session.id,
       };
+      if (message.contextCheckpoint !== undefined) {
+        // A full-history branch may reuse its handoff, but only when its
+        // covered row was copied earlier. Legacy forks can have stale IDs.
+        const throughMessageId = branchIds.get(message.contextCheckpoint.throughMessageId);
+        if (throughMessageId === undefined) continue;
+        copy.contextCheckpoint = { ...message.contextCheckpoint, throughMessageId };
+      } else {
+        branchIds.set(message.id, copy.id);
+        replay.push(copy); // A checkpoint is model context, never a historical reply.
+      }
       await this.store.appendMessage(copy);
-      copied.push(copy);
     }
-    await this.onForkHistory?.({ parentId, sessionId: session.id, messages: copied });
+    await this.onForkHistory?.({ parentId, sessionId: session.id, messages: replay });
     return this.activate(session);
   }
 

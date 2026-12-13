@@ -176,3 +176,34 @@ it("production automatically creates and reuses a durable model handoff instead 
     expect(started.payload.toolRouterFingerprint).toBeTruthy(); expect(started.payload.policyFingerprint).toBeTruthy();
   } finally { await harness.close(); }
 });
+
+it("a latest-history fork reuses the compacted context without publishing it as a reply", async () => {
+  const f = await setup(async function* () {
+    yield { type: "completed", result: { finishReason: "stop", text: "Earlier decision: use invoiceId. Next: validate the guard." }, timestamp: 0 };
+  });
+  try {
+    expect((await f.run()).status).toBe("completed");
+    const source = await f.harness.store.listMessages(f.session.id);
+    const checkpoint = source.find(row => row.contextCheckpoint?.source === "model")!;
+    const covered = source.findIndex(row => row.id === checkpoint.contextCheckpoint!.throughMessageId);
+    expect(covered).toBeGreaterThanOrEqual(0);
+    const child = await f.harness.sessionService.threadFork(f.session.id);
+    const copied = await f.harness.store.listMessages(child.id);
+    expect(copied.map(row => row.content)).toEqual(source.map(row => row.content));
+    expect(copied[covered]!.id).not.toBe(source[covered]!.id);
+    expect(copied.find(row => row.contextCheckpoint)?.contextCheckpoint?.throughMessageId).toBe(copied[covered]!.id);
+    const journal = await f.harness.events.list(child.id);
+    const history = journal.filter(event => event.type === "session.forked");
+    expect(history).toHaveLength(source.length - 1);
+    expect(JSON.stringify(history)).not.toContain("invoiceId");
+    expect(await f.harness.store.listTurns(child.id)).toEqual([]);
+    expect(f.requests).toHaveLength(2);
+    const actor = await f.harness.sessions.load(child.id);
+    const turn = await actor.createTurn({ sessionId: child.id, text: "Continue on this branch" });
+    expect((await actor.runTurn(turn.id)).status).toBe("completed");
+    expect(f.requests.filter(request => request.system?.includes("CONTEXT CHECKPOINT COMPACTION"))).toHaveLength(1);
+    expect(JSON.stringify(f.requests.at(-1)!.messages)).toContain("invoiceId");
+    expect(JSON.stringify(f.requests.at(-1)!.messages)).not.toContain("retain fact 0 in");
+    expect(await f.harness.store.listMessages(f.session.id)).toEqual(source);
+  } finally { await f.harness.close(); }
+});

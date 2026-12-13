@@ -168,3 +168,26 @@ it("forks at an earlier completed Web turn without copying or rerunning later wo
   expect(modelInput).not.toContain("Discard this later experiment");
   expect(await s.harness.store.listTurns(parent)).toHaveLength(2);
 });
+
+it("fork history carries the visible mention, not its model snapshot, even in replay frames", async () => {
+  const s = await setup(), source = await s.create(), target = await s.create();
+  await s.prompt(source, "Blueberry checklist");
+  await s.prompt(target, "Continue from " + sessionMention(source, "Project notes"));
+  const page = async (sessionId: SessionId) => {
+    const projection = await s.call("session/projections", { request: { sessionId } });
+    return s.call("session/page", { request: { address: { kind: "session", sessionId }, throughSeq: projection.asOfSeq } });
+  };
+  const atSeq = (await page(target)).records.find((record: any) => record.event.type === "turn/end").event.seq;
+  await s.prompt(target, "Later design", "later");
+  const { sessionId: branch } = await s.call("session/fork", { request: { sessionId: target, atSeq } });
+  const history = await page(branch);
+  expect(history.records.filter((record: any) => record.event.type === "harness/session.forked")).toMatchObject(
+    [1, 2].map(sourceSequence => ({ event: { data: { sourceSequence, payload: { parentSessionId: target, historical: true } } } })));
+  expect(JSON.stringify(history)).toContain("Continue from @Project notes");
+  expect(JSON.stringify(history)).not.toContain("Later design");
+  expect(JSON.stringify(history)).not.toContain("Blueberry checklist");
+  expect(s.requests).toHaveLength(3);
+  await s.prompt(branch, "Use those notes", "continue");
+  expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("Blueberry checklist");
+  expect((await page(branch)).records.slice(0, history.records.length)).toEqual(history.records);
+});

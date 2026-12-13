@@ -407,6 +407,14 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
         } else appendHarnessEvent(append, event);
         break;
       }
+      case "session.forked": {
+        for (const message of anchored) publishMessage(message, event);
+        // Keep the existing cursor and lineage, not a second raw copy of
+        // model-only reference snapshots or legacy checkpoint text.
+        const { historyMessage: _history, ...payload } = event.payload;
+        appendHarnessEvent(append, { ...event, payload });
+        break;
+      }
       case "turn.completed":
       case "turn.failed":
       case "turn.cancelled":
