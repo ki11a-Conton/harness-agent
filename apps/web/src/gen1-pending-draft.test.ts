@@ -53,6 +53,8 @@ async function browser(storage = new Map([
     },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     localStorage: { getItem: (key: string) => storage.get(key) ?? null,
+      get length() { return storage.size; }, key: (index: number) => [...storage.keys()][index] ?? null,
+      removeItem: (key: string) => storage.delete(key),
       setItem: (key: string, value: string) => storage.set(key, value) },
     AbortController, setInterval() {}, clearInterval() {}, setTimeout, clearTimeout,
     EventSource: class {
@@ -322,4 +324,93 @@ it("keeps an unknown receipt across reloads and gives intentional duplicate text
   expect(JSON.parse(reloaded.posts[0]!.body).requestId).not.toBe(JSON.parse(web.posts[0]!.body).requestId);
   reloaded.posts[0]!.reply(200); await retry;
   expect(reloaded.node("message-list").children.some(n => n.textContent.includes("未确认"))).toBe(true);
+});
+
+it("keeps another tab's interrupted send and newer draft when a stale tab sends in a different session", async () => {
+  const statuses = new Map<string, string>();
+  const first = await browser(undefined, statuses);
+  const second = await browser(first.storage, statuses);
+  await second.navigate(b);
+  const lost = first.send();
+  first.posts[0]!.abort();
+  await lost;
+  first.type("first tab draft");
+  const sent = second.send("second tab message");
+  second.posts[0]!.reply(200);
+  await sent;
+  const reloaded = await browser(first.storage, statuses);
+  await reloaded.navigate(a);
+  expect(reloaded.receiptQueries).toHaveLength(1);
+  expect(reloaded.receiptQueries[0]).toContain(JSON.parse(first.posts[0]!.body).requestId);
+  expect(reloaded.input.value).toBe("first tab draft");
+  expect(reloaded.node("message-list").children[0]?.textContent).toContain("未确认");
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("removes only the accepted ID when stale tabs send identical text to the same session", async () => {
+  const statuses = new Map<string, string>();
+  const first = await browser(undefined, statuses);
+  const second = await browser(first.storage, statuses);
+  const sent = first.send(), lost = second.send();
+  second.posts[0]!.abort();
+  await lost;
+  first.posts[0]!.reply(200);
+  await sent;
+  const reloaded = await browser(first.storage, statuses);
+  expect(reloaded.receiptQueries).toHaveLength(1);
+  expect(reloaded.receiptQueries[0]).toContain(JSON.parse(second.posts[0]!.body).requestId);
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("never resurrects a dismissed receipt from a stale tab's later write", async () => {
+  const statuses = new Map<string, string>();
+  const first = await browser(undefined, statuses);
+  const lost = first.send();
+  first.posts[0]!.abort();
+  await lost;
+  const second = await browser(first.storage, statuses);
+  const notice = first.node("message-list").children[0]!;
+  notice.children.find((node) => node.textContent === "忽略")!.listeners.get("click")!();
+  const next = second.send("another message");
+  second.posts[0]!.reply(200);
+  await next;
+  const reloaded = await browser(first.storage, statuses);
+  expect(reloaded.receiptQueries).toHaveLength(0);
+  expect(reloaded.node("message-list").children).toHaveLength(0);
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("retains the first uncertainty after a retry with identical text is rejected on a client without request IDs", async () => {
+  const web = await browser();
+  const lost = web.send();
+  web.posts[0]!.abort();
+  await lost;
+  const retry = web.send();
+  web.posts[1]!.reply(400);
+  await retry;
+  web.type("");
+  const reloaded = await browser(web.storage);
+  expect(reloaded.input.value).toBe("");
+  expect(reloaded.node("message-list").children[0]?.textContent).toContain("未确认");
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("can confirm one pre-upgrade grouped receipt without losing a matching prompt or another session", async () => {
+  const statuses = new Map<string, string>();
+  const one = Date.now() + "." + randomUUID(), two = Date.now() + "." + randomUUID();
+  const first = await browser(undefined, statuses);
+  first.storage.set("harness.web.unconfirmed", JSON.stringify({
+    [a]: [{ text: prompt, requestId: one }, { text: prompt, requestId: two }],
+    [b]: [{ text: "pre-upgrade text", copyOnly: true }],
+  }));
+  statuses.set(one, "accepted");
+  const afterUpgrade = await browser(first.storage, statuses);
+  await expect.poll(() => afterUpgrade.node("message-list").children.length).toBe(1);
+  const reloaded = await browser(first.storage, statuses);
+  expect(reloaded.receiptQueries).toHaveLength(1);
+  expect(reloaded.receiptQueries[0]).toContain(two);
+  await reloaded.navigate(b);
+  expect(reloaded.input.value).toBe("bravo draft");
+  expect(reloaded.node("message-list").children[0]?.children.some(node => node.textContent === "pre-upgrade text")).toBe(true);
+  expect(reloaded.posts).toHaveLength(0);
 });

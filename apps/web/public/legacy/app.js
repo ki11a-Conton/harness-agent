@@ -5,6 +5,7 @@ const LS_ACTIVE = "harness.web.activeFrom";
 const LS_TITLES = "harness.web.titles";
 const LS_DRAFTS = "harness.web.drafts";
 const LS_UNCONFIRMED = "harness.web.unconfirmed";
+const LS_SEND_PREFIX = LS_UNCONFIRMED + ":";
 const LS_THEME = "harness.web.theme";
 const LS_SIDEBAR = "harness.web.sidebarCollapsed";
 const FROM_RE = /^[A-Za-z0-9-]{8,64}$/;
@@ -14,8 +15,7 @@ const state = {
   froms: loadFroms(),
   titles: loadRecord(LS_TITLES),
   drafts: loadRecord(LS_DRAFTS),
-  unconfirmed: loadRecord(LS_UNCONFIRMED, (items) =>
-    Array.isArray(items) && items.every((item) => typeof item?.text === "string")),
+  unconfirmed: loadUnconfirmed(),
   pendingPosts: new Map(),
   activeFrom: null,
   view: null,
@@ -75,7 +75,55 @@ function saveDraft(from, text) {
   if (!from) return;
   if (text) state.drafts.set(from, text);
   else state.drafts.delete(from);
-  saveRecord(LS_DRAFTS, state.drafts);
+  // Update this conversation only. Another tab may have edited other drafts.
+  const drafts = loadRecord(LS_DRAFTS);
+  if (text) drafts.set(from, text);
+  else drafts.delete(from);
+  storageSet(LS_DRAFTS, JSON.stringify(Object.fromEntries(drafts)));
+}
+function groupedUnconfirmed() {
+  return loadRecord(LS_UNCONFIRMED, (items) =>
+    Array.isArray(items) && items.every((item) => typeof item?.text === "string"));
+}
+// A tab's snapshot can be stale before a POST even starts. Give each
+// receipt its own key so two tabs can settle independent sends in any order.
+function loadUnconfirmed() {
+  const records = groupedUnconfirmed();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(LS_SEND_PREFIX)) continue;
+      const [from, id, extra] = key.slice(LS_SEND_PREFIX.length).split(":");
+      if (!FROM_RE.test(from) || !id || extra !== undefined) continue;
+      let item;
+      try { item = JSON.parse(storageGet(key)); } catch { continue; }
+      if (typeof item?.text !== "string" || (item.requestId ?? item.localId) !== id) continue;
+      if (!records.has(from)) records.set(from, []);
+      records.get(from).push(item);
+    }
+  } catch { /* Storage may be disabled. */ }
+  return records;
+}
+function persistUnconfirmed(from, item, action) {
+  const key = LS_SEND_PREFIX + from + ":" + (item.requestId ?? item.localId);
+  if (action === "add" || storageGet(key) !== null) {
+    if (action === "remove") {
+      try { localStorage.removeItem(key); } catch { /* Storage may be disabled. */ }
+    } else storageSet(key, JSON.stringify(item));
+    return;
+  }
+  // Older entries use the grouped format; update only the matching row.
+  // Never recreate a receipt another tab has already dismissed or confirmed.
+  const records = groupedUnconfirmed();
+  const items = records.get(from) ?? [];
+  const index = items.findIndex(entry => entry.requestId === item.requestId && entry.localId === item.localId &&
+    entry.text === item.text && !!entry.rejected === !!item.rejected);
+  if (index < 0) return;
+  if (action === "remove") items.splice(index, 1);
+  else items[index] = item;
+  if (items.length) records.set(from, items);
+  else records.delete(from);
+  storageSet(LS_UNCONFIRMED, JSON.stringify(Object.fromEntries(records)));
 }
 // Keep the original composition separate: the user can type a new draft
 // before the POST settles. A navigation abort does not prove non-delivery.
@@ -83,7 +131,7 @@ function forgetUnconfirmed(from, item) {
   const remaining = (state.unconfirmed.get(from) ?? []).filter((entry) => entry !== item);
   if (remaining.length) state.unconfirmed.set(from, remaining);
   else state.unconfirmed.delete(from);
-  saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+  persistUnconfirmed(from, item, "remove");
 }
 function hasReceipt(item) {
   return !item.rejected && typeof item.requestId === "string" && RECEIPT_ID_RE.test(item.requestId);
@@ -137,9 +185,9 @@ function recoverUnconfirmed(from) {
     } else {
       // Restoring text is not confirmation of delivery. Keep the warning
       // until dismissed, but never refill a draft the user later clears.
-      if (!item.copyOnly) {
+      if (!lookup && !item.copyOnly) {
         item.copyOnly = true;
-        saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+        persistUnconfirmed(from, item, "update");
       }
       view.recoveryNotices.set(item, notice);
       const dismiss = el("button", "copy-button", "忽略");
@@ -197,7 +245,7 @@ async function switchSession(from) {
   state.bootstrapController = null;
   $("new-session-btn").disabled = false;
   if (state.view) {
-    saveDraft(state.view.from, $("input").value);
+    if ($("input").value !== (state.drafts.get(state.view.from) ?? "")) saveDraft(state.view.from, $("input").value);
     state.view.es?.close();
     state.view.controller.abort();
     clearInterval(state.view.approvalTimer);
@@ -699,12 +747,14 @@ async function sendMessage() {
   if (!view || !isCurrent(view) || !text || view.historyLoading || state.pendingPosts.has(view.from)) return;
   const requestId = newSendId();
   const token = { text: draft, requestId };
+  // Local identity only: no receipt checks or ID sent on older clients.
+  if (!requestId) token.localId = Date.now().toString(36) + "." + Math.random().toString(36).slice(2);
   state.pendingPosts.set(view.from, token);
   const row = appendUserBubble(text, undefined, view);
   const optimistic = { row, text };
   view.optimisticUsers.push(optimistic);
   state.unconfirmed.set(view.from, [...(state.unconfirmed.get(view.from) ?? []), token]);
-  saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+  persistUnconfirmed(view.from, token, "add");
   input.value = "";
   saveDraft(view.from, "");
   resizeInput();
@@ -718,7 +768,7 @@ async function sendMessage() {
     // A timeout, lost response or server error may follow admission.
     token.rejected = res.status >= 400 && res.status < 500 && res.status !== 408;
     if (!isCurrent(view)) {
-      if (token.rejected) saveRecord(LS_UNCONFIRMED, state.unconfirmed);
+      if (token.rejected) persistUnconfirmed(view.from, token, "update");
       return;
     }
     const useRecoveryNotice = !token.rejected || !!input.value;
