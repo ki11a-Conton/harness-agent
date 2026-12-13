@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -60,6 +60,44 @@ it("runs two chat turns on one actual runtime session and resumes that same id a
     expect(await second.store.listTurns(id!)).toHaveLength(3);
     expect(JSON.stringify(requests[0])).toContain("first task");
     expect(JSON.stringify(requests[0])).toContain("second reply");
+  } finally { await second.close?.(); }
+});
+
+it("shows a prior turn's writes after restart without admitting a prompt or touching the workspace", async () => {
+  const cwd = await root(), dataDir = await root();
+  await writeFile(join(cwd, "pre-existing.txt"), "Local note\n");
+  const first = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider: stableProvider(new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("write_file", { path: "answer.txt", content: "Proof\n" }),
+    ScriptedModelProvider.text("Done"),
+  ]), []) });
+  let id: Session["id"];
+  try {
+    first.chatHost = scriptedHost(["Write the proof to answer.txt", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(0);
+    expect(await readFile(join(cwd, "answer.txt"), "utf8")).toBe("Proof\n");
+    id = (await first.store.listSessions())[0]!.id;
+  } finally { await first.close?.(); }
+
+  const requests: ModelRequest[] = [];
+  const second = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1",
+    provider: stableProvider(new ScriptedModelProvider([]), requests) });
+  try {
+    // A historical receipt is not a fresh working-tree diff.
+    await writeFile(join(cwd, "answer.txt"), "A later local edit\n");
+    const host = scriptedHost(["/changes", "/changes extra", "/new", "/changes", "/quit"]);
+    second.chatHost = host;
+    const result = await runCommand(["chat", cwd, "--resume", id!], second);
+    expect(result.exitCode, result.lines.join("\n") + "\n" + host.output.join("\n")).toBe(0);
+    const firstTurn = (await second.store.listTurns(id!))[0]!;
+    expect(host.output).toContain(`changes: ${firstTurn.id} (completed)`);
+    expect(host.output).toContain('  "answer.txt"');
+    expect(host.output).toContain("recorded file writes: 1");
+    expect(host.output).toContain("usage: /changes");
+    expect(host.output).toContain("changes: no settled turn in this session");
+    expect(host.output.join("\n")).not.toContain("pre-existing.txt");
+    expect(await readFile(join(cwd, "answer.txt"), "utf8")).toBe("A later local edit\n");
+    expect(requests).toHaveLength(0);
+    expect(await second.store.listTurns(id!)).toHaveLength(1);
   } finally { await second.close?.(); }
 });
 

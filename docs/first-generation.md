@@ -37,6 +37,8 @@ node /path/to/harness-agent-1.9.0/agent.mjs chat . --verify "npm test"
 node /path/to/harness-agent-1.9.0/agent.mjs chat /path/to/project --resume session_ID --verify "npm test"
 ```
 
+`/changes` 回看当前会话最近一个已结算回合的本地回执，重启后也可用。它只列出日志中成功的 `write_file` / `edit_file` 以及已记录的验证结论，不扫描文件、不运行工具、不请求模型。这不是 Git diff，不包含 shell、其他进程或个人另外做的改动。交互上参考 [Aider 的 /diff](https://aider.chat/docs/usage/commands.html) 和 [OpenCode 的本轮审阅范围](https://opencode.ai/docs/cli/config)。
+
 查看 chat 默认目录中的已保存会话时，为通用 `sessions` 命令指定相同目录：
 
 ```sh

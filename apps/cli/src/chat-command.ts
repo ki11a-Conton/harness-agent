@@ -3,6 +3,7 @@ import type { Session } from "@ar/contracts";
 import type { AgentSummary } from "@ar/gateway";
 import { runSessionTurn, type CommandDeps, type CommandResult } from "./commands.js";
 import { chatResumeLines } from "./chat-resume.js";
+import { chatChanges } from "./chat-changes.js";
 
 export interface ChatArguments { cwd: string; resume?: string; verificationCommand?: string }
 
@@ -81,11 +82,19 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
       if (text === undefined || text.trim() === "/quit" || text.trim() === "/exit") break;
       if (!text.trim()) continue;
       if (text.trim() === "/help") {
-        host.write("/help  /status  /new  /quit; approvals require exactly allow or deny for one tool call.");
+        host.write("/help  /status  /changes  /new  /quit; approvals require exactly allow or deny for one tool call.");
         continue;
       }
       if (text.trim() === "/status") {
         host.write(`session: ${session.id}\nproject: ${session.cwd}\nmodel: ${session.model.providerId}/${session.model.modelId}`);
+        continue;
+      }
+      if (/^\/changes(?:\s|$)/u.test(text.trim())) {
+        if (text.trim() !== "/changes") host.write("usage: /changes");
+        else {
+          try { for (const line of await chatChanges(session, deps)) host.write(line); }
+          catch { host.write("changes unavailable: could not read the session journal"); }
+        }
         continue;
       }
       if (text.trim() === "/new") {
