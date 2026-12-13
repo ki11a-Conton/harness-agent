@@ -41,6 +41,37 @@ function displayTextOf(details: SessionMetadata, content: string): string | unde
   return details.displayTexts?.[createHash("sha256").update(content).digest("hex")];
 }
 
+/** indexOf returns UTF-16 units in the lowercased string. Keep whole-string
+ * casing (e.g. Greek final sigma), aligning each base and its combining marks
+ * only when locale casing has added or removed marks. */
+function originalSearchOffset(text: string, lower: string, index: number): number {
+  if (lower.length === text.length) return index;
+  const groups = /\P{M}\p{M}*|\p{M}+/gu;
+  const originals = text.matchAll(groups);
+  for (const group of lower.matchAll(groups)) {
+    const original = originals.next().value!;
+    const within = index - group.index;
+    if (within >= group[0].length) continue;
+    const added = group[0].length - original[0].length;
+    // Inserted marks belong to their base (İ → i + dot).
+    if (added >= 0) return original.index + Math.max(0, within - added);
+    // Turkish/Azeri casing can remove a dot after I, even across other marks.
+    const dot = original[0].indexOf("\u0307");
+    return original.index + within + (dot >= 0 && within >= dot ? 1 : 0);
+  }
+  return text.length;
+}
+
+function searchSnippet(text: string, lower: string, index: number): string {
+  let start = originalSearchOffset(text, lower, index);
+  // Move by whole code points without materializing the entire message as an array.
+  if (start > 0 && text.codePointAt(start - 1)! > 0xffff) start--;
+  for (let n = 0; n < 80 && start > 0; n++) start -= start >= 2 && text.codePointAt(start - 2)! > 0xffff ? 2 : 1;
+  let end = start;
+  for (let n = 0; n < 240 && end < text.length; n++) end += text.codePointAt(end)! > 0xffff ? 2 : 1;
+  return text.slice(start, end);
+}
+
 /** Full official session wire boundary over the actual single-owner Harness actor. */
 export function createSessionService(host: SessionHost) {
   const metadata = createSessionMetadataStore(host.dataDir);
@@ -377,7 +408,8 @@ export function createSessionService(host: SessionHost) {
           for (const message of messages) {
             if (message.role === "system" || message.contextCheckpoint !== undefined) continue;
             let text = message.content;
-            let index = text.toLocaleLowerCase().indexOf(query);
+            let lower = text.toLocaleLowerCase();
+            let index = lower.indexOf(query);
             if (index < 0) continue;
             // References append model-only context to the visible prompt. Only
             // candidate hits need the same display mapping used by session/page.
@@ -386,12 +418,12 @@ export function createSessionService(host: SessionHost) {
               const displayed = displayTextOf(details, text);
               if (displayed !== undefined) {
                 text = displayed;
-                index = text.toLocaleLowerCase().indexOf(query);
+                lower = text.toLocaleLowerCase();
+                index = lower.indexOf(query);
                 if (index < 0) continue;
               }
             }
-            const points = Array.from(text); const prefix = Array.from(text.slice(0, index)).length;
-            items.push({ sessionId: row.id, snippet: points.slice(Math.max(0, prefix - 80), Math.max(0, prefix - 80) + 240).join("") });
+            items.push({ sessionId: row.id, snippet: searchSnippet(text, lower, index) });
             if (items.length > 20) return { items: items.slice(0, 20), hasMore: true };
             break;
           }

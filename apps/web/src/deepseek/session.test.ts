@@ -97,6 +97,19 @@ it("rename and body search are durable across independent browser services", asy
   expect((await stack.harness.events.list(stack.id)).some(event => event.type === "tool.completed" && event.payload.tool === "web_session_metadata")).toBe(true);
 });
 
+it.each([
+  { name: "expanded dotted I", lead: "İ".repeat(400) + " ", hit: "BlueberryChecklist", query: "blueberrychecklist" },
+  { name: "contextual final sigma and combining marks", lead: "I\u0323\u0307J\u0301".repeat(160) + "🧭".repeat(80), hit: "ΟΣ", query: "ος" },
+  { name: "match inside a lowercase expansion", lead: "🧭".repeat(100), hit: "İBerry", query: "İ".toLocaleLowerCase().slice(-1) + "berry" },
+])("content search clips original code points around $name", async ({ lead, hit, query }) => {
+  const stack = await setup();
+  const text = lead + hit + "🫐".repeat(500);
+  await stack.call("session/prompt", { ...send(stack.id), content: [{ type: "text", text }] });
+  await eventually(() => stack.harness.store.listTurns(stack.id), turns => turns[0]?.status === "completed");
+  const snippet = Array.from(lead).slice(-80).join("") + hit + "🫐".repeat(160 - Array.from(hit).length);
+  expect(await stack.call("session/search", { query })).toEqual({ items: [{ sessionId: stack.id, snippet }], hasMore: false });
+});
+
 it("official follow openings use format 4 and follow live tokens with dense revisions; both tabs cancel independently", async () => {
   let release!: () => void;
   const released = new Promise<void>(done => { release = done; });
