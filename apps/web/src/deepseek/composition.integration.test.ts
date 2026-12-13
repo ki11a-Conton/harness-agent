@@ -80,6 +80,36 @@ async function runUntilApproval(owner: Harness, actor: Awaited<ReturnType<Harnes
   return { running };
 }
 
+it("the production workspace owner carries the earlier fork boundary into its native session", async () => {
+  let calls = 0;
+  const provider: ModelProvider = { id: "workspace-fork", listModels: async () => [{ id: "scripted-model" }],
+    createClient: () => ({ async *generate() { calls++; yield* ScriptedModelProvider.text("Real composition answer"); } }),
+  };
+  const stack = await fixture(provider);
+  const service = stack.composition.sessions;
+  const workspace = await stack.composition.workspace.call("workspace/create", { request: { path: stack.secondary } }, signal()) as { workspace: { workspaceId: string } };
+  const parent = await stack.createSession(workspace.workspace.workspaceId);
+  const harness = stack.composition.harness;
+  const actor = await harness.sessions.load(parent);
+  const send = async (text: string) => {
+    const turn = await actor.createTurn({ sessionId: parent, text });
+    expect((await actor.runTurn(turn.id)).status).toBe("completed");
+  };
+  await send("The initial secondary-workspace conversation");
+  const { asOfSeq } = await service.call("session/projections", { request: { sessionId: parent } }, signal()) as { asOfSeq: number };
+  const page = await service.call("session/page", { request: { address: { kind: "session", sessionId: parent }, throughSeq: asOfSeq } }, signal()) as { records: Array<{ event: { seq: number; type: string } }> };
+  const atSeq = page.records.find(record => record.event.type === "turn/end")!.event.seq;
+  await send("A later decision not part of the branch");
+  const { sessionId } = await service.call("session/fork", { request: { sessionId: parent, atSeq } }, signal()) as { sessionId: SessionId };
+  expect(await stack.composition.owners.ownerOf(sessionId)).toBe(await stack.composition.owners.ownerOf(parent));
+  expect(await harness.store.getSession(sessionId)).toMatchObject({ parentId: parent, cwd: stack.secondary });
+  expect((await harness.store.listMessages(sessionId)).map(message => message.content))
+    .toEqual(["The initial secondary-workspace conversation", "Real composition answer"]);
+  expect(await harness.store.listTurns(sessionId)).toHaveLength(0);
+  expect(await harness.store.listTurns(parent)).toHaveLength(2);
+  expect(calls).toBe(2);
+});
+
 it("actual composed event generations survive private host identities and emit only visible sessions", async () => {
   const stack = await fixture(); const id = await stack.createSession(); const controller = new AbortController();
   const stream = stack.composition.sessions.stream("$events", {}, controller.signal)[Symbol.asyncIterator]();

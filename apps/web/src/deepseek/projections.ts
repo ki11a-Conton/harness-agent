@@ -1,6 +1,6 @@
 import { modelUsageForBrowser as usageOf } from "./browser-usage.js";
 import { EVENT_ABI_VERSION, toolNameOf } from "@ar/contracts";
-import type { AgentEvent, Message, Session } from "@ar/contracts";
+import type { AgentEvent, Message, MessageId, Session, TurnId } from "@ar/contracts";
 import { createActivityProjection } from "./activity-projections.js";
 
 /** Browser DTOs follow dsh-api-session-controller@0.2.1-alpha.1/types,
@@ -95,6 +95,8 @@ export interface PageProjection {
   readonly framesBySourceSequence: ReadonlyMap<number, readonly SessionFollowFrame[]>;
   /** Allows a fork cursor to resolve back to the owning Harness event. */
   readonly sourceSequenceBySeq: readonly number[];
+  /** Internal only: browser sequence to a confirmed, gap-free message prefix. */
+  readonly forkBoundaries: ReadonlyMap<number, { turnId: TurnId; messageId: MessageId }>;
   readonly projections: SessionProjectionBaseline;
 }
 export interface SessionProjectionInput {
@@ -173,6 +175,9 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
   let title: string | null = input.title ?? null;
   let frameBatch: SessionFollowFrame[] = [];
   let sourceSequence = -1;
+  const forkBoundaries = new Map<number, { turnId: TurnId; messageId: MessageId }>();
+  let anchoredCount = 0;
+  let lastAnchoredIndex = -1;
 
   function append(type: string, time: number, data: JsonValue, surface = false, ignorable = false): SessionWireEvent {
     const event: SessionWireEvent = {
@@ -300,6 +305,11 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
     if (plan.barriers.has(event.sequence)) break;
     sourceSequence = event.sequence;
     frameBatch = [];
+    const indices = plan.at.get(event.sequence) ?? [];
+    for (const index of indices) {
+      anchoredCount++;
+      lastAnchoredIndex = Math.max(lastAnchoredIndex, index);
+    }
     if (event.type === "human.message" && event.payload.hostOnly === true && event.payload.kind === "web_model_selection") {
       const value = event.payload.selection;
       if (!value || typeof value !== "object" || Array.isArray(value)
@@ -327,7 +337,7 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
     const turnKey = event.turnId ?? stringOf(event.payload.turnId);
     if (turnKey !== undefined && !turnNumbers.has(turnKey)) turnNumbers.set(turnKey, turnNumbers.size + 1);
     const turn = turnKey === undefined ? currentTurn : turnNumbers.get(turnKey)!;
-    const anchored = (plan.at.get(event.sequence) ?? []).map(index => messages[index]!);
+    const anchored = indices.map(index => messages[index]!);
     switch (event.type) {
       case "turn.started": {
         if (active !== undefined) finishAttempt(event.timestamp, { kind: "aborted", failure: { code: "INTERRUPTED", message: "The preceding model attempt ended without a completion record." } });
@@ -405,10 +415,16 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
           ? { kind: "aborted", failure: { code: "USER_CANCELLED", message: "The turn was cancelled." } }
           : { kind: "error", failure: failureOf(event.payload.error) });
         closeStep(event.timestamp);
-        append("turn/end", event.timestamp, { turn, reason: event.type === "turn.cancelled"
+        const end = append("turn/end", event.timestamp, { turn, reason: event.type === "turn.cancelled"
           ? { kind: "aborted", reason: { kind: "user" } }
           : event.type === "turn.failed" ? { kind: "error", error: failureOf(event.payload.error) }
             : (event.payload.terminationReason === "max_tokens" || event.payload.terminationReason === "context_limit" && outputLimitedTurns.has(event.turnId)) ? { kind: "max-tokens" } : { kind: "completed" } });
+        const last = messages[lastAnchoredIndex];
+        // Anchors are unique. Do not copy unsettled rows from gaps in history.
+        if (event.type === "turn.completed" && event.turnId !== undefined
+          && last?.turnId === event.turnId && anchoredCount === lastAnchoredIndex + 1) {
+          forkBoundaries.set(end.seq, { turnId: event.turnId, messageId: last.id });
+        }
         openTurnStartSeq = null;
         break;
       default: {
@@ -443,7 +459,7 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
   return {
     header: { version: 4, id: session.id, createdAt: session.createdAt, cwd: session.cwd,
       isSeeded: session.parentId !== undefined, ...(session.parentId === undefined ? {} : { parentSession: session.parentId }) },
-    records, cursor, sourceCursor, framesBySourceSequence, sourceSequenceBySeq,
+    records, cursor, sourceCursor, framesBySourceSequence, sourceSequenceBySeq, forkBoundaries,
     assistantStream: { revision, ...(active === undefined ? {} : { activeAttempt: {
       attemptId: active.attemptId, startedAfterSeq: active.startedAfterSeq, turn: active.turn, step: active.step,
       nextIndex: active.nextIndex, stream: active.stream,

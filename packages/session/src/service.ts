@@ -1,4 +1,4 @@
-import type { AgentId, Message, ModelRef, Session, SessionId, SessionStore } from "@ar/contracts";
+import type { AgentId, Message, MessageId, ModelRef, Session, SessionId, SessionStore, TurnId } from "@ar/contracts";
 import { AgentError, assertWireProtocol, errorInfo, EFFECTIVE_AGENT_SNAPSHOT_KEY, RUNTIME_POLICY_SNAPSHOT_KEY, newMessageId, newSessionId } from "@ar/contracts";
 import { SessionStoreError } from "./session-store.js";
 
@@ -104,16 +104,26 @@ export class SessionService {
    *  a new active session with the parent's agent/model/cwd AND a copy of the
    *  parent's message history (fresh message ids, branch sessionId). Turn
    *  records are NOT copied — the branch continues with its own turns. */
-  async threadFork(parentId: SessionId): Promise<Session> {
+  async threadFork(parentId: SessionId, boundary?: { turnId: TurnId; messageId: MessageId }): Promise<Session> {
     const parent = await this.resume(parentId);
     this.assertForkable(parent);
     await this.assertSettled(parentId);
-    const messages = await this.store.listMessages(parentId);
+    let messages = await this.store.listMessages(parentId);
     // A new parent turn can be admitted after the first check. Check again
     // after taking the immutable view, and reject an ABA snapshot captured
     // mid-tool-round even if that turn has since finished. A turn admitted
     // after these checks cannot alter the already captured branch history.
     await this.assertSettled(parentId);
+    if (boundary !== undefined) {
+      const turn = await this.store.getTurn(boundary.turnId);
+      const last = messages.findLastIndex(message => message.turnId === boundary.turnId);
+      if (turn?.sessionId !== parentId || turn.status !== "completed" || messages[last]?.id !== boundary.messageId) {
+        throw new AgentError(errorInfo("INTERNAL_ERROR", "The requested fork no longer identifies a complete turn in the source session"));
+      }
+      // The stored transcript is authoritative. A derived compaction
+      // checkpoint contains source message IDs, not the new branch IDs.
+      messages = messages.slice(0, last + 1).filter(message => message.contextCheckpoint === undefined);
+    }
     assertWireProtocol(messages, `fork snapshot of ${parentId}`);
     const session = await this.create({
       agentId: parent.agentId,

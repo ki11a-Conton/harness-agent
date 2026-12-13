@@ -8,6 +8,7 @@ import type {
   ApprovalStore,
   ErrorCode,
   EventStore,
+  MessageId,
   SessionId,
   Skill,
   ToolSpec,
@@ -219,8 +220,12 @@ export function createRuntimeRpc(
       if (params.agentId !== undefined || params.agentName !== undefined || params.cwd !== undefined) {
         throw new AgentError(errorInfo("CONFIG_DRIFT_REJECTED", "fork inherits the source agent and cwd; overrides require a new session"));
       }
+      const boundary = params.throughTurnId === undefined && params.throughMessageId === undefined ? undefined : {
+        turnId: requireParam("throughTurnId", params.throughTurnId) as TurnId,
+        messageId: requireParam("throughMessageId", params.throughMessageId) as MessageId,
+      };
       await deps.sessions.load(id);
-      return deps.sessionService.threadFork(id);
+      return deps.sessionService.threadFork(id, boundary);
     })
     .register("session.list", async () => deps.sessionService.list())
     .register("session.loaded.list", async () => deps.sessions.listLoaded())

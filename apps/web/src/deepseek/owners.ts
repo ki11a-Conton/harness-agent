@@ -778,7 +778,12 @@ export async function createOwnerManager(base: Harness, hooks: OwnerHooks): Prom
   const sessionService = proxy(base.sessionService, {
     resume: async (id: SessionId) => outwardSession(await (await ownerOf(id)).sessionService.resume(nativeSessionId(id))),
     list: async (opts?: Parameters<SessionStore["listSessions"]>[0]) => store.listSessions(opts),
-    threadFork: async (id: SessionId) => { const owner = await ownerOf(id); const fork = await owner.sessionService.threadFork(nativeSessionId(id)); sessionOwners.set(fork.id, owner); return outwardSession(fork); },
+    threadFork: async (id: SessionId, boundary?: Parameters<Harness["sessionService"]["threadFork"]>[1]) => {
+      const owner = await ownerOf(id);
+      const fork = await owner.sessionService.threadFork(nativeSessionId(id), boundary);
+      sessionOwners.set(fork.id, owner);
+      return outwardSession(fork);
+    },
     fork: async (id: SessionId) => { const owner = await ownerOf(id); const fork = await owner.sessionService.fork(nativeSessionId(id)); sessionOwners.set(fork.id, owner); return outwardSession(fork); },
     spawnChild: async (id: SessionId) => { const owner = await ownerOf(id); const child = await owner.sessionService.spawnChild(nativeSessionId(id)); sessionOwners.set(child.id, owner); return outwardSession(child); },
     cancelSession: async (id: SessionId) => outwardSession(await (await ownerOf(id)).sessionService.cancelSession(nativeSessionId(id))),

@@ -15,6 +15,10 @@
 - 开发运行：`pnpm install --frozen-lockfile`、`pnpm typecheck`，在项目目录设置 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`、独立的 `HARNESS_DATA_DIR` 后运行 `node <repo>/apps/web/dist/main.js`，默认 `http://127.0.0.1:8787`。没有模型 key 的 stub 启动不证明 coding 质量。
 - 原 [146 项审查](web-deepseek-parity-matrix.json)保留为 d245102 旧 UI 基线。[当前矩阵](web-deepseek-delivery-matrix.json)逐 stable id 区分已验收、组件已装配但控件待验收、backend 已测、阻断和可选；不根据文件存在计算功能完成率。
 
+### 从已完成回合开分支
+
+新版 Web 可使用已完成回合下方的分支按钮。新会话只继承到所选回合为止的对话，原会话和后续消息不变。它沿用源会话的工作区，不回滚文件或 Git，不重放工具，不复制待执行任务；直到用户主动发送消息才继续运行。请先等源会话当前任务结算；未完成或无法确认完整历史的节点不能作为分支点。设计参考 [Pi 的会话分支](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md)，这里未引入会话树或工作区快照。
+
 ## 这轮发现并修复的缺陷
 
 | 问题 | 修复与验收 |

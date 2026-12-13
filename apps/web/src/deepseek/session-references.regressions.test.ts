@@ -134,3 +134,37 @@ it("a cancelled candidate query and snapshot stop before metadata or source proc
   await expect(references.candidates({ agentId: id, query: "" }, signal)).rejects.toThrow("User stopped");
   await expect(references.prepare(id, [{ text: sessionMention("session_other", "other"), references: true }], signal)).rejects.toThrow("User stopped");
 });
+
+it("forks at an earlier completed Web turn without copying or rerunning later work", async () => {
+  const s = await setup(), parent = await s.create();
+  const page = async (sessionId: SessionId) => {
+    const projection = await s.call("session/projections", { request: { sessionId } });
+    return s.call("session/page", { request: { address: { kind: "session", sessionId }, throughSeq: projection.asOfSeq } });
+  };
+  await s.prompt(parent, "Keep the original motor control design", "first");
+  const first = (await page(parent)).records.find((record: any) => record.event.type === "turn/end").event.seq;
+  await s.prompt(parent, "Discard this later experiment from the new branch", "second");
+  const before = await s.harness.store.listMessages(parent);
+  const inFlight = (await page(parent)).records.find((record: any) => record.event.type === "turn/start").event.seq;
+  for (const atSeq of [inFlight, first + 0.5, -1, 1_000_000]) {
+    await expect(s.call("session/fork", { request: { sessionId: parent, atSeq } })).rejects.toMatchObject({ code: "session/fork-unavailable" });
+  }
+  expect(await s.harness.store.listSessions({ parentId: parent })).toHaveLength(0);
+  const { sessionId: branch } = await s.call("session/fork", { request: { sessionId: parent, atSeq: first } });
+  const copied = await s.harness.store.listMessages(branch);
+  expect(copied.map(m => m.content)).toEqual(["Keep the original motor control design", "A real prior assistant answer"]);
+  expect(copied.every(m => m.sessionId === branch && m.turnId === undefined && m.promptId === undefined)).toBe(true);
+  expect(copied.some(m => before.some(source => source.id === m.id))).toBe(false);
+  expect(await s.harness.store.listTurns(branch)).toHaveLength(0);
+  expect(await s.harness.inbox.listAll(branch)).toHaveLength(0);
+  expect(await s.harness.store.listMessages(parent)).toEqual(before);
+  expect(s.requests).toHaveLength(2);
+  expect(JSON.stringify(await page(branch))).not.toContain("Discard this later experiment");
+  const { sessionId: latest } = await s.call("session/fork", { request: { sessionId: parent } });
+  expect((await s.harness.store.listMessages(latest)).map(m => m.content)).toEqual(before.map(m => m.content));
+  await s.prompt(branch, "Explore another choice", "branch");
+  const modelInput = JSON.stringify(s.requests[2]!.messages);
+  expect(modelInput).toContain("Keep the original motor control design");
+  expect(modelInput).not.toContain("Discard this later experiment");
+  expect(await s.harness.store.listTurns(parent)).toHaveLength(2);
+});

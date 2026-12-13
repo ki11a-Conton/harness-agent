@@ -7,7 +7,7 @@ import type { Harness } from "@ar/harness";
 import type { RpcMethodRegistry } from "@ar/gateway";
 import { createEventsService, fail, keys, object, pause, string } from "./events.js";
 import { createSessionMetadataStore, type SessionMetadata, type SessionMetadataStore } from "./metadata.js";
-import { pageSessionHistory, projectSessionHistory } from "./projections.js";
+import { pageSessionHistory, projectSessionHistory, type PageProjection } from "./projections.js";
 import { codingStatusOf } from "./coding-status.js";
 import { createFeedbackService, type FeedbackAction } from "./feedback.js";
 import { createSessionReferences } from "./session-references.js";
@@ -488,13 +488,26 @@ export function createSessionService(host: SessionHost) {
       if (endpoint === "session/fork") {
         keys(request, ["sessionId"], ["atSeq"]); const owner = await session(request.sessionId);
         return serial(owner.id, async () => {
+          let boundary: ReturnType<PageProjection["forkBoundaries"]["get"]>;
           if (request.atSeq !== undefined) {
-            const projection = await projectUnlocked(owner.id, signal);
-            if (request.atSeq !== projection.cursor) fail("session/fork-unavailable", "This runtime currently forks only the latest settled history; exact earlier cuts require the prefix-fork owner");
+            if (typeof request.atSeq !== "number" || !Number.isSafeInteger(request.atSeq) || request.atSeq < 0 || Object.is(request.atSeq, -0)) {
+              fail("session/fork-unavailable", "Select a completed turn to fork");
+            }
+            boundary = (await projectUnlocked(owner.id, signal)).forkBoundaries.get(request.atSeq);
+            if (boundary === undefined) fail("session/fork-unavailable", "Select a completed turn with a settled history prefix to fork");
           }
-          const branch = await host.rpc.invoke("session.fork", { sessionId: owner.id }, { signal }) as Session;
-          const displayTexts = (await meta(owner.id, signal)).displayTexts;
-          if (displayTexts !== undefined) await meta(branch.id, signal, row => { row.displayTexts = structuredClone(displayTexts); });
+          const branch = await host.rpc.invoke("session.fork", { sessionId: owner.id,
+            ...(boundary === undefined ? {} : { throughTurnId: boundary.turnId, throughMessageId: boundary.messageId }),
+          }, { signal }) as Session;
+          const details = await meta(owner.id, signal);
+          if (details.displayTexts !== undefined) {
+            const inherited: Record<string, string> = {};
+            for (const message of await host.harness.store.listMessages(branch.id)) {
+              const text = message.role === "user" ? displayTextOf(details, message.content) : undefined;
+              if (text !== undefined) inherited[createHash("sha256").update(message.content).digest("hex")] = text;
+            }
+            if (Object.keys(inherited).length > 0) await meta(branch.id, signal, row => { row.displayTexts = inherited; });
+          }
           await host.bindSession?.(branch.id); return { sessionId: branch.id };
         });
       }
