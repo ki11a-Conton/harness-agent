@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile, link, realpath } from
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
 import { newEventId, newPromptId, type SandboxPolicy } from "@ar/contracts";
@@ -64,6 +64,40 @@ it("a file watch observes deletion and recreation in the same generation", async
   await rm(path); expect((await feed.next()).value).toMatchObject({ kind: "change", change: { absolutePath: path, absent: true } });
   await writeFile(path, "restored content"); expect((await feed.next()).value).toMatchObject({ kind: "change", change: { absolutePath: path, version: expect.any(String) } });
   controller.abort(); expect((await feed.next()).done).toBe(true);
+});
+
+it("keeps a denied preview open until its host-only failure has reached the journal", async () => {
+  const s = await setup();
+  await writeFile(join(s.root, "outside.txt"), "external content");
+  let release!: () => void, entering!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entering = resolve; });
+  const append = s.harness.events.appendNew.bind(s.harness.events);
+  const writes: Promise<unknown>[] = [];
+  const spy = vi.spyOn(s.harness.events, "appendNew").mockImplementation(event => {
+    if (event.type !== "tool.failed") return append(event);
+    entering();
+    const write = blocked.then(() => append(event));
+    writes.push(write);
+    return write;
+  });
+  let finished = false;
+  const request = s.files.call("workspaceFiles/read", {
+    workspaceFileScopeId: s.session.id, path: "../outside.txt", range: {},
+  }, s.signal).catch(error => error).finally(() => { finished = true; });
+  try {
+    await Promise.race([started, request]);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(writes).toHaveLength(1);
+    expect(finished).toBe(false);
+  } finally {
+    release();
+    await Promise.all([request, ...writes]);
+    spy.mockRestore();
+  }
+  expect(await request).toMatchObject({ code: "gateway/forbidden" });
+  const events = await s.harness.events.list(s.session.id);
+  expect(events.filter(event => event.type === "tool.failed" && event.payload.hostOnly === true)).toHaveLength(1);
 });
 
 it("preview and references reject traversal, unknown Session, escaping symlinks and protected credentials", async () => {

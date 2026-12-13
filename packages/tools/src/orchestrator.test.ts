@@ -162,6 +162,35 @@ describe("ToolOrchestrator pipeline (TOOL-002)", () => {
     expect(result.error?.code).toBe("TOOL_SCHEMA_ERROR");
   });
 
+  it("publishes a single pre-dispatch failure when the tool budget refuses a call", async () => {
+    const registry = new ToolRegistry(); registry.register(readFileTool);
+    const sink = new RecordingSink();
+    const orch = new ToolOrchestrator({
+      registry, workspaceRoot: ws, events: sink,
+      toolBudget: { reserve: async () => ({ ok: false, reason: "TOOL_BUDGET_EXHAUSTED", settle: async () => {} }) },
+    });
+    const request = req("read_file", { path: join(ws, "hello.txt") });
+    const result = await orch.execute(request, ctx());
+    expect(result).toMatchObject({ status: "failed", error: { code: "RESOURCE_LIMIT" },
+      metadata: { reasonCode: "TOOL_BUDGET_EXHAUSTED", preDispatch: true } });
+    expect(sink.events.some(e => e.type === "tool.started")).toBe(false);
+    expect(sink.events.filter(e => e.type === "tool.failed")).toMatchObject([{
+      payload: { toolCallId: request.call.id, error: result.error, preDispatch: true },
+    }]);
+  });
+
+  it("reports a rejected failure event without losing the original schema error", async () => {
+    const reports: string[] = [];
+    const orch = new ToolOrchestrator({
+      registry: new ToolRegistry(), workspaceRoot: ws,
+      events: { async emit() { await new Promise(resolve => setImmediate(resolve)); throw new Error("unavailable"); } },
+      nonFatal: { report: source => { reports.push(source); } },
+    });
+    const result = await orch.execute(req("missing", {}), ctx());
+    expect(result).toMatchObject({ status: "failed", error: { code: "TOOL_SCHEMA_ERROR" } });
+    expect(reports).toEqual(["orchestrator.emit:tool.failed"]);
+  });
+
   it("permission deny blocks execution", async () => {
     const orch = makeOrch();
     const result = await orch.execute(
@@ -650,10 +679,11 @@ describe("P16-1: durable tool intent before side effect", () => {
         throw new Error("disk full");
       },
     });
-    const result = await orch.execute(
-      req("write_file", { path: "never.txt", text: "must-not-exist" }),
-      ctx({ permissions: writePolicy }),
-    );
+    const request = req("write_file", { path: "never.txt", text: "must-not-exist" });
+    const result = await orch.execute(request, ctx({ permissions: writePolicy }));
+    expect(sink.events.filter(e => e.type === "tool.failed")).toMatchObject([{
+      payload: { toolCallId: request.call.id, error: result.error },
+    }]);
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("PERSISTENCE_ERROR");
     // the executor never ran → the file was never created

@@ -283,15 +283,7 @@ export class ToolOrchestrator {
             "PERSISTENCE_ERROR",
             `intent persistence failed; side effect NOT executed (${message})`,
           );
-          void err; // handled below
-          await this.emit("tool.failed", request, context, {
-            toolCallId: request.call.id,
-            tool: tool.name,
-            error: intentError,
-            durationMs: this.now() - started,
-          });
-          return this.fail(request, context, "PERSISTENCE_ERROR",
-            `intent persistence failed; side effect NOT executed (${message})`, started);
+          return this.reportDispatchRefusal(request, context, started, { status: "failed", error: intentError });
         }
         // P16-6: crash window "intent persisted / executor not started".
         await this.intentPersistedFailAt?.();
@@ -332,14 +324,12 @@ export class ToolOrchestrator {
         });
         if (!dispatchReservation.ok) {
           const reason = dispatchReservation.reason ?? TOOL_BUDGET_EXHAUSTED;
-          await this.emit("tool.failed", request, context, {
-            toolCallId: request.call.id,
-            tool: tool.name,
-            error: errorInfo("RESOURCE_LIMIT", reason),
-            durationMs: this.now() - started,
-          }).catch((err) => this.nonFatal?.report("orchestrator.emit:tool.failed", err));
-          return this.failToolLimit(request, context, reason,
-            `refusing to dispatch ${tool.name}: ${reason} (the campaign tool budget is a pre-execution constraint)`, started);
+          return this.reportDispatchRefusal(request, context, started, {
+            status: "failed",
+            error: errorInfo("RESOURCE_LIMIT",
+              `${reason}: refusing to dispatch ${tool.name}: ${reason} (the campaign tool budget is a pre-execution constraint)`),
+            metadata: { reasonCode: reason, preDispatch: true },
+          });
         }
       }
 
@@ -365,13 +355,13 @@ export class ToolOrchestrator {
           const message = err instanceof Error ? err.message : String(err);
           // The body ran (or may have): a throw is NOT "not executed".
           dispatchOutcome = mayHaveSideEffect(semantics) ? "unknown" : "dispatched";
-          return this.fail(request, context, "INTERNAL_ERROR", message, started);
+          return await this.fail(request, context, "INTERNAL_ERROR", message, started);
         }
 
         // 9. enforce timeout/output limits
         if (result.status === "timeout") {
           dispatchOutcome = mayHaveSideEffect(semantics) ? "unknown" : "dispatched";
-          return this.fail(request, context, "PROCESS_TIMEOUT", "tool execution timed out", started, result);
+          return await this.fail(request, context, "PROCESS_TIMEOUT", "tool execution timed out", started, result);
         }
         result = this.applyOutputLimit(result, context);
 
@@ -397,7 +387,7 @@ export class ToolOrchestrator {
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         dispatchOutcome = bodyStarted && mayHaveSideEffect(semantics) ? "unknown" : bodyStarted ? "dispatched" : "not_executed";
-        return this.fail(request, context, "INTERNAL_ERROR", message, started);
+        return await this.fail(request, context, "INTERNAL_ERROR", message, started);
       } finally {
         // Exactly once, and only if a reservation was actually taken.
         if (dispatchReservation !== undefined) {
@@ -431,20 +421,6 @@ export class ToolOrchestrator {
       preDispatch: true,
     }).catch((err) => this.nonFatal?.report("orchestrator.emit:tool.failed", err));
     return result;
-  }
-
-  /** R3/F4 — a pre-dispatch refusal with a STABLE reason code in the message and
-   *  in `metadata.reasonCode` (`RESOURCE_LIMIT` is the existing typed code; the
-   *  fine-grained reason is not invented as a new contract code). */
-  private failToolLimit(
-    request: ToolCallRequest,
-    context: ToolExecutionContext,
-    reasonCode: string,
-    message: string,
-    started: number,
-  ): ToolResult {
-    const base = this.fail(request, context, "RESOURCE_LIMIT", `${reasonCode}: ${message}`, started);
-    return { ...base, metadata: { ...(base.metadata ?? {}), reasonCode, preDispatch: true } };
   }
 
   // --- pipeline helpers ---------------------------------------------------
@@ -716,14 +692,14 @@ export class ToolOrchestrator {
     }
   }
 
-  private fail(
+  private async fail(
     request: ToolCallRequest,
     context: ToolExecutionContext,
     code: "TOOL_SCHEMA_ERROR" | "PROCESS_TIMEOUT" | "APPROVAL_DENIED" | "INTERNAL_ERROR" | "PERMISSION_DENIED" | "SANDBOX_DENIED" | "SANDBOX_FILESYSTEM_DENIED" | "SANDBOX_PROCESS_DENIED" | "SANDBOX_NETWORK_DENIED" | "PERSISTENCE_ERROR" | "RESOURCE_LIMIT",
     message: string,
     started: number,
     base?: ToolResult,
-  ): ToolResult {
+  ): Promise<ToolResult> {
     let status: ToolResult["status"] = "failed";
     if (isTimeoutErrorCode(code) || base?.status === "timeout") status = "timeout";
     else if (base?.status === "cancelled") status = "cancelled";
@@ -733,9 +709,10 @@ export class ToolOrchestrator {
       ...(base?.output !== undefined ? { output: base.output } : {}),
       error: errorInfo(code, message, { evidence: base?.error?.evidence }),
     };
-    void this.emit("tool.failed", request, context, { error: result.error, durationMs: this.now() - started }).catch((err) =>
-      this.nonFatal?.report("orchestrator.emit:tool.failed", err),
-    );
+    // A caller may close the journal as soon as execute resolves. Wait for
+    // this write just as for tool.completed. emit reports sink errors without
+    // replacing the original tool error.
+    await this.emit("tool.failed", request, context, { error: result.error, durationMs: this.now() - started });
     return result;
   }
 
@@ -752,7 +729,7 @@ export class ToolOrchestrator {
     return this.fail(request, context, "PERMISSION_DENIED", `permission denied: ${decision.reason}`, started);
   }
 
-  private failSandbox(request: ToolCallRequest, context: ToolExecutionContext, decision: SandboxDecision, started: number): ToolResult {
+  private failSandbox(request: ToolCallRequest, context: ToolExecutionContext, decision: SandboxDecision, started: number): Promise<ToolResult> {
     const code =
       decision.kind === "filesystem" ? "SANDBOX_FILESYSTEM_DENIED"
       : decision.kind === "process" ? "SANDBOX_PROCESS_DENIED"
