@@ -5,17 +5,30 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { OpenAICompatibleProvider } from "@ar/model";
 import type { AgentEvent, Message } from "@ar/contracts";
+import type { TurnOutcome } from "@ar/core";
 import { createHarness, type Harness } from "./create-harness.js";
 
 const VISIBLE = "VISIBLE_PARTIAL_314159 中文🙂\nunfinished answer ";
 const PRIVATE = "PRIVATE_REASONING_MUST_NOT_PERSIST_271828";
 const sse = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
 
+async function waitForFrame(turn: Promise<TurnOutcome>, phase: Promise<void>, timeoutMs: number, failure: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const early = await Promise.race([phase, turn, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(failure)), timeoutMs);
+    })]);
+    if (early) throw new Error(`${failure}: turn ended early (${early.status}, ${early.terminationReason}, ${early.error?.code})`);
+  } finally { clearTimeout(timer); }
+}
+
 describe.each(["jsonl", "sqlite"] as const)("interrupted visible history with real SSE and %s", dataStore => {
   it("persists only the exact visible partial, reopens it and identifies it in the next physical request", async () => {
     const root = await mkdtemp(join(tmpdir(), "ar-partial-history-")), cwd = join(root, "project");
     await mkdir(cwd);
     const requests: Array<{ messages: Array<Record<string, unknown>> }> = [];
+    let sent!: () => void;
+    const visibleSent = new Promise<void>(done => { sent = done; });
     let interrupted: ServerResponse | undefined;
     const server = createServer(async (request, response) => {
       let raw = ""; for await (const chunk of request) raw += String(chunk);
@@ -28,17 +41,19 @@ describe.each(["jsonl", "sqlite"] as const)("interrupted visible history with re
           name: "write_file", arguments: '{"path":"forbidden.txt","content":"UNFINISHED',
         } }] } }] }));
         response.write(sse({ choices: [{ delta: { content: VISIBLE } }] }));
+        sent();
       } else {
         response.end(sse({ choices: [{ delta: { content: "continued answer" }, finish_reason: "stop" }],
           usage: { prompt_tokens: 11, completion_tokens: 3 } }) + "data: [DONE]\n\n");
       }
     });
     await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    const requestTimeoutMs = 10000;
     const provider = new OpenAICompatibleProvider({ baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
-      apiKey: "loopback-only", modelId: "partial-history", requestPolicy: { maxProviderRetries: 0, retryDelayMs: 0, requestTimeoutMs: 10000 } });
+      apiKey: "loopback-only", modelId: "partial-history", requestPolicy: { maxProviderRetries: 0, retryDelayMs: 0, requestTimeoutMs } });
     const config = { cwd, dataDir: join(root, "state"), dataStore, profile: "test" as const, modelProvider: provider,
       model: { providerId: provider.id, modelId: "partial-history" }, featureFlags: { skills: false } };
-    let harness: Harness | undefined, running: Promise<unknown> | undefined;
+    let harness: Harness | undefined, running: Promise<TurnOutcome> | undefined;
     const abort = new AbortController();
     try {
       harness = await createHarness(config);
@@ -47,18 +62,16 @@ describe.each(["jsonl", "sqlite"] as const)("interrupted visible history with re
       const appendNew = harness.events.appendNew.bind(harness.events);
       vi.spyOn(harness.events, "appendNew").mockImplementation(async event => {
         const stored = await appendNew(event);
-        if (event.type === "model.delta" && event.payload.text === VISIBLE) visible();
+        if (stored.type === "model.delta" && stored.payload.text === VISIBLE) visible();
         return stored;
       });
       const session = await harness.runtime.createSession({ agent: harness.agents[0]!, cwd });
       const turn = await harness.runtime.startTurn(session.id, "Start the answer, then continue after transport failure.");
       running = harness.runtime.runTurn(session.id, turn.id, abort.signal);
-      let deltaTimeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([visibleCommitted, new Promise<never>((_, reject) => {
-          deltaTimeout = setTimeout(() => reject(new Error("visible SSE delta did not reach its durable fence")), 5000);
-        })]);
-      } finally { clearTimeout(deltaTimeout); }
+      // Cold turn setup and journal syncs precede the first HTTP request. Only
+      // charge the durable-fence budget once the server writes the visible SSE.
+      await waitForFrame(running, visibleSent, requestTimeoutMs, "server did not write the visible SSE delta");
+      await waitForFrame(running, visibleCommitted, 5000, "visible SSE delta did not reach its durable fence");
       const beforeFailure: AgentEvent[] = await harness.events.list(session.id);
       expect(beforeFailure.some(event => event.type === "model.delta" && event.payload.text === VISIBLE)).toBe(true);
       interrupted!.destroy();
