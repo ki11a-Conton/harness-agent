@@ -31,6 +31,7 @@ import { explainCmd } from "./explain-command.js";
 import { recoverListCmd } from "./recover-command.js";
 import { configExplainCmd } from "./config-command.js";
 import { releaseGateCmd, releaseVerifyCmd } from "./release-command.js";
+import { chatResumeLines } from "./chat-resume.js";
 
 /** Minimal RPC client surface (InMemoryTransport matches structurally). */
 export interface RpcClient {
@@ -67,6 +68,8 @@ export interface CommandDeps {
   preregRunner?: import("./prereg-command.js").PreregRunnerAdapter;
   /** Injectable clock for the formal run gate (tests). */
   preregNow?: () => number;
+  /** Only an explicit CLI --verify may be copied into a resume command. */
+  resumeVerification?: { source: "flag"; command: string } | { source: "environment" };
   /** CLI interaction is host-owned; all decisions still go through RPC. */
   runHost?: {
     started?(sessionId: string, turnId: string): void;
@@ -657,7 +660,7 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
         if (answered !== "answered") return { exitCode: 1, lines: [`run: session ${session.id} turn ${turnId}`,
           `status: ${answered === "eof" ? "waiting_for_user" : "cancelled"}`,
           `question ${continuation.question.id}: ${continuation.question.question}`,
-          `resume: agent chat ${JSON.stringify(session.cwd)} --resume ${session.id}`] };
+          ...chatResumeLines(session, deps)] };
       }
       outcome = await run();
       while (outcome.status === "waiting_for_user" && outcome.pendingAsk) {
@@ -695,7 +698,7 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
       lines: [
         `run: session ${session.id} turn ${turnId}`,
         `status: ${outcome.status}`,
-        ...(outcome.pendingAsk ? [`question ${outcome.pendingAsk.id}: ${outcome.pendingAsk.question}`, `resume: agent chat ${JSON.stringify(session.cwd)} --resume ${session.id}`] : []),
+        ...(outcome.pendingAsk ? [`question ${outcome.pendingAsk.id}: ${outcome.pendingAsk.question}`, ...chatResumeLines(session, deps)] : []),
         `grade: ${outcome.grade ?? "ungraded"}`,
         `termination: ${outcome.terminationReason ?? "unknown"}`,
         `summary: ${summary}`,

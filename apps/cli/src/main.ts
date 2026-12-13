@@ -149,6 +149,8 @@ export async function main(argv: string[]): Promise<number> {
       ...(lease !== undefined ? { dataDir: lease.dataDir } : {}) });
     const host = args[0] === "run" ? createTerminalRunHost() : undefined;
     const chatHost = chat ? createTerminalChatHost() : undefined;
+    const explicitCheck = task?.verification?.[0];
+    if (explicitCheck?.kind === "command") deps.resumeVerification = { source: "flag", command: explicitCheck.command };
     if (host !== undefined) deps.runHost = host;
     if (chatHost !== undefined) deps.chatHost = chatHost;
     try {
@@ -456,6 +458,7 @@ export async function createDefaultDeps(options: DefaultDepsOptions = {}): Promi
   server.connect(registry);
   return {
     close: () => harness.close(),
+    ...(options.task === undefined && verificationCommand ? { resumeVerification: { source: "environment" as const } } : {}),
     rpc: client,
     store: harness.store,
     events: harness.events,

@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { Session } from "@ar/contracts";
 import type { AgentSummary } from "@ar/gateway";
 import { runSessionTurn, type CommandDeps, type CommandResult } from "./commands.js";
+import { chatResumeLines } from "./chat-resume.js";
 
 export interface ChatArguments { cwd: string; resume?: string; verificationCommand?: string }
 
@@ -99,7 +100,7 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
         for (const line of result.lines) host.write(line);
       } finally { host.endTurn(); }
     }
-    return { exitCode, lines: [`chat closed: session ${session.id}; resume with agent chat ${JSON.stringify(session.cwd)} --resume ${session.id}`] };
+    return { exitCode, lines: [`chat closed: session ${session.id}`, ...chatResumeLines(session, deps)] };
   } catch (error) {
     return { exitCode: 1, lines: [`agent chat: ${error instanceof Error ? error.message : String(error)}`] };
   }
