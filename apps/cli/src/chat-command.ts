@@ -54,7 +54,8 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
       session = await deps.rpc.request("session.resume", { sessionId: previous.id }) as Session;
       const history = await deps.store.listMessages(session.id);
       for (const message of history.filter(message => message.role === "user" || message.role === "assistant" && message.content)) {
-        host.write(`${message.role === "user" ? "you" : "agent"}: ${message.content}`);
+        const speaker = message.role === "user" ? "you" : message.incomplete ? "agent [incomplete]" : "agent";
+        host.write(`${speaker}: ${message.content}`);
       }
     } else session = await create();
     host.write(`chat: session ${session.id}`);

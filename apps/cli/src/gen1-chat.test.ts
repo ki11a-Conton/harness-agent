@@ -63,6 +63,36 @@ it("runs two chat turns on one actual runtime session and resumes that same id a
   } finally { await second.close?.(); }
 });
 
+it("marks only the interrupted reply when resuming identical visible answers", async () => {
+  const cwd = await root(), dataDir = await root();
+  const text = "Checks passed. 中文🙂\n";
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text(text), [
+    { type: "started", timestamp: 0 },
+    { type: "text_delta", text, timestamp: 0 },
+    { type: "error", timestamp: 0, error: { code: "MODEL_ERROR", message: "stream interrupted", retryable: false, safeToRetry: false } },
+  ]]);
+  const first = await createDefaultDeps({ cwd, dataDir, provider });
+  let session: Session;
+  try {
+    first.chatHost = scriptedHost(["check once", "check twice", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(1);
+    session = (await first.store.listSessions())[0]!;
+    expect((await first.store.listTurns(session.id)).map(turn => turn.status)).toEqual(["completed", "failed"]);
+  } finally { await first.close?.(); }
+
+  const second = await createDefaultDeps({ cwd, dataDir, provider });
+  try {
+    const host = scriptedHost(["/quit"]); second.chatHost = host;
+    const result = await runCommand(["chat", cwd, "--resume", session!.id], second);
+    expect(result.exitCode, result.lines.join("\n")).toBe(0);
+    expect(host.output.filter(line => line.startsWith("agent"))).toEqual([`agent: ${text}`, `agent [incomplete]: ${text}`]);
+    const replies = (await second.store.listMessages(session!.id)).filter(message => message.role === "assistant");
+    expect(replies.map(message => message.content)).toEqual([text, text]);
+    expect(replies[1]!.incomplete?.reason).toBe("model_error");
+    expect(provider.calls).toHaveLength(2);
+  } finally { await second.close?.(); }
+});
+
 it("shows a prior turn's writes after restart without admitting a prompt or touching the workspace", async () => {
   const cwd = await root(), dataDir = await root();
   await writeFile(join(cwd, "pre-existing.txt"), "Local note\n");
