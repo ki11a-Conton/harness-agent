@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import type { Node } from "@vscode/tree-sitter-wasm";
+import { definitionCaller } from "./secondary-read.js";
 import { withSyntaxTree } from "./syntax-parser.js";
 
 export const LOCAL_JS_DEFINITION_MAX_BYTES = 128 * 1024;
-const MAX_FILES = 6; // Including the caller. At most four extension probes per hop.
+const MAX_FILES = 6; // Including the caller. One exact path and at most four suffix probes per hop.
 
 export interface LocalJsDefinitionInput {
   path: string;
@@ -45,12 +46,14 @@ function candidates(file: string, source: string): string[] {
   const target = posix.join(posix.dirname(file), source);
   if (target === ".." || target.startsWith("../") || target.length > 1024) return [];
   const ext = posix.extname(target);
-  if (!ext) return [".ts", ".tsx", ".js", ".jsx"].map(suffix => target + suffix);
+  // ESM can resolve a file literally named "live". Check that exact
+  // spelling before offering any TS/JS substitutions for "./live".
+  if (!ext) return [target, ...[".ts", ".tsx", ".js", ".jsx"].map(suffix => target + suffix)];
   if (!language(target)) return [];
   const base = target.slice(0, -ext.length);
   switch (ext) {
     case ".js": return [target, base + ".ts", base + ".tsx", base + ".jsx"];
-    case ".jsx": return [target, base + ".tsx"];
+    case ".jsx": return [target, base + ".tsx", base + ".ts", base + ".js"];
     case ".mjs": return [target, base + ".mts"];
     case ".cjs": return [target, base + ".cts"];
     default: return [target];
@@ -120,7 +123,8 @@ export async function resolveLocalJsDefinition(input: LocalJsDefinitionInput): P
   const { read, signal } = input;
   const unresolved = { status: "unresolved", semantic: false } as const;
   signal?.throwIfAborted();
-  let files = [input.path.replace(/^\.\//, "")];
+  let files = [definitionCaller(input.path)];
+  if (!language(files[0]!)) return unresolved;
   let symbol = input.symbol;
   const seen = new Set<string>();
   try {
@@ -128,11 +132,14 @@ export async function resolveLocalJsDefinition(input: LocalJsDefinitionInput): P
       if (!symbol || symbol.length > 256 || symbol === "default") return unresolved;
       let selected: { file: string; content: string } | undefined;
       for (const file of files) {
-        if (!language(file) || !plainPath(file) || seen.has(file)) return unresolved;
+        if (!plainPath(file) || seen.has(file)) return unresolved;
         signal?.throwIfAborted();
         const content = await read(file);
         signal?.throwIfAborted();
         if (content === undefined) continue;
+        // An existing extensionless file has no proven grammar. Do not
+        // substitute a sibling even if that sibling exports the same name.
+        if (!language(file)) return unresolved;
         if (Buffer.byteLength(content) > LOCAL_JS_DEFINITION_MAX_BYTES || content.includes("\0")) return unresolved;
         if (selected) return { status: "ambiguous", semantic: false };
         selected = { file, content };

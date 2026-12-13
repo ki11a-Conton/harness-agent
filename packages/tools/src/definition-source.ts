@@ -1,5 +1,5 @@
 import { lstat, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { isNodeErrorCode } from "@ar/contracts";
 import ignore from "ignore";
 import { readIndexedSource } from "./indexed-source-reader.js";
@@ -20,10 +20,10 @@ export function definitionReader(context: GuardedReadContext) {
     if (!await context.canReadFile?.(path)) throw unavailable();
     signal.throwIfAborted();
   }
-  async function read(path: string, maxBytes: number) {
+  async function read(path: string, maxBytes: number, requireAbsence = false) {
     const file = join(root, path);
     try {
-      if (!(await lstat(file)).isFile()) throw unavailable();
+      if (!(await lstat(file)).isFile() || requireAbsence) throw unavailable();
     } catch (error) {
       if (isNodeErrorCode(error, "ENOENT")) return undefined;
       throw error;
@@ -60,6 +60,8 @@ export function definitionReader(context: GuardedReadContext) {
       directories.set(dir, rules);
     }
     if (ignored(join(root, file), false, rules)) throw unavailable();
-    return read(file, LOCAL_JS_DEFINITION_MAX_BYTES);
+    // The exact extensionless spelling is checked only for absence. An
+    // existing entry prevents substitution without reading its contents.
+    return read(file, LOCAL_JS_DEFINITION_MAX_BYTES, !posix.extname(file));
   };
 }

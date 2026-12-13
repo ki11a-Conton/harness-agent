@@ -24,7 +24,7 @@ import {
   SandboxManager,
 } from "@ar/security";
 import type { ToolRegistry } from "./registry.js";
-import { needsReadGuard, type GuardedReadContext } from "./secondary-read.js";
+import { definitionCaller, needsReadGuard, type GuardedReadContext } from "./secondary-read.js";
 import { utf8Prefix } from "./process/utf8-output.js";
 import { BoundedToolOutput } from "./bounded-tool-output.js";
 
@@ -465,7 +465,8 @@ export class ToolOrchestrator {
       return { action: "exec", resource: "network", target: this.str(args.url) };
     }
     if (m.filesystem) {
-      const target = this.str(args.path ?? args.file) || ".";
+      const path = this.str(args.path ?? args.file) || ".";
+      const target = needsReadGuard in tool && args.mode === "definition" ? definitionCaller(path) : path;
       return { action: tool.risk === "readonly" ? "read" : "edit", resource: "file", target };
     }
     return { action: tool.risk === "readonly" ? "read" : "exec", resource: "tool" };

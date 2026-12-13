@@ -31,6 +31,8 @@ load();
 
 只跟踪相对路径的具名 ES 导入、重命名和显式具名再导出，不解释包名、`tsconfig.paths`、`require` 或 `export *`。导入链最多 6 个文件（含调用者），单个源文件最多 128 KiB。有潜在遮蔽、访问受限或超过预算时，不猜测目标。结果始终标记 `semantic:false`。
 
+显式导入 `./live.jsx` 时也会核对同名的 `.tsx`、`.ts` 和 `.js` 文件，存在多份候选时返回 `ambiguous`。导入 `./live` 且无扩展名的文件本身存在时，返回 `unresolved`。两种情况下都不提供编辑目标。
+
 ## 离线复验
 
 构建后运行 [配对脚本](../../scripts/research/local-js-definition.mjs)：

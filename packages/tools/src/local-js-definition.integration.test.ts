@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { newAgentId, newSessionId, newToolCallId, newTurnId, type PermissionEngine, type ToolExecutionContext } from "@ar/contracts";
+import { newAgentId, newSessionId, newToolCallId, newTurnId, type ApprovalResolver, type PermissionEngine, type ToolExecutionContext } from "@ar/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as reader from "./indexed-source-reader.js";
 import { ToolOrchestrator } from "./orchestrator.js";
@@ -39,9 +39,9 @@ const leaf = "export function solve() { return 42; }\n";
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const unresolved = { status: "success", output: { status: "unresolved", semantic: false } };
 function run(args: Record<string, unknown> = call, options: {
-  registry?: ToolRegistry; permission?: PermissionEngine; permissions?: ToolExecutionContext["permissions"]; signal?: AbortSignal;
+  registry?: ToolRegistry; approval?: ApprovalResolver; permission?: PermissionEngine; permissions?: ToolExecutionContext["permissions"]; signal?: AbortSignal;
 } = {}) {
-  const orch = new ToolOrchestrator({ registry: options.registry ?? production(true), workspaceRoot: root, permission: options.permission });
+  const orch = new ToolOrchestrator({ registry: options.registry ?? production(true), workspaceRoot: root, approval: options.approval, permission: options.permission });
   const ctx: ToolExecutionContext = {
     cwd: root, agentId: newAgentId(), sessionId: newSessionId(), turnId: newTurnId(),
     signal: options.signal ?? new AbortController().signal,
@@ -253,4 +253,40 @@ it("does not convert cancellation during a source read into an unresolved result
   });
   expect(await run(call, { signal: controller.signal })).toMatchObject({ status: "cancelled" });
   expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it("reports competing JSX and TypeScript sources instead of picking a file", async () => {
+  await write("caller.ts", "import { solve } from './live.jsx';\nsolve();");
+  await write("live.ts", leaf);
+  await write("live.jsx", leaf.replace("42", "99"));
+  const result = await run();
+  expect(result.status).toBe("success");
+  expect(result.output).toEqual({ status: "ambiguous", semantic: false });
+});
+
+it("abstains when an exact extensionless ESM file shadows a suffixed file", async () => {
+  await write("package.json", '{"type":"module"}');
+  await write("caller.mjs", "import { solve } from './live';\nsolve();");
+  await write("live", leaf);
+  await write("live.js", leaf.replace("42", "99"));
+  const reads = vi.spyOn(reader, "readIndexedSource");
+  expect(await run({ ...call, path: "caller.mjs" })).toMatchObject(unresolved);
+  expect(reads.mock.calls.map(([file]) => file)).toEqual([join(root, "caller.mjs")]);
+});
+
+it("uses one approval for the same caller with or without a dot slash prefix", async () => {
+  await write("caller.ts", "import { solve } from './live.ts';\nsolve();");
+  await write("live.ts", leaf);
+  for (const path of ["caller.ts", "./caller.ts"]) {
+    const approved: string[] = [];
+    const result = await run({ ...call, path }, {
+      permissions: { rules: [{ action: "read", resource: "file", pattern: "**/caller.ts", effect: "ask" }], defaultEffect: "allow" },
+      approval: { async resolve(request) {
+        approved.push(request.target);
+        return { id: request.id, value: "allow", decidedAt: Date.now() };
+      } },
+    });
+    expect(approved).toEqual(["caller.ts"]);
+    expect(result, path).toMatchObject({ status: "success", output: { status: "unique", definition: { file: "live.ts" } } });
+  }
 });
