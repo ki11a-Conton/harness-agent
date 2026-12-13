@@ -31,7 +31,7 @@ interface ParsedTags { tags: SyntaxTag[]; complete: boolean; bytes: number }
 const cache = new Map<string, ParsedTags>();
 let cachedBytes = 0;
 const declaration = /^(?:function_declaration|generator_function_declaration|method_definition|method_declaration|class_declaration|class_definition|interface_declaration|type_alias_declaration|enum_declaration|variable_declarator|function_definition|assignment|function_item|struct_item|enum_item|trait_item|type_item|const_item|static_item|mod_item|type_spec|var_spec|const_spec)$/;
-const identifier = /^(?:identifier|type_identifier|field_identifier|property_identifier|shorthand_property_identifier_pattern)$/;
+const identifier = /^(?:identifier|type_identifier|field_identifier|property_identifier|shorthand_property_identifier(?:_pattern)?)$/;
 
 /** Keep the location in original UTF-16 columns and the token in the displayed
  * window. Copy the excerpt so a cached tag cannot pin the whole source. */

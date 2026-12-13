@@ -79,6 +79,19 @@ it("distinguishes a complete result exactly at the cap from proven omitted symbo
   expect(await search("Widget", "entry.ts", 1)).toMatchObject({ complete: false, limitReached: true, limitReason: "max_results" });
 });
 
+it.each(["ts", "js"])("finds object shorthand references in .%s without matching strings or comments", async ext => {
+  const file = `版面.${ext}`;
+  const prefix = 'export const view = { icon: "🧭", ';
+  await writeFile(join(root, file), [
+    "const 方向 = 1;", prefix + "方向 };", 'const label = "方向"; // 方向',
+  ].join("\n"));
+  expect(await search("方向", file, 2)).toMatchObject({ complete: true, hits: [
+    { line: 1, role: "definition" },
+    { line: 2, role: "reference", column: prefix.length + 1 },
+  ] });
+  expect(await search("方向", file, 1)).toMatchObject({ complete: false, limitReason: "max_results" });
+});
+
 it("keeps parsed cache entries independent of the caller's mutable syntax index", async () => {
   const text = "export const Widget = 1;";
   await writeFile(join(root, "a.ts"), text);

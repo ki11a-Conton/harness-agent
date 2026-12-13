@@ -67,7 +67,7 @@ export interface LexicalScanSummary {
   visitedEntries: number;
 }
 
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
+const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 export const SYMBOL_INDEX_SKIP_DIRS: ReadonlySet<string> = new Set(["node_modules", ".git", "dist", "build", "out", ".cache", "coverage", ".DS_Store"]);
 const MAX_HIT_LINE = 2000;
 const MAX_INDEXED_LINE_CHARS = 1024 * 1024;
