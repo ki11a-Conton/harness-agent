@@ -92,6 +92,42 @@ it.each(["ts", "js"])("finds object shorthand references in .%s without matching
   expect(await search("方向", file, 1)).toMatchObject({ complete: false, limitReason: "max_results" });
 });
 
+it.each(["ts", "js"])("indexes only local bindings in nested .%s destructuring declarations", async ext => {
+  const file = `z-library.${ext}`;
+  await writeFile(join(root, file), [
+    "export const { parse: resolveConfig, count, label = defaultLabel,",
+    "  nested: { price: unitPrice = basePrice }, [key]: selected, ...rest } = source;",
+    "let [first, , second = fallback, ...tail] = values;",
+    "({ count } = next);",
+  ].join("\n"));
+  await writeFile(join(root, `a-caller.${ext}`), "import { resolveConfig } from './z-library.js';");
+  const result = await search("resolveConfig", ".", 1);
+  expect(result.hits).toMatchObject([{ file, role: "definition", kind: "variable_declarator", line: 1 }]);
+  const index = await buildSyntaxIndex(root, file);
+  expect(index.complete).toBe(true);
+  const tags = index.files[0]!.tags;
+  expect(tags.filter(tag => tag.role === "definition").map(tag => tag.name))
+    .toEqual(["resolveConfig", "count", "label", "unitPrice", "selected", "rest", "first", "second", "tail"]);
+  expect(tags.filter(tag => tag.role === "reference").map(tag => tag.name))
+    .toEqual(["parse", "defaultLabel", "nested", "price", "basePrice", "key", "source", "fallback", "values", "count", "next"]);
+});
+
+it("indexes Python unpacking targets but not the receivers or keys of member writes", async () => {
+  await writeFile(join(root, "a_main.py"), "from prices import gross\nprint(gross)\n");
+  await writeFile(join(root, "prices.py"), [
+    "net, (gross, tax) = get_prices()",
+    "[first, *remaining] = values",
+    "invoice.total, by_id[code] = pair",
+  ].join("\n"));
+  expect((await search("gross", ".", 1)).hits).toMatchObject([
+    { file: "prices.py", role: "definition", kind: "assignment", line: 1 },
+  ]);
+  const index = await buildSyntaxIndex(root, "prices.py");
+  expect(index.complete).toBe(true);
+  expect(index.files[0]!.tags.filter(tag => tag.role === "definition").map(tag => tag.name))
+    .toEqual(["net", "gross", "tax", "first", "remaining"]);
+});
+
 it("keeps parsed cache entries independent of the caller's mutable syntax index", async () => {
   const text = "export const Widget = 1;";
   await writeFile(join(root, "a.ts"), text);
