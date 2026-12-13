@@ -225,8 +225,7 @@ async function newSession() {
     const data = await res.json();
     if (navigation !== state.navigation || controller.signal.aborted) return;
     if (!res.ok || typeof data.from !== "string" || !FROM_RE.test(data.from)) throw new Error("无法创建会话");
-    if (!state.froms.includes(data.from)) state.froms.push(data.from);
-    state.froms = state.froms.slice(-50);
+    state.froms = visibleFroms([...state.froms, data.from], data.from);
     storageSet(LS_FROMS, JSON.stringify(state.froms));
     await switchSession(data.from);
   } catch (error) {
@@ -719,15 +718,27 @@ async function enrichSidebar(generation) {
 // Browser storage remembers drafts and navigation; the backend owns durable
 // conversations. Recover them after a browser reset and when another tab starts
 // a conversation, instead of only enriching already-known local ids.
+function visibleFroms(froms, selected) {
+  // A lost first POST may have no server session. Its only way back into
+  // the sidebar is the local recovery record, not the stale navigation cache.
+  const owners = [...state.drafts.keys(), ...state.unconfirmed.keys()];
+  const all = [...new Set([...froms, ...owners])];
+  if (all.length <= 50) return all;
+  const keep = new Set(all.includes(selected) ? [selected] : []);
+  // Use the stable record order, not the previous sidebar cut: with 51
+  // pending sessions the latter can alternate forever on each refresh.
+  for (let i = owners.length - 1; i >= 0 && keep.size < 50; i--) keep.add(owners[i]);
+  for (let i = all.length - 1; i >= 0 && keep.size < 50; i--) keep.add(all[i]);
+  return all.filter(from => keep.has(from));
+}
 function mergeKnownSessions(sessions) {
   const valid = sessions.filter(session => session && typeof session.from === "string" && FROM_RE.test(session.from));
   valid.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
   const stored = new Set(valid.map(session => session.from));
-  const combined = [...new Set([...valid.map(session => session.from), ...state.froms.filter(from => !stored.has(from))])];
-  let next = combined.slice(-50);
-  if (state.activeFrom && combined.includes(state.activeFrom) && !next.includes(state.activeFrom)) {
-    next = [...next.slice(1), state.activeFrom];
-  }
+  const next = visibleFroms(
+    [...valid.map(session => session.from), ...state.froms.filter(from => !stored.has(from))],
+    state.activeFrom ?? storageGet(LS_ACTIVE),
+  );
   const changed = JSON.stringify(next) !== JSON.stringify(state.froms);
   state.froms = next;
   for (const session of valid) {
@@ -888,6 +899,7 @@ async function init() {
     }
   });
   input.addEventListener("input", () => { saveDraft(state.activeFrom, input.value); resizeInput(); updateControls(); });
+  state.froms = visibleFroms(state.froms, storageGet(LS_ACTIVE));
   try {
     const res = await fetch("/api/sessions");
     if (res.ok) {

@@ -12,7 +12,7 @@ class Element {
   disabled = false;
   textContent = "";
   style = {};
-  dataset = {};
+  dataset: Record<string, string> = {};
   classList = { toggle() {} };
   children: Element[] = [];
   listeners = new Map<string, () => void>();
@@ -412,5 +412,20 @@ it("can confirm one pre-upgrade grouped receipt without losing a matching prompt
   await reloaded.navigate(b);
   expect(reloaded.input.value).toBe("bravo draft");
   expect(reloaded.node("message-list").children[0]?.children.some(node => node.textContent === "pre-upgrade text")).toBe(true);
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("can still open an interrupted local-only send after a stale tab replaces the sidebar cache", async () => {
+  const statuses = new Map<string, string>();
+  const first = await browser(undefined, statuses);
+  const lost = first.send();
+  first.posts[0]!.abort();
+  await lost;
+  first.storage.set("harness.web.froms", JSON.stringify([b]));
+  first.storage.set("harness.web.activeFrom", b);
+  const reloaded = await browser(first.storage, statuses);
+  expect(reloaded.node("session-list").children.map(node => node.dataset.from)).toContain(a);
+  await reloaded.navigate(a);
+  expect(reloaded.node("message-list").children[0]?.textContent).toContain("未确认");
   expect(reloaded.posts).toHaveLength(0);
 });
