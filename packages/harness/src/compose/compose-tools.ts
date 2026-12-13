@@ -51,6 +51,7 @@ export function composeTools(
   const memoryEnabled = features.memory || config.memory?.enabled === true;
   const productionTools = createProductionTools({
     networkMode: () => "deny",
+    localJsDefinition: config.localJsDefinition,
     availableTools: () => registry.names(),
     workspaceRoot: () => cwd,
     harnessProfile: () => config.profile,

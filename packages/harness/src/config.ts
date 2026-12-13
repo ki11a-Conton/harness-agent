@@ -95,6 +95,9 @@ export interface HarnessConfig {
    * limits still apply, and reaching this ceiling never starts a new turn. */
   maxIterationsPerTurn?: number;
 
+  /** Default OFF: bounded local JS/TS definition evidence in symbol_search. */
+  localJsDefinition?: boolean;
+
   /** Default OFF: owner-bound non-interactive command sessions. Requires a
    * finite turn deadline and real command verification; no PTY/stdin. */
   managedCommands?: import("./managed-command-host.js").ManagedCommandConfig;

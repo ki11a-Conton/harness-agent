@@ -53,6 +53,7 @@ export interface ChampionStartupOutcome {
     | "baseline"           // no champion above C0 — plain production harness
     | "applied"            // champion applied and proven by this startup
     | "alreadyApplied"     // champion already proven; live config re-verified
+    | "navigationChallenger" // explicit experimental definition search; no champion proof
     | "agentPromptChallenger" // explicit, unmeasured Agent policy; no champion proof
     | "applicationFailed"  // config did not match — fell back to the baseline
     | "profileRejected"    // state invalid/quarantined — baseline, claim kept
@@ -270,6 +271,13 @@ export async function createHarnessWithChampion(
   const now = (opts.now ?? (() => new Date()))();
   const processId = opts.processId ?? `pid-${process.pid}-${now.getTime()}`;
   const base = opts.baseConfig;
+
+  // The model-visible tool schema is part of the challenger. Do not attest
+  // an unevaluated combination or mutate the installed champion's state.
+  if (base.localJsDefinition === true) {
+    return { harness: await create(base), status: "navigationChallenger",
+      reason: "Local JS/TS definition search runs independently of the measured champion.", proof: null };
+  }
 
   // A champion's evidence measured the legacy base prompt. Installing its
   // suffix/flags on a different Agent policy would attest an unmeasured

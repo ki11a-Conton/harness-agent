@@ -4,7 +4,7 @@ import { writeFileTool } from "./tools/write-file.js";
 import { editFileTool } from "./tools/edit-file.js";
 import { searchFilesTool } from "./tools/search-files.js";
 import { execTool } from "./tools/exec.js";
-import { grepSearchTool, repoTreeTool, symbolSearchTool } from "./tools/navigation-tools.js";
+import { grepSearchTool, repoTreeTool, symbolSearchTool, symbolSearchWithDefinition } from "./tools/navigation-tools.js";
 import { discoverCommandsTool } from "./tools/discover-commands-tool.js";
 import { updatePlanTool } from "./tools/update-plan-tool.js";
 import { createRepoMapTool, makeRepoMapResolver, type RepoMapResolver } from "./tools/repo-map-tool.js";
@@ -23,6 +23,8 @@ export function getSharedRepoMapResolver(): RepoMapResolver {
 }
 
 export interface ProductionToolDeps {
+  /** Off unless requested by the host. Does not add a new default tool. */
+  localJsDefinition?: boolean;
   /** repo_map resolver; defaults to a shared process-local instance so the
    *  cache is reused by every production host in this process. */
   repoMapResolver?: RepoMapResolver;
@@ -78,7 +80,7 @@ export function createProductionTools(deps: ProductionToolDeps): ToolDefinition[
     searchFilesTool,
     grepSearchTool,
     repoTreeTool,
-    symbolSearchTool,
+    deps.localJsDefinition === true ? symbolSearchWithDefinition : symbolSearchTool,
     repoMap,
     discoverCommandsTool,
     envSnapshot,

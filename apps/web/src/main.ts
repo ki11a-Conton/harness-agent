@@ -70,6 +70,7 @@ async function startMain(lease: DataDirLease | undefined): Promise<number> {
       profile: "interactive",
       ...(agentPromptPolicy !== undefined ? { agentPromptPolicy } : {}),
       ...(contextSummary !== undefined ? { contextSummary } : {}),
+      ...(process.env.HARNESS_LOCAL_JS_DEFINITION === "1" ? { localJsDefinition: true } : {}),
       ...(memoryEnabled ? { memory: { enabled: true, onDemand: process.env.HARNESS_MEMORY_SEARCH === "1" } } : {}),
       modelProvider: routedProvider.provider,
       model: resolveInteractiveModelRef(provider),

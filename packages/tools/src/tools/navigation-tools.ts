@@ -4,6 +4,9 @@ import { errorInfo } from "@ar/contracts";
 import { createGrepScanSummary, createRepoTreeSummary, grepFiles, repoTree, symbolSearch, type GrepScanSummary, type GrepCountOutput, type GrepHit, type SymbolHit, type RepoTreeEntry, type RepoTreeSummary } from "../navigate.js";
 import { indexedSymbolSearch, isIndexedSourceFile, SYMBOL_INDEX_SKIP_DIRS, type LexicalScanSummary } from "../symbol-index.js";
 import { syntaxSymbolSearch } from "../syntax-index.js";
+import { needsReadGuard } from "../secondary-read.js";
+import { definitionReader } from "../definition-source.js";
+import { resolveLocalJsDefinition, type LocalJsDefinitionResult } from "../local-js-definition.js";
 import { GrepContext, type GrepContextLine } from "../grep-context.js";
 
 /**
@@ -231,6 +234,13 @@ function boundSymbolOutput<T extends { hits: unknown[] }>(output: T, maxResults:
   return { ...output, hits } as T;
 }
 
+const symbolSearchSchema = z.object({
+  symbol: z.string().min(1),
+  path: z.string().optional(),
+  maxResults: z.number().int().positive().max(5000).optional(),
+  mode: z.enum(["lexical", "syntax"]).optional(),
+});
+
 export const symbolSearchTool: ToolDefinition<
   SymbolSearchToolInput,
   SymbolSearchToolOutput
@@ -238,12 +248,7 @@ export const symbolSearchTool: ToolDefinition<
   name: "symbol_search",
   description:
     "Find symbols by name in the selected file/directory. mode:syntax uses bounded Tree-sitter AST tags for TS/JS, Python, Rust and Go with source hashes, ignoring comments/strings; references are candidates, not LSP resolution. Default lexical mode combines the TS/JS index with heuristic fallback for other files. Long lines are excerpts (truncated=true); files above 24 MiB are skipped and lines above 1M characters are searched approximately in chunks. complete=false, limitReached, supplementalSearch=incomplete/skipped_limit, or scanSummary.complete=false signal incomplete results; narrow the path, read a specific file, or use an approved command. Heuristic results are not semantic resolution.",
-  inputSchema: z.object({
-    symbol: z.string().min(1),
-    path: z.string().optional(),
-    maxResults: z.number().int().positive().max(5000).optional(),
-    mode: z.enum(["lexical", "syntax"]).optional(),
-  }),
+  inputSchema: symbolSearchSchema,
   risk: "readonly",
   metadata: {
     name: "symbol_search",
@@ -341,6 +346,41 @@ export const symbolSearchTool: ToolDefinition<
         status: "failed",
         error: errorInfo("PROCESS_ERROR", err instanceof Error ? err.message : String(err)),
       };
+    }
+  },
+};
+
+// Keep the legacy schema unchanged unless explicitly selected. An object
+// schema (not a top-level union) remains compatible with strict providers.
+const definitionSchema = symbolSearchSchema.extend({
+  mode: z.enum(["lexical", "syntax", "definition"]).optional(),
+  line: z.number().int().positive().optional().describe("Required for definition: 1-based call-site line."),
+  column: z.number().int().positive().optional().describe("Required for definition: 1-based UTF-16 column on the local identifier."),
+}).refine(input => input.mode === "definition"
+  ? !!input.path && input.path.length <= 1024 && input.symbol.length <= 256 && input.line !== undefined &&
+    input.column !== undefined && input.maxResults === undefined
+  : input.line === undefined && input.column === undefined,
+  { message: "Only definition mode takes line and column; provide path, symbol, line and column without maxResults." });
+
+export const symbolSearchWithDefinition: ToolDefinition<
+  z.infer<typeof definitionSchema>, SymbolSearchToolOutput | LocalJsDefinitionResult
+> & { [needsReadGuard]: true } = {
+  ...symbolSearchTool,
+  [needsReadGuard]: true,
+  description: symbolSearchTool.description +
+    " For a named, relative JS/TS import use mode:definition with workspace-relative path, local symbol and 1-based call-site line/column (UTF-16). A unique result is bounded static evidence only, not LSP or edit authority. For ambiguous/unresolved use syntax or grep_search. Always read_file(versioned=true) and check the hash before editing.",
+  inputSchema: definitionSchema,
+  async execute(input, context) {
+    if (input.mode !== "definition") return symbolSearchTool.execute({ ...input, mode: input.mode }, context);
+    try {
+      const output = await resolveLocalJsDefinition({
+        path: input.path!, symbol: input.symbol, line: input.line!, column: input.column!,
+        signal: context.signal, read: definitionReader(context),
+      });
+      return { status: "success", output };
+    } catch (error) {
+      if (context.signal.aborted) return { status: "cancelled" };
+      throw error;
     }
   },
 };
