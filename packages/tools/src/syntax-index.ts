@@ -3,25 +3,15 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { dirname, extname, join, relative, resolve } from "node:path";
-import { createRequire } from "node:module";
-import type { Parser as ParserType, Language as LanguageType, Node } from "@vscode/tree-sitter-wasm";
-import ignore, { type Ignore } from "ignore";
+import type { Node } from "@vscode/tree-sitter-wasm";
+import { withSyntaxTree } from "./syntax-parser.js";
+import { skipped, inheritIgnoreLayers, ignored, type IgnoreLayer } from "./syntax-scope.js";
+import ignore from "ignore";
 import { normalizeSlashes, resolveSearchScope } from "./navigate.js";
 
-const require = createRequire(import.meta.url);
-// The upstream runtime is UMD; native ESM cannot infer its named exports.
-const { Parser, Language } = require("@vscode/tree-sitter-wasm") as typeof import("@vscode/tree-sitter-wasm");
-const wasmDir = dirname(require.resolve("@vscode/tree-sitter-wasm"));
 const extensions: Record<string, string> = { ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".py": "python", ".rs": "rust", ".go": "go" };
-const skipped = new Set([".git", "node_modules", "dist", "build", "out", "coverage", "target", ".venv", "venv", "__pycache__", ".cache", ".harness", ".harness-agent"]);
 const MAX_BYTES = 512 * 1024;
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const init = () => initialization ??= Parser.init({ locateFile: file => join(wasmDir, file) }).catch(error => {
-  initialization = undefined;
-  throw error;
-});
-let initialization: Promise<void> | undefined;
-const languages = new Map<string, Promise<LanguageType>>();
 
 export interface SyntaxTag {
   name: string; kind: string; role: "definition" | "import" | "reference";
@@ -50,26 +40,10 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
   const key = language + ":" + hash(content);
   const existing = cache.get(key);
   if (existing) { cache.delete(key); cache.set(key, existing); return existing; }
-  await init(); signal?.throwIfAborted();
-  let pending = languages.get(language);
-  if (!pending) {
-    pending = Language.load(join(wasmDir, `tree-sitter-${language}.wasm`)).catch(error => {
-      languages.delete(language);
-      throw error;
-    });
-    languages.set(language, pending);
-  }
-  const parser = new Parser();
-  let tree: ReturnType<ParserType["parse"]> = null;
-  try {
-    parser.setLanguage(await pending);
-    signal?.throwIfAborted();
-    const deadline = performance.now() + 1000;
-    tree = parser.parse(content, null, { progressCallback: () => { signal?.throwIfAborted(); if (performance.now() > deadline) throw new Error("syntax parse deadline"); } });
-    if (!tree) throw new Error("syntax parse incomplete");
+  return withSyntaxTree(content, language, signal, (root, deadline) => {
     const lines = content.split("\n");
     const tags: SyntaxTag[] = [];
-    const stack: Node[] = [tree.rootNode];
+    const stack: Node[] = [root];
     const bindings = new Map<number, string>();
     let visited = 0;
     while (stack.length && visited++ < 100000 && tags.length < 5000) {
@@ -107,7 +81,7 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
       }
       for (let i = children.length - 1; i >= 0; i--) if (children[i]) stack.push(children[i]!);
     }
-    const parsed = { tags, complete: !tree.rootNode.hasError && stack.length === 0, bytes: Buffer.byteLength(JSON.stringify(tags)) };
+    const parsed = { tags, complete: !root.hasError && stack.length === 0, bytes: Buffer.byteLength(JSON.stringify(tags)) };
     const replaced = cache.get(key); if (replaced) cachedBytes -= replaced.bytes;
     cache.set(key, parsed); cachedBytes += parsed.bytes;
     while (cache.size > 256 || cachedBytes > 16 * 1024 * 1024) {
@@ -116,7 +90,7 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
       cachedBytes -= cache.get(first)!.bytes; cache.delete(first);
     }
     return parsed;
-  } finally { tree?.delete(); parser.delete(); }
+  });
 }
 
 const samePath = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -152,8 +126,6 @@ async function boundedRead(path: string, limit = MAX_BYTES, expected?: string, s
 export interface SyntaxFile { file: string; sha256: string; language: string; tags: SyntaxTag[] }
 export interface SyntaxIndex { files: SyntaxFile[]; complete: boolean; skippedFiles: number; fingerprint: string; indexer: "tree-sitter-wasm-v1" }
 
-interface IgnoreLayer { base: string; matcher: Ignore }
-
 /** Explicitly scoped traversal; symlinks and ignored directories are never
  * enumerated. Each query hashes bounded source bytes, so same-size/mtime edits
  * invalidate parsed tags immediately. AST references remain candidates, not LSP. */
@@ -167,16 +139,7 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   const realRoot = await realpath(scope.root);
   const expectedPath = (name: string) => resolve(realRoot, relative(scope.root, name));
   const enterDirectory = async (directory: string, inherited: IgnoreLayer[]): Promise<IgnoreLayer[] | undefined> => {
-    const rules = inherited.map(rule => {
-      const rel = normalizeSlashes(relative(rule.base, directory));
-      if (!rel || !rule.matcher.ignores(rel + "/")) return rule;
-      // A deeper rule re-included this directory. The ignore library also
-      // checks parents, so carry that admission into this layer for its children.
-      // This matcher lives only in this subtree. A depth pattern admits exactly
-      // the current parent here, including names with literal glob characters.
-      const allowParent = "!" + "/*".repeat(rel.split("/").length) + "/";
-      return { base: rule.base, matcher: ignore().add(rule.matcher).add(allowParent) };
-    });
+    const rules = inheritIgnoreLayers(directory, inherited);
     try {
       const name = join(directory, ".gitignore"); const stat = await lstat(name);
       if (!stat.isFile() || stat.isSymbolicLink()) return;
@@ -188,16 +151,6 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
       if (signal?.aborted) throw error;
       return (error as NodeJS.ErrnoException).code === "ENOENT" ? rules : undefined;
     }
-  };
-  const ignored = (name: string, directory: boolean, rules: IgnoreLayer[]) => {
-    let excluded = false;
-    for (const rule of rules) {
-      const rel = normalizeSlashes(relative(rule.base, name));
-      if (!rel || rel === ".." || rel.startsWith("../")) continue;
-      const test = rule.matcher.test(rel + (directory ? "/" : ""));
-      if (test.ignored) excluded = true; else if (test.unignored) excluded = false;
-    }
-    return excluded;
   };
   const ancestors: string[] = [];
   for (let parent = scope.type === "file" ? dirname(scope.path) : scope.path; parent !== scope.root; parent = dirname(parent)) ancestors.unshift(parent);

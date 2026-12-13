@@ -436,6 +436,7 @@ export async function createDefaultDeps(options: DefaultDepsOptions = {}): Promi
       profile: "interactive",
       ...(agentPromptPolicy !== undefined ? { agentPromptPolicy } : {}),
       ...(contextSummary !== undefined ? { contextSummary } : {}),
+      ...(process.env.HARNESS_LOCAL_JS_DEFINITION === "1" ? { localJsDefinition: true } : {}),
       modelProvider,
       model: resolveInteractiveModelRef(modelProvider, options.model),
       ...(memoryEnabled ? { featureFlags: { memory: true, learning: true } } : {}),

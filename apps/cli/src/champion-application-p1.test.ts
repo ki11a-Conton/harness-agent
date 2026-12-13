@@ -70,6 +70,23 @@ async function writePendingState(candidateId: string): Promise<ChampionState> {
 }
 
 for (const runtimeEntrypoint of ["cli", "web"] as const) {
+  it(`${runtimeEntrypoint} isolates the opt-in definition tool schema from champion proofs`, async () => {
+    await writePendingState("tool_call_efficiency_v1");
+    const before = await readChampionStateFile(statePath);
+    const result = await createHarnessWithChampion({
+      runtimeEntrypoint, baseConfig: { ...baseConfig(), localJsDefinition: true }, stateFilePath: statePath,
+    });
+    try {
+      expect(result.status).toBe("navigationChallenger");
+      expect(result.proof).toBeNull();
+      expect(result.harness.resolvedConfig.value.localJsDefinition).toBe(true);
+      expect(result.harness.registry.get("symbol_search")!.inputSchema.safeParse({
+        mode: "definition", path: "caller.ts", symbol: "solve", line: 2, column: 1,
+      }).success).toBe(true);
+      expect(await readChampionStateFile(statePath)).toEqual(before);
+    } finally { await result.harness.close(); }
+  });
+
   it(`P07: ${runtimeEntrypoint} coding challenger does not attest an unmeasured champion combination`, async () => {
     await writePendingState("tool_call_efficiency_v1");
     const before = await readChampionStateFile(statePath);

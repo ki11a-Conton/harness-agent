@@ -24,6 +24,7 @@ import {
   SandboxManager,
 } from "@ar/security";
 import type { ToolRegistry } from "./registry.js";
+import { needsReadGuard, type GuardedReadContext } from "./secondary-read.js";
 import { utf8Prefix } from "./process/utf8-output.js";
 import { BoundedToolOutput } from "./bounded-tool-output.js";
 
@@ -350,7 +351,24 @@ export class ToolOrchestrator {
         bodyStarted = true;
         let result: ToolResult;
         try {
-          result = await this.runBounded(tool, args, request, context);
+          let execution: GuardedReadContext = context;
+          if (needsReadGuard in tool && surface.resource === "file" && surface.action === "read") {
+            // Only the explicit target passed the approval gate above. Every
+            // inferred path must independently be allowed, never auto-approved.
+            execution = { ...context, canReadFile: async target => {
+              const read = { action: "read" as const, resource: "file", target };
+              if (target !== surface.target) {
+                const permission = await this.permission.evaluate({
+                  ...read, agentId: request.agentId, sessionId: request.sessionId, turnId: request.turnId,
+                }, this.effectivePolicy(context.permissions, tool.risk, read));
+                if (permission.effect !== "allow") return false;
+              }
+              const sandbox = this.evaluateSandbox(context, read);
+              if (!sandbox.allowed) await this.emitSecurityDenial(request, context, sandbox, read);
+              return sandbox.allowed;
+            } };
+          }
+          result = await this.runBounded(tool, args, request, execution);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           // The body ran (or may have): a throw is NOT "not executed".

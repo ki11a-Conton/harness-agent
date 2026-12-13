@@ -67,6 +67,8 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 
 同一文件的多个片段可以一次读取。例如 `{"path":"src/config.ts","ranges":[{"startLine":3,"endLine":5},{"startLine":81,"endLine":89}],"versioned":true}` 返回这两个片段和一个全文 SHA-256，可用于后续编辑。`ranges` 使用从 1 开始的闭区间，结果按行号排序，重叠区间合并。所有片段的正文共用 `maxBytes`，默认 50 KiB。行号越界或超出预算时，工具会提示调整请求。
 
+多个 JS/TS 文件有同名函数时，可在启动 CLI 或 Web 前设置 `HARNESS_LOCAL_JS_DEFINITION=1`，新建会话后让 `symbol_search` 从调用位置沿相对导入查找定义。这个只读实验默认关闭。[调用示例、限制与离线对照](research/local-js-definition.md)
+
 只需要匹配文件的路径时，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"outputMode":"files","maxResults":20}`。`files` 中的路径相对于当前工作目录，可直接传给 `read_file`。此模式下，`summary.complete` 表示匹配文件清单是否完整。文件数或输出字节数超限都会保留已找到的完整路径，并将清单标为不完整。
 
 要找引用集中在哪些文件，可以调用 `grep_search`，例如 `{"path":"src","fileGlob":"*.ts","pattern":"createSession","literal":true,"outputMode":"count","maxResults":5}`。工具扫描所选范围内符合条件的文本文件，按匹配行数从多到少返回 `counts`。同一行多次命中只计一行。同分时按相对路径排序。每项包含 `file` 和 `matchingLines`，不包含源码。可以用返回的路径进一步搜索或调用带版本的 `read_file`。

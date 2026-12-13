@@ -17,6 +17,8 @@ export interface IndexedSourceReadOptions {
   root: string;
   realRoot: string;
   maxBytes?: number;
+  /** Parsing must not silently replace bytes and return a hash for different content. */
+  strictUtf8?: boolean;
 }
 
 const samePath = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -66,7 +68,8 @@ export async function readIndexedSource(path: string, options: IndexedSourceRead
       throw new IndexedSourceError("SOURCE_CHANGED", "source changed during read");
     }
     signal.throwIfAborted();
-    return buffer.subarray(0, count).toString(options.encoding);
+    const bytes = buffer.subarray(0, count);
+    return options.strictUtf8 ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) : bytes.toString(options.encoding);
   } finally {
     await handle.close();
   }
