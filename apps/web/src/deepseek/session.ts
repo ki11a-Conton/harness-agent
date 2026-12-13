@@ -109,6 +109,10 @@ export function createSessionService(host: SessionHost) {
     signal.throwIfAborted();
     const current = await session(id);
     const details = await meta(id, signal);
+    // Resolving the agent also waits for or repairs terminal publication.
+    // Snapshot after that fence, or the first cursor can omit its own turn/end.
+    signal.throwIfAborted();
+    const agentPreset = (await host.harness.runtime.getSessionAgent(id)).name;
     // Read source events after messages. Replay holds a commit barrier when the matching message has not appeared yet.
     const messages = await host.harness.store.listMessages(id);
     const displayTexts: Record<string, string> = {};
@@ -151,7 +155,6 @@ export function createSessionService(host: SessionHost) {
         }
       }
     }
-    const agentPreset = (await host.harness.runtime.getSessionAgent(id)).name;
     const visible = admissionBarrier === undefined ? events : events.filter(event => event.sequence < admissionBarrier);
     // This is a complete owner journal, including every retired prefix. Its
     // first observed event cannot prove a baseline: accepting it would conceal

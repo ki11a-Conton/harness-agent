@@ -7,6 +7,7 @@ import { createHarness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
 import { createRuntimeRpc } from "@ar/gateway";
 import { createHostTools } from "./host-tools.js";
+import type { SessionPage } from "./projections.js";
 import { createSessionService, type SessionHost } from "./session.js";
 import { createSessionReferences, sessionMention } from "./session-references.js";
 
@@ -134,6 +135,37 @@ it("a cancelled candidate query and snapshot stop before metadata or source proc
   await expect(references.candidates({ agentId: id, query: "" }, signal)).rejects.toThrow("User stopped");
   await expect(references.prepare(id, [{ text: sessionMention("session_other", "other"), references: true }], signal)).rejects.toThrow("User stopped");
 });
+
+it.each(["session/projections", "session/codingStatus"])("%s includes the terminal event repaired by its very first read", async endpoint => {
+  const s = await setup(), sessionId = await s.create();
+  const turn = await s.harness.runtime.startTurn(sessionId, "Keep this completed answer");
+  const append = s.harness.events.appendNew.bind(s.harness.events);
+  s.harness.events.appendNew = async event => {
+    if (event.turnId === turn.id && event.type === "turn.completed") throw new Error("terminal publication interrupted");
+    return append(event);
+  };
+  try {
+    await expect(s.harness.runtime.runTurn(sessionId, turn.id, s.signal)).rejects.toThrow("terminal publication interrupted");
+  } finally { s.harness.events.appendNew = append; }
+  const committed = await s.harness.store.getTurn(turn.id);
+  expect(committed).toMatchObject({ status: "completed", terminalOutcome: { eventId: expect.any(String) } });
+  const terminals = async () => (await s.harness.events.list(sessionId)).filter(event => event.type === "turn.completed");
+  expect(await terminals()).toHaveLength(0);
+
+  // Freeze the first cursor: polling for a later projection would hide the stale read.
+  const address = { kind: "session", sessionId };
+  const first = await s.call(endpoint, { request: endpoint === "session/projections" ? { sessionId } : { address } });
+  expect(await terminals()).toMatchObject([{ id: committed!.terminalOutcome!.eventId, turnId: turn.id }]);
+  if (endpoint === "session/codingStatus") expect(first.status).toBe("completed");
+  const throughSeq = endpoint === "session/projections" ? first.asOfSeq : first.cursor;
+  const page = await s.call("session/page", { request: { address, throughSeq } }) as SessionPage;
+  const ends = page.records.filter(record => record.event.type === "turn/end");
+  expect(ends).toMatchObject([{ event: { data: { reason: { kind: "completed" } } } }]);
+  const { sessionId: branch } = await s.call("session/fork", { request: { sessionId, atSeq: ends[0]!.event.seq } });
+  expect((await s.harness.store.listMessages(branch)).map(m => m.content)).toEqual(["Keep this completed answer", "A real prior assistant answer"]);
+  expect(await terminals()).toHaveLength(1);
+  expect(s.requests).toHaveLength(1);
+}, 10_000);
 
 it("forks at an earlier completed Web turn without copying or rerunning later work", async () => {
   const s = await setup(), parent = await s.create();
