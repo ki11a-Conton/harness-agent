@@ -81,6 +81,23 @@ it("mention submission reaches the real model with a bounded quoted snapshot and
   expect((await s.harness.store.listMessages(target)).find(message => message.role === "user")?.content).not.toContain("LATER_CHANGE");
 });
 
+it("content search matches visible prompts, not the quoted model context, including after a fork", async () => {
+  const s = await setup(), source = await s.create(), target = await s.create();
+  await s.prompt(source, "Blueberry checklist");
+  await s.prompt(target, "Continue from " + sessionMention(source, "Project notes"));
+  const fork = await s.call("session/fork", { request: { sessionId: target } });
+  const reopened = createSessionService(s.host);
+  cleanup.push(() => reopened.close());
+  const search = (query: string) => reopened.call("session/search", { request: { query } }, s.signal);
+  expect(await search("blueberry")).toEqual({ items: [{ sessionId: source, snippet: "Blueberry checklist" }], hasMore: false });
+  const visible = await search("PROJECT NOTES");
+  expect(visible).toEqual({ items: expect.arrayContaining([target, fork.sessionId].map(sessionId =>
+    ({ sessionId, snippet: "Continue from @Project notes" }))), hasMore: false });
+  expect(visible).toMatchObject({ items: { length: 2 } });
+  // A hidden match in the prompt must not mask a later visible assistant message.
+  expect(await search("prior assistant")).toMatchObject({ items: Array.from({ length: 3 }, () => ({ snippet: "A real prior assistant answer" })) });
+});
+
 it("malformed, self and unknown references never admit a task or issue a model call", async () => {
   const s = await setup(), id = await s.create();
   for (const [text, code] of [["@[bad](dsh-session:%%%)", "session/reference-invalid"], [sessionMention(id, "self"), "session/reference-self"],

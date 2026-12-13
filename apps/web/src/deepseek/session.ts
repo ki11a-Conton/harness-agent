@@ -37,6 +37,10 @@ export interface SessionHost {
   }>;
 }
 
+function displayTextOf(details: SessionMetadata, content: string): string | undefined {
+  return details.displayTexts?.[createHash("sha256").update(content).digest("hex")];
+}
+
 /** Full official session wire boundary over the actual single-owner Harness actor. */
 export function createSessionService(host: SessionHost) {
   const metadata = createSessionMetadataStore(host.dataDir);
@@ -78,7 +82,7 @@ export function createSessionService(host: SessionHost) {
     const messages = await host.harness.store.listMessages(id);
     const displayTexts: Record<string, string> = {};
     for (const message of messages) if (message.role === "user") {
-      const text = details.displayTexts?.[createHash("sha256").update(message.content).digest("hex")];
+      const text = displayTextOf(details, message.content);
       if (text !== undefined) displayTexts[message.id] = text;
     }
     const events = await host.harness.events.list(id);
@@ -224,7 +228,7 @@ export function createSessionService(host: SessionHost) {
     const details = await meta(id, signal);
     if (details.title) return details.title;
     if (!first) return undefined;
-    const text = details.displayTexts?.[createHash("sha256").update(first.content).digest("hex")] ?? first.content;
+    const text = displayTextOf(details, first.content) ?? first.content;
     return text.trim().replace(/\s+/gu, " ").slice(0, 80);
   });
 
@@ -369,11 +373,27 @@ export function createSessionService(host: SessionHost) {
         for (const row of await host.harness.store.listSessions()) {
           signal.throwIfAborted(); if (row.status === "failed") continue;
           const messages = await host.harness.store.listMessages(row.id);
-          const match = messages.find(message => message.role !== "system" && message.content.toLocaleLowerCase().includes(query));
-          if (match !== undefined) {
-            const points = Array.from(match.content); const prefix = Array.from(match.content.slice(0, match.content.toLocaleLowerCase().indexOf(query))).length;
+          let details: SessionMetadata | undefined;
+          for (const message of messages) {
+            if (message.role === "system" || message.contextCheckpoint !== undefined) continue;
+            let text = message.content;
+            let index = text.toLocaleLowerCase().indexOf(query);
+            if (index < 0) continue;
+            // References append model-only context to the visible prompt. Only
+            // candidate hits need the same display mapping used by session/page.
+            if (message.role === "user") {
+              details ??= await meta(row.id, signal);
+              const displayed = displayTextOf(details, text);
+              if (displayed !== undefined) {
+                text = displayed;
+                index = text.toLocaleLowerCase().indexOf(query);
+                if (index < 0) continue;
+              }
+            }
+            const points = Array.from(text); const prefix = Array.from(text.slice(0, index)).length;
             items.push({ sessionId: row.id, snippet: points.slice(Math.max(0, prefix - 80), Math.max(0, prefix - 80) + 240).join("") });
             if (items.length > 20) return { items: items.slice(0, 20), hasMore: true };
+            break;
           }
         }
         signal.throwIfAborted(); return { items, hasMore: false };
