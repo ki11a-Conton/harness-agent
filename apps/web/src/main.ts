@@ -128,6 +128,7 @@ async function startMain(lease: DataDirLease | undefined): Promise<number> {
     events: harness.events,
     store: harness.store,
     approvalStore: harness.approvalStore,
+    ...(dir ? { legacyReceiptPath: resolve(dir, "legacy-web-send-receipts.json") } : {}),
     deepseekServices: deepseek.services,
     deepseekHttp: deepseek.http,
   });

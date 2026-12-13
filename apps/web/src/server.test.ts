@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 ﻿import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -409,6 +410,41 @@ describe("WebServer HTTP", () => {
     const sessions = await h.store.listSessions();
     expect(sessions).toHaveLength(1);
     expect(h.bindings.get(USER)).toBe(sessions[0]!.id);
+  });
+
+  it("admits one turn for concurrent identical request IDs, but allows identical text with a fresh ID", async () => {
+    const h = await makeHarness();
+    const requestId = String(Date.now()) + "." + randomUUID();
+    const payload = { from: USER, text: "receipt fixture", requestId };
+    const send = () => postJson(h, "/api/messages", payload);
+    const concurrent = await Promise.all([send(), send()]);
+    expect(concurrent.some(r => r.status === 200)).toBe(true);
+    for (const r of concurrent) expect([200, 202]).toContain(r.status);
+    const status = await fetch(h.base + "/api/message-receipt?" + new URLSearchParams({ from: USER, requestId }));
+    expect(status.headers.get("cache-control")).toBe("no-store");
+    expect(await status.json()).toEqual({ status: "accepted" });
+    expect(await (await send()).json()).toEqual({ ok: true, status: "accepted" });
+    const other = await fetch(h.base + "/api/message-receipt?" + new URLSearchParams({ from: "other-from", requestId }));
+    expect(await other.json()).toEqual({ status: "unknown" });
+    const conflict = await postJson(h, "/api/messages", { ...payload, text: "different" });
+    expect(conflict.status).toBe(409);
+    const id = h.bindings.get(USER)!;
+    await expect.poll(async () => (await h.store.listTurns(id)).map(t => t.status)).toEqual(["completed"]);
+    const fresh = await postJson(h, "/api/messages", { ...payload, requestId: String(Date.now()) + "." + randomUUID() });
+    expect(fresh.status).toBe(200);
+    await expect.poll(async () => (await h.store.listTurns(id)).map(t => t.status)).toEqual(["completed", "completed"]);
+  });
+
+  it("does not confirm a failed admission, and does not dispatch its request ID again", async () => {
+    const h = await makeHarness();
+    let dispatches = 0;
+    h.adapter.onMessage(async () => { dispatches++; throw new Error("fixture admission failed"); });
+    const payload = { from: USER, text: "receipt fixture", requestId: String(Date.now()) + "." + randomUUID() };
+    const send = () => postJson(h, "/api/messages", payload);
+    for (let i = 0; i < 2; i++) {
+      const res = await send(); expect(res.status).toBe(202); expect(await res.json()).toEqual({ status: "unknown" });
+    }
+    expect(dispatches).toBe(1);
   });
 
   it("rejects non-command text on the commands endpoint", async () => {

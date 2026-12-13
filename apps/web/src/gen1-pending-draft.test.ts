@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
@@ -34,7 +35,7 @@ async function browser(storage = new Map([
   ["harness.web.froms", JSON.stringify([a, b])],
   ["harness.web.activeFrom", a],
   ["harness.web.drafts", JSON.stringify({ [b]: "bravo draft" })],
-])) {
+]), receipts?: Map<string, string>) {
   const nodes = new Map<string, Element>();
   function node(id: string) {
     if (!nodes.has(id)) nodes.set(id, new Element());
@@ -42,7 +43,9 @@ async function browser(storage = new Map([
   }
   const posts: { signal: AbortSignal; body: string; reply: (status: number) => void; abort: () => void }[] = [];
   const copied: string[] = [];
+  const receiptQueries: string[] = [];
   const globals = {
+    URLSearchParams, ...(receipts ? { crypto: { randomUUID } } : {}),
     navigator: { clipboard: { async writeText(value: string) { copied.push(value); } } },
     document: {
       getElementById: node, createElement: () => new Element(), createElementNS: () => new Element(),
@@ -59,11 +62,16 @@ async function browser(storage = new Map([
     },
     async fetch(path: string, options: { signal: AbortSignal; body: string }) {
       if (path === "/api/sessions" || path.startsWith("/api/history?")) return Response.json({});
+      if (path.startsWith("/api/message-receipt?")) {
+        receiptQueries.push(path);
+        const params = new URLSearchParams(path.split("?")[1]);
+        return Response.json({ status: receipts?.get(params.get("requestId")!) ?? "unknown" });
+      }
       if (path !== "/api/messages") throw new Error(path);
       // Separate navigation's abort signal from settlement so both races are deterministic.
       return new Promise<Response>((resolve, reject) => posts.push({
         signal: options.signal, body: options.body,
-        reply: (status) => resolve(Response.json({ ok: status === 200 }, { status })),
+        reply: (status) => resolve(Response.json({ ok: status === 200, ...(receipts ? { status: status === 200 ? "accepted" : "unknown" } : {}) }, { status })),
         abort: () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
       }));
     },
@@ -75,7 +83,7 @@ async function browser(storage = new Map([
   const input = node("input");
   function type(value: string) { input.value = value; input.listeners.get("input")!(); }
   function send(message = prompt) { type(message); return app.sendMessage(); }
-  return { storage, posts, node, input, type, send, navigate: app.switchSession, refresh: app.refresh, copied,
+  return { storage, posts, node, input, type, send, navigate: app.switchSession, refresh: app.refresh, copied, receiptQueries,
     drafts: () => JSON.parse(storage.get("harness.web.drafts")!) };
 }
 
@@ -279,4 +287,39 @@ it("does not revive an unconfirmed prompt after the user clears the restored dra
   expect(notices).toHaveLength(1);
   expect(notices[0]?.children.some((node) => node.textContent === prompt)).toBe(true);
   expect(reloaded.posts).toHaveLength(0);
+});
+
+
+it("checks a saved request ID after reload, then removes only its accepted warning without replay", async () => {
+  const statuses = new Map<string, string>();
+  const web = await browser(undefined, statuses);
+  const send = web.send();
+  const requestId = JSON.parse(web.posts[0]!.body).requestId;
+  expect(requestId).toMatch(/^\d{13}\./);
+  web.posts[0]!.reply(202);
+  await send;
+  expect(web.node("message-list").children[0]?.textContent).toContain("未确认");
+  expect(web.input.value).toBe("");
+  web.type("new untouched draft");
+  statuses.set(requestId, "accepted");
+  const reloaded = await browser(new Map(web.storage), statuses);
+  await expect.poll(() => reloaded.node("message-list").children.some(n => n.textContent.includes("未确认"))).toBe(false);
+  expect(reloaded.receiptQueries[0]).toContain(requestId);
+  expect(reloaded.input.value).toBe("new untouched draft");
+  expect(reloaded.drafts()[a]).toBe("new untouched draft");
+  expect(reloaded.posts).toHaveLength(0);
+});
+
+it("keeps an unknown receipt across reloads and gives intentional duplicate text a new ID", async () => {
+  const statuses = new Map<string, string>();
+  const web = await browser(undefined, statuses);
+  const send = web.send();
+  web.posts[0]!.abort(); await send;
+  const reloaded = await browser(new Map(web.storage), statuses);
+  expect(reloaded.node("message-list").children[0]?.textContent).toContain("未确认");
+  expect(reloaded.posts).toHaveLength(0);
+  const retry = reloaded.send(prompt);
+  expect(JSON.parse(reloaded.posts[0]!.body).requestId).not.toBe(JSON.parse(web.posts[0]!.body).requestId);
+  reloaded.posts[0]!.reply(200); await retry;
+  expect(reloaded.node("message-list").children.some(n => n.textContent.includes("未确认"))).toBe(true);
 });

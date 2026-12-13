@@ -8,6 +8,7 @@ const LS_UNCONFIRMED = "harness.web.unconfirmed";
 const LS_THEME = "harness.web.theme";
 const LS_SIDEBAR = "harness.web.sidebarCollapsed";
 const FROM_RE = /^[A-Za-z0-9-]{8,64}$/;
+const RECEIPT_ID_RE = /^[0-9]{13}\.[0-9a-f-]{36}$/;
 const $ = (id) => document.getElementById(id);
 const state = {
   froms: loadFroms(),
@@ -79,21 +80,52 @@ function saveDraft(from, text) {
 // Keep the original composition separate: the user can type a new draft
 // before the POST settles. A navigation abort does not prove non-delivery.
 function forgetUnconfirmed(from, item) {
-  const remaining = state.unconfirmed.get(from).filter((entry) => entry !== item);
+  const remaining = (state.unconfirmed.get(from) ?? []).filter((entry) => entry !== item);
   if (remaining.length) state.unconfirmed.set(from, remaining);
   else state.unconfirmed.delete(from);
   saveRecord(LS_UNCONFIRMED, state.unconfirmed);
 }
+function hasReceipt(item) {
+  return !item.rejected && typeof item.requestId === "string" && RECEIPT_ID_RE.test(item.requestId);
+}
+function newSendId() {
+  try { return String(Date.now()) + "." + crypto.randomUUID(); }
+  catch { return undefined; } // Older clients still use the original recovery notice.
+}
+function receiptButton(view, item, notice, autoCheck) {
+  const button = el("button", "copy-button", "查发送状态");
+  button.type = "button";
+  const check = async () => {
+    if (button.disabled || !isCurrent(view) || view.recoveryNotices.get(item) !== notice) return;
+    button.disabled = true;
+    try {
+      const query = new URLSearchParams({ from: view.from, requestId: item.requestId });
+      const res = await fetch("/api/message-receipt?" + query, { cache: "no-store", signal: view.controller.signal });
+      if (!res.ok || (await res.json())?.status !== "accepted") return;
+      if (!isCurrent(view) || view.recoveryNotices.get(item) !== notice) return;
+      view.recoveryNotices.delete(item);
+      forgetUnconfirmed(view.from, item);
+      notice.remove();
+      void loadHistoryForView(view);
+    } catch { /* A missing response cannot prove whether the message was accepted. */ }
+    finally { button.disabled = false; }
+  };
+  button.addEventListener("click", () => void check());
+  notice.append(button);
+  if (autoCheck) void check();
+}
 function recoverUnconfirmed(from) {
   const view = state.view;
   const active = view?.from === from && isCurrent(view);
+  let automaticChecks = 0;
   for (const item of state.unconfirmed.get(from) ?? []) {
     const prior = active && view.recoveryNotices.get(item);
     if (state.pendingPosts.get(from) === item || (prior && $("message-list").contains(prior))) continue;
-    if (!item.copyOnly && !state.drafts.has(from)) saveDraft(from, item.text);
+    const lookup = hasReceipt(item);
+    if (!lookup && !item.copyOnly && !state.drafts.has(from)) saveDraft(from, item.text);
     if (!active) continue;
     const input = $("input");
-    if (!item.copyOnly && !input.value) {
+    if (!lookup && !item.copyOnly && !input.value) {
       input.value = item.text;
       resizeInput();
     }
@@ -119,6 +151,7 @@ function recoverUnconfirmed(from) {
         notice.remove();
       });
       notice.append(el("div", "", item.text), copyButton("复制消息", () => item.text, view), dismiss);
+      if (lookup) receiptButton(view, item, notice, automaticChecks++ < 8);
     }
     appendNode(notice);
   }
@@ -664,7 +697,8 @@ async function sendMessage() {
   const draft = input.value;
   const text = draft.trim();
   if (!view || !isCurrent(view) || !text || view.historyLoading || state.pendingPosts.has(view.from)) return;
-  const token = { text: draft };
+  const requestId = newSendId();
+  const token = { text: draft, requestId };
   state.pendingPosts.set(view.from, token);
   const row = appendUserBubble(text, undefined, view);
   const optimistic = { row, text };
@@ -676,8 +710,8 @@ async function sendMessage() {
   resizeInput();
   updateControls(view);
   try {
-    const res = await postJson("/api/messages", { from: view.from, text }, view);
-    if (res.ok) {
+    const res = await postJson("/api/messages", { from: view.from, text, requestId }, view);
+    if (res.ok && res.status === 200 && (!requestId || res.body?.status === "accepted")) {
       forgetUnconfirmed(view.from, token);
       return;
     }

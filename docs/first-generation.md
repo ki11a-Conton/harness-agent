@@ -53,6 +53,8 @@ Web 从项目目录启动，显式选择持久目录与验收：
 HARNESS_DATA_DIR=/path/to/web-sessions HARNESS_AGENT_PROMPT=coding-v1 HARNESS_VERIFY_COMMAND="npm test" node /path/to/harness-agent-1.9.0/agent.mjs web
 ```
 
+旧版 Web（`/legacy/`）为每次发送保留独立请求 ID。断线或刷新后只查询发送回执，不会自动重发。已接收仅代表任务已启动或排队，不代表已经完成；查不到回执时会保留「未确认」提示，可手动再查。配置 `HARNESS_DATA_DIR` 时，服务重启后仍可查询近期回执。
+
 打开 `http://127.0.0.1:8787`。清空浏览器存储后，后端持久会话仍可在侧栏找回；同一会话可在多个标签页订阅。模型 key 缺失时启动仅为 stub，发送任务会明确失败，不声称完成编码。没有配置 verification 时只得到 unverified 完成，不能当测试通过。
 
 CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台机器、同一网络命名空间内，一个目录只能由一个宿主进程使用；并行启动可用不同数据目录。占用冲突会在加载审批记录前拒绝，进程崩溃后 OS 自动释放。该本机机制不是跨机器/NFS锁，直接 SDK 宿主须自行保证其 store 的单写者约束。
