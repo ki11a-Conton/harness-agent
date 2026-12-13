@@ -199,16 +199,16 @@ async function create(
   };
 }
 it("default-off leaves the old tool list, prompt and blocking execution unchanged", async () => {
-  // Check completion at the next model request rather than spending 900 ms
-  // of the same 10 s turn on a sleep. Keep the real child, journal and verifier.
-  const f = await create(false, "finish", {}, 0);
+  // Isolate blocking exec from state fsync latency within the same 10 s
+  // budget. The next case exercises the persistent command journal.
+  const f = await create(false, "finish", { dataDir: undefined }, 0);
   try {
     expect(f.h.managedCommands).toBeUndefined();
     expect(f.h.registry.has("exec_start")).toBe(false);
     expect(f.h.agents[0]!.systemPrompt).not.toContain("Managed commands:");
     const result = await f.run();
     if (result.status !== "completed") {
-      // Offsets distinguish slow child startup from journal, model and
+      // Offsets distinguish slow child startup from model and
       // verification delays. Never include raw commands, paths or tool output.
       const elapsedMs = Date.now() - f.turn.startedAt;
       const markerMs = (name: string) => stat(join(f.cwd, name)).then(
