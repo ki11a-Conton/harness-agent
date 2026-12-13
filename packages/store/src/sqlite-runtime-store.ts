@@ -68,6 +68,35 @@ export interface SqliteRuntimeStoreOptions {
 export const RUNTIME_DB_FILE_NAME = "runtime.db";
 export const RUNTIME_SCHEMA_VERSION = 1;
 
+const BUSY_TIMEOUT_MS = 5000;
+const SQLITE_BUSY = 5;
+
+function configureWal(db: DatabaseSync): void {
+  const timeout = `PRAGMA busy_timeout=${BUSY_TIMEOUT_MS};`;
+  db.exec(timeout);
+  const deadline = performance.now() + BUSY_TIMEOUT_MS;
+  try {
+    db.exec("PRAGMA journal_mode=WAL;");
+  } catch (error) {
+    // Two openers can both read a rollback-mode header. SQLite may refuse
+    // the second lock upgrade immediately to avoid a deadlock. Wait for the
+    // owner with the remaining budget, then verify its work, never replay it.
+    const remaining = Math.floor(deadline - performance.now());
+    if ((error as { errcode?: number })?.errcode !== SQLITE_BUSY || db.isTransaction || remaining <= 0) throw error;
+    db.exec(`PRAGMA busy_timeout=${remaining};`);
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") throw error;
+      } finally {
+        db.exec("ROLLBACK");
+      }
+    } finally {
+      db.exec(timeout);
+    }
+  }
+}
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -187,14 +216,15 @@ export class SqliteRuntimeStore
     } else {
       throw new Error("SqliteRuntimeStore: one of `db` or `dataDir` is required");
     }
-    this.db.exec("PRAGMA journal_mode=WAL;");
+    configureWal(this.db);
     this.db.exec("PRAGMA synchronous=NORMAL;");
-    this.db.exec("PRAGMA busy_timeout=5000;");
     this.db.exec(SCHEMA_SQL);
     const row = this.db.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get();
     if (row === undefined) {
+      // Recheck under the INSERT's write lock; another opener may have
+      // initialized the schema since our read. Never replace its marker.
       this.db
-        .prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+        .prepare("INSERT INTO schema_migrations (version, applied_at) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations)")
         .run(RUNTIME_SCHEMA_VERSION, Date.now());
     }
     this.askUser = {

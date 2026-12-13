@@ -44,6 +44,21 @@ describe("symbol_search across languages and context budgets", () => {
     expect(await names("import")).toEqual([]);
   });
 
+  it.each(["mts", "cts"])("indexes imports and usage in .%s in the default lexical search", async ext => {
+    const file = `入口.${ext}`;
+    await fs.writeFile(join(root, "config.ts"), "export function resolveConfig() { return {}; }");
+    await fs.writeFile(join(root, file), "import { resolveConfig } from './config.js';\nconst config = resolveConfig();");
+    await fs.mkdir(join(root, "dist"));
+    await fs.writeFile(join(root, "dist", file), "resolveConfig();");
+    for (const scope of [".", file]) {
+      const result = await run({ symbol: "resolveConfig", path: scope });
+      expect(result.hits.filter(hit => hit.file === file)).toMatchObject([
+        { line: 1, kind: "import" }, { line: 2, kind: "reference" },
+      ]);
+      expect(result).toMatchObject({ complete: true, filesIndexed: scope === "." ? 2 : 1 });
+    }
+  });
+
   it("returns the Python definition as well as a same-name TypeScript hit", async () => {
     await fs.writeFile(join(root, "frontend.ts"), "export const SharedSymbol = 1;\n");
     await fs.writeFile(join(root, "worker.py"), "def SharedSymbol():\n    return 2\n");

@@ -1,13 +1,14 @@
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, rm, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import vm from "node:vm";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
 import type { AgentEvent, ApprovalRequest, ModelProvider, SessionId, TurnId } from "@ar/contracts";
 import { createDeepseekComposition } from "./composition.js";
-import { projectSessionHistory } from "./projections.js";
+import { projectSessionHistory, type SessionHistoryRecord } from "./projections.js";
 import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -79,6 +80,36 @@ async function runUntilApproval(owner: Harness, actor: Awaited<ReturnType<Harnes
   await Promise.race([ready, running.then(outcome => { throw new Error(`Turn settled before requesting approval: ${outcome.status}`); })]);
   return { running };
 }
+
+it("the production workspace owner carries the earlier fork boundary into its native session", async () => {
+  let calls = 0;
+  const provider: ModelProvider = { id: "workspace-fork", listModels: async () => [{ id: "scripted-model" }],
+    createClient: () => ({ async *generate() { calls++; yield* ScriptedModelProvider.text("Real composition answer"); } }),
+  };
+  const stack = await fixture(provider);
+  const service = stack.composition.sessions;
+  const workspace = await stack.composition.workspace.call("workspace/create", { request: { path: stack.secondary } }, signal()) as { workspace: { workspaceId: string } };
+  const parent = await stack.createSession(workspace.workspace.workspaceId);
+  const harness = stack.composition.harness;
+  const actor = await harness.sessions.load(parent);
+  const send = async (text: string) => {
+    const turn = await actor.createTurn({ sessionId: parent, text });
+    expect((await actor.runTurn(turn.id)).status).toBe("completed");
+  };
+  await send("The initial secondary-workspace conversation");
+  const { asOfSeq } = await service.call("session/projections", { request: { sessionId: parent } }, signal()) as { asOfSeq: number };
+  const page = await service.call("session/page", { request: { address: { kind: "session", sessionId: parent }, throughSeq: asOfSeq } }, signal()) as { records: Array<{ event: { seq: number; type: string } }> };
+  const atSeq = page.records.find(record => record.event.type === "turn/end")!.event.seq;
+  await send("A later decision not part of the branch");
+  const { sessionId } = await service.call("session/fork", { request: { sessionId: parent, atSeq } }, signal()) as { sessionId: SessionId };
+  expect(await stack.composition.owners.ownerOf(sessionId)).toBe(await stack.composition.owners.ownerOf(parent));
+  expect(await harness.store.getSession(sessionId)).toMatchObject({ parentId: parent, cwd: stack.secondary });
+  expect((await harness.store.listMessages(sessionId)).map(message => message.content))
+    .toEqual(["The initial secondary-workspace conversation", "Real composition answer"]);
+  expect(await harness.store.listTurns(sessionId)).toHaveLength(0);
+  expect(await harness.store.listTurns(parent)).toHaveLength(2);
+  expect(calls).toBe(2);
+});
 
 it("actual composed event generations survive private host identities and emit only visible sessions", async () => {
   const stack = await fixture(); const id = await stack.createSession(); const controller = new AbortController();
@@ -377,4 +408,62 @@ it("review PR13: an idle replaced stable draft owner must not replay the full ph
     controller.abort(); await running.catch(error => { if (error?.name !== "AbortError") throw error; }); spy.mockRestore();
   }
   expect(fullPhysicalReads).toBeLessThanOrEqual(1);
+});
+
+// Run the shipped conversation assembler and assistant renderer, stopping at
+// the view-node boundary. Counting assistant/message records alone misses
+// collisions in the client's per-step render keys.
+async function chatReplies(records: SessionHistoryRecord[]): Promise<string[]> {
+  async function region(name: string, from: string, to: string) {
+    const source = await readFile(new URL(`../../public/deepseek/harness-brand/plugins/dsh-client-ui-${name}/client.js`, import.meta.url), "utf8");
+    const start = source.indexOf("//#region lib/types/client/" + from);
+    const end = source.indexOf("//#region lib/types/client/" + to, start);
+    if (start < 0 || end <= start) throw new Error("Missing client region: " + from);
+    return source.slice(start, end);
+  }
+  const assembler = await region("conversation", "contract/conversation.js", "conversation/definition-registry.js");
+  const renderer = await region("chat", "conversation-nodes/common.js", "contract/chat-nodes.js");
+  return vm.runInNewContext(assembler + renderer + `
+    const engine = new ConversationNodeAssembler(
+      { entries: () => [assistantDefinition], fallbackEntry: () => undefined },
+      { entries: () => [{ target: "chat", create: () => ({ replace: ({ nodes }) => nodes }) }] });
+    engine.replaceWindow(records, false);
+    engine.activateTarget("chat");
+    engine.snapshot("chat").filter(node => node.visibility === "visible").map(node => node.data.blocks[0].text);
+  `, { records });
+}
+
+it("the shipped chat keeps every copied assistant reply when forking after multiple turns", async () => {
+  let calls = 0;
+  const provider: ModelProvider = { id: "fork-render", listModels: async () => [{ id: "scripted-model" }],
+    createClient: () => ({ async *generate() { yield* ScriptedModelProvider.text("Answer " + ++calls); } }),
+  };
+  const stack = await fixture(provider);
+  const { sessions, harness } = stack.composition;
+  const parent = await stack.createSession();
+  const send = async (sessionId: SessionId, text: string) => {
+    const actor = await harness.sessions.load(sessionId);
+    const turn = await actor.createTurn({ sessionId, text });
+    expect((await actor.runTurn(turn.id)).status).toBe("completed");
+  };
+  const page = async (sessionId: SessionId) => {
+    const { asOfSeq } = await sessions.call("session/projections", { request: { sessionId } }, signal()) as { asOfSeq: number };
+    const result = await sessions.call("session/page", { request: { address: { kind: "session", sessionId }, throughSeq: asOfSeq } }, signal()) as { records: SessionHistoryRecord[] };
+    return result.records;
+  };
+  await send(parent, "First topic");
+  await send(parent, "Second topic");
+  const atSeq = (await page(parent)).findLast(record => record.event.type === "turn/end")!.event.seq;
+  await send(parent, "Leave this out");
+  const { sessionId: branch } = await sessions.call("session/fork", { request: { sessionId: parent, atSeq } }, signal()) as { sessionId: SessionId };
+  const seed = await page(branch);
+  expect(seed.filter(record => record.event.type === "assistant/message")).toHaveLength(2);
+  expect(seed.some(record => record.event.type === "turn/start" || record.event.type === "step/start")).toBe(false);
+  expect(await chatReplies(seed)).toEqual(["Answer 1", "Answer 2"]);
+  expect(calls).toBe(3);
+  await send(branch, "Continue here");
+  const fresh = await page(branch);
+  expect(fresh.slice(0, seed.length)).toEqual(seed);
+  expect(await chatReplies(fresh)).toEqual(["Answer 1", "Answer 2", "Answer 4"]);
+  expect(await harness.store.listTurns(branch)).toHaveLength(1);
 });

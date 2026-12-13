@@ -107,13 +107,14 @@ it("omitting queryPath preserves the existing broad-map result shape", async () 
 
 it.each([
   { symbol: "renderInvoice", term: "renderInvoice" },
+  { symbol: "resolveConfig", term: "`resolveConfig`", declaration: "export const { parse: resolveConfig } = makeResolver();" },
   { symbol: "render_invoice", term: "render_invoice" },
   { symbol: "dispatch", term: "`dispatch`" },
-])("prioritizes the exact $symbol declaration ahead of repeated partial matches", async ({ symbol, term }) => {
+])("prioritizes the exact $symbol declaration ahead of repeated partial matches", async ({ symbol, term, declaration }) => {
   const definitions = (count: number) => Array.from({ length: count }, (_, n) =>
     `export function ${symbol}_old${n}() { return 0; }\n`).join("");
   const root = await fixture({
-    "src/target.ts": definitions(9) + `export function ${symbol}() { return 42; }\n`,
+    "src/target.ts": definitions(9) + (declaration ?? `export function ${symbol}() { return 42; }\n`),
     "src/caller.ts": `import { ${symbol} } from "./target.js";\nexport const value = ${symbol}();\n`,
     "outside/other.ts": `export function ${symbol}() { return -1; }\n`,
     ...Object.fromEntries(Array.from({ length: 6 }, (_, n) => [`src/archive-${n}.ts`, definitions(15)])),

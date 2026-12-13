@@ -2,6 +2,8 @@ import { resolve } from "node:path";
 import type { Session } from "@ar/contracts";
 import type { AgentSummary } from "@ar/gateway";
 import { runSessionTurn, type CommandDeps, type CommandResult } from "./commands.js";
+import { chatResumeLines } from "./chat-resume.js";
+import { chatChanges } from "./chat-changes.js";
 
 export interface ChatArguments { cwd: string; resume?: string; verificationCommand?: string }
 
@@ -52,7 +54,8 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
       session = await deps.rpc.request("session.resume", { sessionId: previous.id }) as Session;
       const history = await deps.store.listMessages(session.id);
       for (const message of history.filter(message => message.role === "user" || message.role === "assistant" && message.content)) {
-        host.write(`${message.role === "user" ? "you" : "agent"}: ${message.content}`);
+        const speaker = message.role === "user" ? "you" : message.incomplete ? "agent [incomplete]" : "agent";
+        host.write(`${speaker}: ${message.content}`);
       }
     } else session = await create();
     host.write(`chat: session ${session.id}`);
@@ -80,11 +83,19 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
       if (text === undefined || text.trim() === "/quit" || text.trim() === "/exit") break;
       if (!text.trim()) continue;
       if (text.trim() === "/help") {
-        host.write("/help  /status  /new  /quit; approvals require exactly allow or deny for one tool call.");
+        host.write("/help  /status  /changes  /new  /quit; approvals require exactly allow or deny for one tool call.");
         continue;
       }
       if (text.trim() === "/status") {
         host.write(`session: ${session.id}\nproject: ${session.cwd}\nmodel: ${session.model.providerId}/${session.model.modelId}`);
+        continue;
+      }
+      if (/^\/changes(?:\s|$)/u.test(text.trim())) {
+        if (text.trim() !== "/changes") host.write("usage: /changes");
+        else {
+          try { for (const line of await chatChanges(session, deps)) host.write(line); }
+          catch { host.write("changes unavailable: could not read the session journal"); }
+        }
         continue;
       }
       if (text.trim() === "/new") {
@@ -99,7 +110,7 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
         for (const line of result.lines) host.write(line);
       } finally { host.endTurn(); }
     }
-    return { exitCode, lines: [`chat closed: session ${session.id}; resume with agent chat ${JSON.stringify(session.cwd)} --resume ${session.id}`] };
+    return { exitCode, lines: [`chat closed: session ${session.id}`, ...chatResumeLines(session, deps)] };
   } catch (error) {
     return { exitCode: 1, lines: [`agent chat: ${error instanceof Error ? error.message : String(error)}`] };
   }

@@ -21,7 +21,7 @@
 import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
 import { promises as fs, type Dirent } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { matchNormalizedGlob, normalizePath } from "@ar/security";
+import { matchNormalizedSearchGlob, normalizePath } from "@ar/security";
 import { IndexedSourceError, readIndexedSource } from "./indexed-source-reader.js";
 import { GrepCounts, type GrepCountOutput } from "./grep-counts.js";
 import { RegexCountScanner, RegexScanner, SymbolRegexScanner, type GrepMatchPosition } from "./regex-scanner.js";
@@ -269,7 +269,7 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
       if (!filesOnly && !counts && hits.length >= maxHits) return false;
       if (fileGlob) {
         const candidate = matchesPath && scope.type === "directory" ? relFile.slice(scopeOffset) : basename(abs);
-        if (!matchNormalizedGlob(fileGlob, dotPrefix + candidate)) return;
+        if (!matchNormalizedSearchGlob(fileGlob, dotPrefix + candidate)) return;
       }
       const text = await read(abs);
       if (text === undefined) return;

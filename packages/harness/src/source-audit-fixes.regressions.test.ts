@@ -10,13 +10,21 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 let output = "";
-const records = new Map<string, { passed: boolean; error?: string }>();
+const records = new Map<string, { passed: boolean; error?: string; observed?: { settledTurnIds?: string[] } }>();
 beforeAll(async () => {
   output = await mkdtemp(join(tmpdir(), "harness-audit-acceptance-"));
   for (const script of ["acceptance.mjs", "web-acceptance.mjs"]) {
     await promisify(execFile)(process.execPath, [join(root, "scripts/research/source-audit-20261007", script)], {
       cwd: root, timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, OPENAI_API_KEY: "", OPENAI_MODEL: "", HARNESS_SOURCE_AUDIT_OUT: output },
+    }).catch((error: unknown) => {
+      // Preserve the cause, but put the fixture's bounded phase and error
+      // code on the first line that is visible in public CI annotations.
+      if (script === "web-acceptance.mjs" && error instanceof Error && "stderr" in error) {
+        const details = String(error.stderr).match(/^WEB_AUDIT_FAILURE phase=[A-Za-z0-9-]+ reason=[A-Za-z_]+(?: actual=\d+ expected=\d+)?$/gm);
+        if (details?.length) throw new Error(details.join("; ").slice(0, 200), { cause: error });
+      }
+      throw error;
     });
   }
   for (const filename of ["acceptance-results.json", "web-acceptance-results.json"]) {
@@ -32,5 +40,10 @@ for (let number = 1; number <= 21; number++) {
   it(`${id}: the audit's real counterexample now observes the required behavior`, () => {
     expect(records.has(id)).toBe(true);
     expect(records.get(id)?.passed, records.get(id)?.error).toBe(true);
+    if (id === "B15") {
+      const turns = records.get(id)?.observed?.settledTurnIds;
+      expect(turns).toHaveLength(2);
+      expect(new Set(turns).size).toBe(2);
+    }
   });
 }

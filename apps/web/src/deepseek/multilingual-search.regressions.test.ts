@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
+import { setup, signal } from "./test-support/pr8-fixtures.js";
 
 /** Exercise shipped filtering functions. Collaborators own visibility/recency;
  * installed browser acceptance separately checks navigation and actual RPCs. */
@@ -59,6 +60,21 @@ async function search(query: string, options: { archived?: string[]; content?: {
 }
 
 describe("actual workspace local search retains visibility and host content merge", () => {
+  it("finds a renamed session via its real list projection without using a content result slot", async () => {
+    const { service, harness, call, id } = await setup();
+    await call("session/prompt", { sessionId: id, requestId: "search", mode: "queue", content: [{ type: "text", text: "Plan a review" }] });
+    await expect.poll(async () => (await harness.store.listTurns(id))[0]?.status, { timeout: 10000 }).toBe("completed");
+    await call("session/rename", { sessionId: id, title: "  Blueberry   名称  " });
+    const { items } = await service.call("session/list", { _request: {} }, signal()) as {
+      items: Array<{ sessionId: string; running: boolean; blank: boolean; cwd: string; projections: { values: { title: string } } }>;
+    };
+    const list = items.map(row => ({ id: row.sessionId, title: row.projections.values.title, cwd: row.cwd, running: row.running, blank: row.blank }));
+    const query = "Blueberry 名称";
+    const content = await call("session/search", { query }) as { items: unknown[]; hasMore: boolean };
+    expect(content).toEqual({ items: [], hasMore: false });
+    expect((await search(query, { list, content })).items).toMatchObject([{ id, title: query }]);
+  });
+
   it.each(["web", "登录 修复", "修 登"])("finds the correct named session for %s", async query => {
     expect((await search(query)).items.map((s: { id: string }) => s.id)).toEqual(["a"]);
   });

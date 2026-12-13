@@ -7,6 +7,7 @@ import { createHarness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
 import { createRuntimeRpc } from "@ar/gateway";
 import { createHostTools } from "./host-tools.js";
+import type { SessionPage } from "./projections.js";
 import { createSessionService, type SessionHost } from "./session.js";
 import { createSessionReferences, sessionMention } from "./session-references.js";
 
@@ -81,6 +82,23 @@ it("mention submission reaches the real model with a bounded quoted snapshot and
   expect((await s.harness.store.listMessages(target)).find(message => message.role === "user")?.content).not.toContain("LATER_CHANGE");
 });
 
+it("content search matches visible prompts, not the quoted model context, including after a fork", async () => {
+  const s = await setup(), source = await s.create(), target = await s.create();
+  await s.prompt(source, "Blueberry checklist");
+  await s.prompt(target, "Continue from " + sessionMention(source, "Project notes"));
+  const fork = await s.call("session/fork", { request: { sessionId: target } });
+  const reopened = createSessionService(s.host);
+  cleanup.push(() => reopened.close());
+  const search = (query: string) => reopened.call("session/search", { request: { query } }, s.signal);
+  expect(await search("blueberry")).toEqual({ items: [{ sessionId: source, snippet: "Blueberry checklist" }], hasMore: false });
+  const visible = await search("PROJECT NOTES");
+  expect(visible).toEqual({ items: expect.arrayContaining([target, fork.sessionId].map(sessionId =>
+    ({ sessionId, snippet: "Continue from @Project notes" }))), hasMore: false });
+  expect(visible).toMatchObject({ items: { length: 2 } });
+  // A hidden match in the prompt must not mask a later visible assistant message.
+  expect(await search("prior assistant")).toMatchObject({ items: Array.from({ length: 3 }, () => ({ snippet: "A real prior assistant answer" })) });
+});
+
 it("malformed, self and unknown references never admit a task or issue a model call", async () => {
   const s = await setup(), id = await s.create();
   for (const [text, code] of [["@[bad](dsh-session:%%%)", "session/reference-invalid"], [sessionMention(id, "self"), "session/reference-self"],
@@ -116,4 +134,92 @@ it("a cancelled candidate query and snapshot stop before metadata or source proc
   const references = createSessionReferences(s.harness, async () => { throw Error("Should not read"); });
   await expect(references.candidates({ agentId: id, query: "" }, signal)).rejects.toThrow("User stopped");
   await expect(references.prepare(id, [{ text: sessionMention("session_other", "other"), references: true }], signal)).rejects.toThrow("User stopped");
+});
+
+it.each(["session/projections", "session/codingStatus"])("%s includes the terminal event repaired by its very first read", async endpoint => {
+  const s = await setup(), sessionId = await s.create();
+  const turn = await s.harness.runtime.startTurn(sessionId, "Keep this completed answer");
+  const append = s.harness.events.appendNew.bind(s.harness.events);
+  s.harness.events.appendNew = async event => {
+    if (event.turnId === turn.id && event.type === "turn.completed") throw new Error("terminal publication interrupted");
+    return append(event);
+  };
+  try {
+    await expect(s.harness.runtime.runTurn(sessionId, turn.id, s.signal)).rejects.toThrow("terminal publication interrupted");
+  } finally { s.harness.events.appendNew = append; }
+  const committed = await s.harness.store.getTurn(turn.id);
+  expect(committed).toMatchObject({ status: "completed", terminalOutcome: { eventId: expect.any(String) } });
+  const terminals = async () => (await s.harness.events.list(sessionId)).filter(event => event.type === "turn.completed");
+  expect(await terminals()).toHaveLength(0);
+
+  // Freeze the first cursor: polling for a later projection would hide the stale read.
+  const address = { kind: "session", sessionId };
+  const first = await s.call(endpoint, { request: endpoint === "session/projections" ? { sessionId } : { address } });
+  expect(await terminals()).toMatchObject([{ id: committed!.terminalOutcome!.eventId, turnId: turn.id }]);
+  if (endpoint === "session/codingStatus") expect(first.status).toBe("completed");
+  const throughSeq = endpoint === "session/projections" ? first.asOfSeq : first.cursor;
+  const page = await s.call("session/page", { request: { address, throughSeq } }) as SessionPage;
+  const ends = page.records.filter(record => record.event.type === "turn/end");
+  expect(ends).toMatchObject([{ event: { data: { reason: { kind: "completed" } } } }]);
+  const { sessionId: branch } = await s.call("session/fork", { request: { sessionId, atSeq: ends[0]!.event.seq } });
+  expect((await s.harness.store.listMessages(branch)).map(m => m.content)).toEqual(["Keep this completed answer", "A real prior assistant answer"]);
+  expect(await terminals()).toHaveLength(1);
+  expect(s.requests).toHaveLength(1);
+}, 10_000);
+
+it("forks at an earlier completed Web turn without copying or rerunning later work", async () => {
+  const s = await setup(), parent = await s.create();
+  const page = async (sessionId: SessionId) => {
+    const projection = await s.call("session/projections", { request: { sessionId } });
+    return s.call("session/page", { request: { address: { kind: "session", sessionId }, throughSeq: projection.asOfSeq } });
+  };
+  await s.prompt(parent, "Keep the original motor control design", "first");
+  const first = (await page(parent)).records.find((record: any) => record.event.type === "turn/end").event.seq;
+  await s.prompt(parent, "Discard this later experiment from the new branch", "second");
+  const before = await s.harness.store.listMessages(parent);
+  const inFlight = (await page(parent)).records.find((record: any) => record.event.type === "turn/start").event.seq;
+  for (const atSeq of [inFlight, first + 0.5, -1, 1_000_000]) {
+    await expect(s.call("session/fork", { request: { sessionId: parent, atSeq } })).rejects.toMatchObject({ code: "session/fork-unavailable" });
+  }
+  expect(await s.harness.store.listSessions({ parentId: parent })).toHaveLength(0);
+  const { sessionId: branch } = await s.call("session/fork", { request: { sessionId: parent, atSeq: first } });
+  const copied = await s.harness.store.listMessages(branch);
+  expect(copied.map(m => m.content)).toEqual(["Keep the original motor control design", "A real prior assistant answer"]);
+  expect(copied.every(m => m.sessionId === branch && m.turnId === undefined && m.promptId === undefined)).toBe(true);
+  expect(copied.some(m => before.some(source => source.id === m.id))).toBe(false);
+  expect(await s.harness.store.listTurns(branch)).toHaveLength(0);
+  expect(await s.harness.inbox.listAll(branch)).toHaveLength(0);
+  expect(await s.harness.store.listMessages(parent)).toEqual(before);
+  expect(s.requests).toHaveLength(2);
+  expect(JSON.stringify(await page(branch))).not.toContain("Discard this later experiment");
+  const { sessionId: latest } = await s.call("session/fork", { request: { sessionId: parent } });
+  expect((await s.harness.store.listMessages(latest)).map(m => m.content)).toEqual(before.map(m => m.content));
+  await s.prompt(branch, "Explore another choice", "branch");
+  const modelInput = JSON.stringify(s.requests[2]!.messages);
+  expect(modelInput).toContain("Keep the original motor control design");
+  expect(modelInput).not.toContain("Discard this later experiment");
+  expect(await s.harness.store.listTurns(parent)).toHaveLength(2);
+});
+
+it("fork history carries the visible mention, not its model snapshot, even in replay frames", async () => {
+  const s = await setup(), source = await s.create(), target = await s.create();
+  await s.prompt(source, "Blueberry checklist");
+  await s.prompt(target, "Continue from " + sessionMention(source, "Project notes"));
+  const page = async (sessionId: SessionId) => {
+    const projection = await s.call("session/projections", { request: { sessionId } });
+    return s.call("session/page", { request: { address: { kind: "session", sessionId }, throughSeq: projection.asOfSeq } });
+  };
+  const atSeq = (await page(target)).records.find((record: any) => record.event.type === "turn/end").event.seq;
+  await s.prompt(target, "Later design", "later");
+  const { sessionId: branch } = await s.call("session/fork", { request: { sessionId: target, atSeq } });
+  const history = await page(branch);
+  expect(history.records.filter((record: any) => record.event.type === "harness/session.forked")).toMatchObject(
+    [1, 2].map(sourceSequence => ({ event: { data: { sourceSequence, payload: { parentSessionId: target, historical: true } } } })));
+  expect(JSON.stringify(history)).toContain("Continue from @Project notes");
+  expect(JSON.stringify(history)).not.toContain("Later design");
+  expect(JSON.stringify(history)).not.toContain("Blueberry checklist");
+  expect(s.requests).toHaveLength(3);
+  await s.prompt(branch, "Use those notes", "continue");
+  expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("Blueberry checklist");
+  expect((await page(branch)).records.slice(0, history.records.length)).toEqual(history.records);
 });

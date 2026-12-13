@@ -37,6 +37,8 @@ node /path/to/harness-agent-1.9.0/agent.mjs chat . --verify "npm test"
 node /path/to/harness-agent-1.9.0/agent.mjs chat /path/to/project --resume session_ID --verify "npm test"
 ```
 
+`/changes` 回看当前会话最近一个已结算回合的本地回执，重启后也可用。它只列出日志中成功的 `write_file` / `edit_file` 以及已记录的验证结论，不扫描文件、不运行工具、不请求模型。这不是 Git diff，不包含 shell、其他进程或个人另外做的改动。交互上参考 [Aider 的 /diff](https://aider.chat/docs/usage/commands.html) 和 [OpenCode 的本轮审阅范围](https://opencode.ai/docs/cli/config)。
+
 查看 chat 默认目录中的已保存会话时，为通用 `sessions` 命令指定相同目录：
 
 ```sh
@@ -52,6 +54,8 @@ Web 从项目目录启动，显式选择持久目录与验收：
 ```sh
 HARNESS_DATA_DIR=/path/to/web-sessions HARNESS_AGENT_PROMPT=coding-v1 HARNESS_VERIFY_COMMAND="npm test" node /path/to/harness-agent-1.9.0/agent.mjs web
 ```
+
+旧版 Web（`/legacy/`）为每次发送保留独立请求 ID。断线或刷新后只查询发送回执，不会自动重发。已接收仅代表任务已启动或排队，不代表已经完成；查不到回执时会保留「未确认」提示，可手动再查。配置 `HARNESS_DATA_DIR` 时，服务重启后仍可查询近期回执。
 
 打开 `http://127.0.0.1:8787`。清空浏览器存储后，后端持久会话仍可在侧栏找回；同一会话可在多个标签页订阅。模型 key 缺失时启动仅为 stub，发送任务会明确失败，不声称完成编码。没有配置 verification 时只得到 unverified 完成，不能当测试通过。
 

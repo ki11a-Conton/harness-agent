@@ -1,8 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { ModelRequest, Session } from "@ar/contracts";
 import { ScriptedModelProvider } from "@ar/model";
 import { createDefaultDeps, extractDataDirFlag } from "./main.js";
@@ -60,6 +60,74 @@ it("runs two chat turns on one actual runtime session and resumes that same id a
     expect(await second.store.listTurns(id!)).toHaveLength(3);
     expect(JSON.stringify(requests[0])).toContain("first task");
     expect(JSON.stringify(requests[0])).toContain("second reply");
+  } finally { await second.close?.(); }
+});
+
+it("marks only the interrupted reply when resuming identical visible answers", async () => {
+  const cwd = await root(), dataDir = await root();
+  const text = "Checks passed. 中文🙂\n";
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text(text), [
+    { type: "started", timestamp: 0 },
+    { type: "text_delta", text, timestamp: 0 },
+    { type: "error", timestamp: 0, error: { code: "MODEL_ERROR", message: "stream interrupted", retryable: false, safeToRetry: false } },
+  ]]);
+  const first = await createDefaultDeps({ cwd, dataDir, provider });
+  let session: Session;
+  try {
+    first.chatHost = scriptedHost(["check once", "check twice", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(1);
+    session = (await first.store.listSessions())[0]!;
+    expect((await first.store.listTurns(session.id)).map(turn => turn.status)).toEqual(["completed", "failed"]);
+  } finally { await first.close?.(); }
+
+  const second = await createDefaultDeps({ cwd, dataDir, provider });
+  try {
+    const host = scriptedHost(["/quit"]); second.chatHost = host;
+    const result = await runCommand(["chat", cwd, "--resume", session!.id], second);
+    expect(result.exitCode, result.lines.join("\n")).toBe(0);
+    expect(host.output.filter(line => line.startsWith("agent"))).toEqual([`agent: ${text}`, `agent [incomplete]: ${text}`]);
+    const replies = (await second.store.listMessages(session!.id)).filter(message => message.role === "assistant");
+    expect(replies.map(message => message.content)).toEqual([text, text]);
+    expect(replies[1]!.incomplete?.reason).toBe("model_error");
+    expect(provider.calls).toHaveLength(2);
+  } finally { await second.close?.(); }
+});
+
+it("shows a prior turn's writes after restart without admitting a prompt or touching the workspace", async () => {
+  const cwd = await root(), dataDir = await root();
+  await writeFile(join(cwd, "pre-existing.txt"), "Local note\n");
+  const first = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider: stableProvider(new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("write_file", { path: "answer.txt", content: "Proof\n" }),
+    ScriptedModelProvider.text("Done"),
+  ]), []) });
+  let id: Session["id"];
+  try {
+    first.chatHost = scriptedHost(["Write the proof to answer.txt", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(0);
+    expect(await readFile(join(cwd, "answer.txt"), "utf8")).toBe("Proof\n");
+    id = (await first.store.listSessions())[0]!.id;
+  } finally { await first.close?.(); }
+
+  const requests: ModelRequest[] = [];
+  const second = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1",
+    provider: stableProvider(new ScriptedModelProvider([]), requests) });
+  try {
+    // A historical receipt is not a fresh working-tree diff.
+    await writeFile(join(cwd, "answer.txt"), "A later local edit\n");
+    const host = scriptedHost(["/changes", "/changes extra", "/new", "/changes", "/quit"]);
+    second.chatHost = host;
+    const result = await runCommand(["chat", cwd, "--resume", id!], second);
+    expect(result.exitCode, result.lines.join("\n") + "\n" + host.output.join("\n")).toBe(0);
+    const firstTurn = (await second.store.listTurns(id!))[0]!;
+    expect(host.output).toContain(`changes: ${firstTurn.id} (completed)`);
+    expect(host.output).toContain('  "answer.txt"');
+    expect(host.output).toContain("recorded file writes: 1");
+    expect(host.output).toContain("usage: /changes");
+    expect(host.output).toContain("changes: no settled turn in this session");
+    expect(host.output.join("\n")).not.toContain("pre-existing.txt");
+    expect(await readFile(join(cwd, "answer.txt"), "utf8")).toBe("A later local edit\n");
+    expect(requests).toHaveLength(0);
+    expect(await second.store.listTurns(id!)).toHaveLength(1);
   } finally { await second.close?.(); }
 });
 
@@ -155,4 +223,88 @@ it("a cancelled later turn never reports a previous turn's reply or successful v
     expect(second.lines.join("\n")).toContain("verification: not run");
     expect(second.lines.join("\n")).not.toContain("verification: passed");
   } finally { await deps.close?.(); }
+});
+
+it("prints a reusable chat command for the effective data directory and explicit verification only", async () => {
+  const cwd = await root(), dataDir = await root();
+  const verify = "node --test 'Blue Sky $HOME.test.js'";
+  const deps = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider: new ScriptedModelProvider([]),
+    task: { id: "cli-chat", goal: "check", verification: [{ kind: "command", command: verify }] } });
+  try {
+    deps.resumeVerification = { source: "flag", command: verify };
+    deps.chatHost = scriptedHost(["/quit"]);
+    const result = await runCommand(["chat", cwd, "--verify", verify], deps);
+    const session = (await deps.store.listSessions())[0]!;
+    const hint = result.lines.find(line => line.includes("agent chat"))!;
+    expect(hint).toContain("--data-dir");
+    expect(hint).toContain("--verify");
+    if (process.platform === "win32") {
+      expect(hint).toContain("PowerShell");
+      expect(hint).toContain("'node --test ''Blue Sky $HOME.test.js'''");
+    } else {
+      // Capture argv in a shell function; the check is an argument, never run.
+      const { execFileSync } = await import("node:child_process");
+      const command = hint.slice(hint.indexOf("agent chat"));
+      const captured = execFileSync("/bin/sh", ["-c", `agent() { printf '%s\\0' "$@"; }\n${command}`], { encoding: "utf8" });
+      const { args, dataDir: resumedDir } = extractDataDirFlag(captured.split("\0").slice(0, -1));
+      expect(resumedDir).toBe(dataDir);
+      expect(args[0]).toBe("chat");
+      expect(parseChatArguments(args.slice(1))).toEqual({ cwd, resume: session.id, verificationCommand: verify });
+    }
+  } finally { await deps.close?.(); }
+});
+
+it("does not print the value of managed environment verification in a resume command", async () => {
+  const cwd = await root(), dataDir = await root();
+  vi.stubEnv("HARNESS_MANAGED_COMMANDS", "1");
+  vi.stubEnv("HARNESS_VERIFY_COMMAND", "node local-only-check.js");
+  try {
+    const deps = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v2", provider: new ScriptedModelProvider([]) });
+    try {
+      deps.chatHost = scriptedHost(["/quit"]);
+      const result = await runCommand(["chat", cwd], deps);
+      expect(result.exitCode).toBe(0);
+      expect(result.lines.join("\n")).toContain("HARNESS_VERIFY_COMMAND");
+      expect(result.lines.join("\n")).toContain("coding-v2");
+      expect(result.lines.join("\n")).not.toMatch(/--verify|local-only-check/);
+    } finally { await deps.close?.(); }
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("keeps the one-shot run policy and store in both the initial and repeated question EOF hints", async () => {
+  const cwd = await root(), dataDir = await root();
+  const deps = await createDefaultDeps({ cwd, dataDir, agentPrompt: "legacy", provider: new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("ask_user", { question: "Which color?", reason: "choice_required", options: ["blue", "green"] }),
+  ]) });
+  try {
+    const run = await runCommand(["run", cwd, "choose color"], deps);
+    expect(run.lines).toContain("status: waiting_for_user");
+    const session = (await deps.store.listSessions())[0]!;
+    const hint = run.lines.find(line => line.includes("agent chat"))!;
+    expect(hint).toContain("HARNESS_AGENT_PROMPT");
+    expect(hint).toContain("legacy");
+    expect(hint).toContain(dataDir);
+    expect(hint).toContain(session.id);
+    const host = scriptedHost([]);
+    deps.chatHost = host;
+    const resumed = await runCommand(["chat", cwd, "--resume", session.id], deps);
+    expect(resumed.lines.join("\n")).toContain("chat paused");
+    expect(host.output).toContain(hint);
+    expect(await deps.store.listTurns(session.id)).toHaveLength(1);
+  } finally { await deps.close?.(); }
+});
+
+it("labels PowerShell quoting and falls back to data for multiline text or nonpersistent sessions", async () => {
+  const { chatResumeLines } = await import("./chat-resume.js");
+  const session = { id: "session_example" as Session["id"], cwd: "C:\\Blue's Team" };
+  const deps = { doctor: { dataDir: "C:\\Saved chats" } };
+  const windows = chatResumeLines(session, deps, "win32").join("\n");
+  expect(windows).toContain("PowerShell");
+  expect(windows).toContain("'C:\\Blue''s Team'");
+  expect(windows).toContain("finally { $env:HARNESS_AGENT_PROMPT = $old }");
+  const command = "node\ncheck.js";
+  const [fallback] = chatResumeLines(session, { ...deps, resumeVerification: { source: "flag", command } }, "linux");
+  expect(fallback).not.toContain("\n");
+  expect(JSON.parse(fallback!.slice(fallback!.indexOf("{"))).argv.at(-1)).toBe(command);
+  expect(chatResumeLines(session, { doctor: {} }).join("\n")).not.toContain("--resume");
 });

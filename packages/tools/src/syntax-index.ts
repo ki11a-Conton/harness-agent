@@ -31,7 +31,7 @@ interface ParsedTags { tags: SyntaxTag[]; complete: boolean; bytes: number }
 const cache = new Map<string, ParsedTags>();
 let cachedBytes = 0;
 const declaration = /^(?:function_declaration|generator_function_declaration|method_definition|method_declaration|class_declaration|class_definition|interface_declaration|type_alias_declaration|enum_declaration|variable_declarator|function_definition|assignment|function_item|struct_item|enum_item|trait_item|type_item|const_item|static_item|mod_item|type_spec|var_spec|const_spec)$/;
-const identifier = /^(?:identifier|type_identifier|field_identifier|property_identifier|shorthand_property_identifier_pattern)$/;
+const identifier = /^(?:identifier|type_identifier|field_identifier|property_identifier|shorthand_property_identifier(?:_pattern)?)$/;
 
 /** Keep the location in original UTF-16 columns and the token in the displayed
  * window. Copy the excerpt so a cached tag cannot pin the whole source. */
@@ -70,31 +70,41 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
     const lines = content.split("\n");
     const tags: SyntaxTag[] = [];
     const stack: Node[] = [tree.rootNode];
-    const declaredNames = new Set<number>();
+    const bindings = new Map<number, string>();
     let visited = 0;
     while (stack.length && visited++ < 100000 && tags.length < 5000) {
       if (visited % 256 === 0) { signal?.throwIfAborted(); if (performance.now() > deadline) throw new Error("syntax walk deadline"); }
       const node = stack.pop()!;
+      const children = node.namedChildren;
+      const binding = bindings.get(node.id);
+      if (binding) bindings.delete(node.id);
       if (declaration.test(node.type)) {
         // Some grammars assign the same field to multiple names (Go var/const).
         const field = node.type === "assignment" ? "left" : "name";
-        for (const name of node.childrenForFieldName(field)) if (name && identifier.test(name.type)) declaredNames.add(name.id);
+        for (const name of node.childrenForFieldName(field)) if (name) bindings.set(name.id, node.type);
+      } else if (binding) {
+        // Follow only binding positions during the existing bounded walk.
+        // Object keys, defaults and member/subscript receivers are references.
+        if (/^(?:object_pattern|array_pattern|rest_pattern|pattern_list|tuple_pattern|list_pattern|list_splat_pattern)$/.test(node.type)) {
+          for (const child of children) if (child) bindings.set(child.id, binding);
+        } else if (node.type === "pair_pattern" || node.type === "assignment_pattern" || node.type === "object_assignment_pattern") {
+          const target = node.childForFieldName(node.type === "pair_pattern" ? "value" : "left");
+          if (target) bindings.set(target.id, binding);
+        }
       }
       if (identifier.test(node.type)) {
         const parent = node.parent;
-        const definition = declaredNames.delete(node.id);
         let imported = false;
         for (let ancestor = parent, depth = 0; ancestor && depth++ < 4; ancestor = ancestor.parent) {
           if (/^(?:import_statement|import_from_statement|import_spec|use_declaration|use_as_clause|import_clause|import_specifier)$/.test(ancestor.type)) { imported = true; break; }
         }
         const name = Buffer.from(node.text, "utf8").toString("utf8");
         const { row, column } = node.startPosition;
-        tags.push({ name, kind: definition ? parent!.type : imported ? "import" : "reference",
-          role: definition ? "definition" : imported ? "import" : "reference", line: row + 1,
+        tags.push({ name, kind: binding ?? (imported ? "import" : "reference"),
+          role: binding ? "definition" : imported ? "import" : "reference", line: row + 1,
           endLine: node.endPosition.row + 1, column: column + 1,
           ...tagExcerpt(lines[row] ?? "", column, name.length) });
       }
-      const children = node.namedChildren;
       for (let i = children.length - 1; i >= 0; i--) if (children[i]) stack.push(children[i]!);
     }
     const parsed = { tags, complete: !tree.rootNode.hasError && stack.length === 0, bytes: Buffer.byteLength(JSON.stringify(tags)) };

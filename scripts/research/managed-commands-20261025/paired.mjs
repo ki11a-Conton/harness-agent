@@ -92,7 +92,17 @@ const registration = {
   paidModelCalls: 0,
   overlapMetric: { version: 2, source: "correlated successful read_file evidence within known native start/exit interval; model-request time is not an action; unknown exit is not positive proof" },
   scope: "causal engineering protocol probe; baseline/candidate gate coordination differs, so durations are not an identical-workload performance comparison or model-quality evidence",
-  httpFixture: { completion: "health response OR existing production owner deadline", independentExpiryMs: null, processBudgetMs: 5000, baseline: "synchronous exec reaches owner deadline before probe", candidate: "probe closes the live service before owner deadline" },
+  httpFixture: {
+    completion: "health response OR existing production owner deadline",
+    independentExpiryMs: null, processBudgetMs: 5000,
+    baseline: "synchronous exec reaches owner deadline before probe",
+    candidate: "probe closes the live service before owner deadline",
+    // Journal admission and process startup can exceed 50ms. An empty
+    // exec_start then costs a whole extra durable model/poll round trip
+    // before read_file. Spend a small part of the SAME owner budget on
+    // startup; still poll for LISTENING if that first receipt isn't ready.
+    candidateStartYieldMs: 350,
+  },
   checkFixture: { nativeWorkMs: 2000, completion: "native work AND read barrier", baselineGate: "pre-released before synchronous exec", candidateGate: "release only after correlated successful source-file read; remains released for repair attempt", fallbackRelease: false },
   networkPreflight: {
     loopback: "allow",
@@ -176,6 +186,8 @@ for (const kind of registration.kinds)
               jobId = data.jobId;
               token = data.pollToken;
               state = data.state;
+              if (kind === "http-service" && Number.isSafeInteger(data.deadlineAt))
+                report.httpDeadlineAt ??= data.deadlineAt;
             }
             timeline.push({
               event: "model",
@@ -190,7 +202,9 @@ for (const kind of registration.kinds)
               stage = arm === "candidate" ? "ready" : "read";
               yield* call(arm === "candidate" ? "exec_start" : "exec", {
                 ...command,
-                ...(arm === "candidate" ? { yieldMs: 50 } : {}),
+                ...(arm === "candidate" ? {
+                  yieldMs: kind === "http-service" ? registration.httpFixture.candidateStartYieldMs : 50,
+                } : {}),
               });
               return;
             }
@@ -543,6 +557,11 @@ if (summary.arms !== 48 || summary.failures.length !== 0 || summary.candidatePas
       starts: r.starts, exits: r.exits, readSource: r.readSource,
       readObservations: r.readObservations, commandIntervals: r.commandIntervals, modelObserveAt: r.modelObserveAt,
       checkBarrier: r.checkBarrier,
+      httpDeadlineAt: r.httpDeadlineAt,
+      httpCalls: r.kind !== "http-service" ? undefined : r.events?.filter(e =>
+        ["exec_start", "exec_poll", "http_probe"].includes(e.payload?.tool) &&
+        (e.type === "tool.started" || (e.type === "tool.completed" && e.payload.status !== undefined))
+      ).map(e => ({ at: e.timestamp, tool: e.payload.tool, status: e.payload.status ?? "started" })),
       readEvents: r.events?.filter(e => e.type === "tool.completed" && e.payload?.tool === "read_file" && e.payload?.status !== undefined).map(e => ({ timestamp: e.timestamp, sequence: e.sequence, sessionId: e.sessionId, turnId: e.turnId, payload: e.payload })),
       observations: r.timeline?.filter(e => e.stage === "observe").map(e => ({ at: e.at, stage: e.stage })),
     })),

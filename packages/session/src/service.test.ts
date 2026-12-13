@@ -147,4 +147,15 @@ describe("SessionService (lifecycle)", () => {
     expect(copied.every((m) => m.sessionId === branch.id)).toBe(true);
     expect(copied.map((m) => m.id)).not.toEqual(seeded.map((m) => m.id));
   });
+
+  it("does not copy an old branch checkpoint whose covered row is missing", async () => {
+    const service = makeService();
+    const parent = await service.create({ agentId: AGENT_ID, model: MODEL, cwd: "." });
+    await store.appendMessage({ id: newMessageId(), sessionId: parent.id, role: "user", content: "Original task", createdAt: 1 });
+    await store.appendMessage({ id: newMessageId(), sessionId: parent.id, role: "assistant", content: "Old handoff", createdAt: 2,
+      contextCheckpoint: { version: 1, source: "extractive", throughMessageId: newMessageId() } });
+    const branch = await service.threadFork(parent.id);
+    expect((await store.listMessages(branch.id)).map(message => message.content)).toEqual(["Original task"]);
+    expect(await store.listMessages(parent.id)).toHaveLength(2);
+  });
 });

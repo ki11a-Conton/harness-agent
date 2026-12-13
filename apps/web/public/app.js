@@ -4,14 +4,18 @@ const LS_FROMS = "harness.web.froms";
 const LS_ACTIVE = "harness.web.activeFrom";
 const LS_TITLES = "harness.web.titles";
 const LS_DRAFTS = "harness.web.drafts";
+const LS_UNCONFIRMED = "harness.web.unconfirmed";
+const LS_SEND_PREFIX = LS_UNCONFIRMED + ":";
 const LS_THEME = "harness.web.theme";
 const LS_SIDEBAR = "harness.web.sidebarCollapsed";
 const FROM_RE = /^[A-Za-z0-9-]{8,64}$/;
+const RECEIPT_ID_RE = /^[0-9]{13}\.[0-9a-f-]{36}$/;
 const $ = (id) => document.getElementById(id);
 const state = {
   froms: loadFroms(),
   titles: loadRecord(LS_TITLES),
   drafts: loadRecord(LS_DRAFTS),
+  unconfirmed: loadUnconfirmed(),
   pendingPosts: new Map(),
   activeFrom: null,
   view: null,
@@ -25,7 +29,7 @@ function storageGet(key) {
   try { return localStorage.getItem(key); } catch { return null; }
 }
 function storageSet(key, value) {
-  try { localStorage.setItem(key, value); } catch { /* The active view still works if storage is unavailable. */ }
+  try { localStorage.setItem(key, value); return true; } catch { return false; }
 }
 function loadFroms() {
   try {
@@ -33,11 +37,11 @@ function loadFroms() {
     return Array.isArray(raw) ? [...new Set(raw.filter((from) => typeof from === "string" && FROM_RE.test(from)))].slice(-50) : [];
   } catch { return []; }
 }
-function loadRecord(key) {
+function loadRecord(key, valid = (value) => typeof value === "string") {
   try {
     const raw = JSON.parse(storageGet(key) ?? "{}");
     return raw && typeof raw === "object" && !Array.isArray(raw)
-      ? new Map(Object.entries(raw).filter(([from, value]) => FROM_RE.test(from) && typeof value === "string"))
+      ? new Map(Object.entries(raw).filter(([from, value]) => FROM_RE.test(from) && valid(value)))
       : new Map();
   } catch { return new Map(); }
 }
@@ -67,11 +71,146 @@ async function postJson(path, body, view) {
     return { ok: false, status: 0, body: { error: error?.name === "AbortError" ? "请求已取消" : "网络错误" } };
   }
 }
-function saveDraft(from, text) {
-  if (!from) return;
-  if (text) state.drafts.set(from, text);
-  else state.drafts.delete(from);
-  saveRecord(LS_DRAFTS, state.drafts);
+function saveDraft(from, text, expected) {
+  if (!from) return false;
+  // Typing edits the shared draft. A send may clear only the submitted text,
+  // and automatic recovery may fill only an empty slot, even in the same chat.
+  const drafts = loadRecord(LS_DRAFTS);
+  if (expected !== undefined && (drafts.get(from) ?? "") !== expected) {
+    if (!text) state.drafts.delete(from); // This tab still cleared its composer.
+    return false;
+  }
+  if (text) {
+    state.drafts.set(from, text);
+    drafts.set(from, text);
+  } else {
+    state.drafts.delete(from);
+    drafts.delete(from);
+  }
+  return storageSet(LS_DRAFTS, JSON.stringify(Object.fromEntries(drafts)));
+}
+function groupedUnconfirmed() {
+  return loadRecord(LS_UNCONFIRMED, (items) =>
+    Array.isArray(items) && items.every((item) => typeof item?.text === "string"));
+}
+// A tab's snapshot can be stale before a POST even starts. Give each
+// receipt its own key so two tabs can settle independent sends in any order.
+function loadUnconfirmed() {
+  const records = groupedUnconfirmed();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(LS_SEND_PREFIX)) continue;
+      const [from, id, extra] = key.slice(LS_SEND_PREFIX.length).split(":");
+      if (!FROM_RE.test(from) || !id || extra !== undefined) continue;
+      let item;
+      try { item = JSON.parse(storageGet(key)); } catch { continue; }
+      if (typeof item?.text !== "string" || (item.requestId ?? item.localId) !== id) continue;
+      if (!records.has(from)) records.set(from, []);
+      records.get(from).push(item);
+    }
+  } catch { /* Storage may be disabled. */ }
+  return records;
+}
+function persistUnconfirmed(from, item, action) {
+  const key = LS_SEND_PREFIX + from + ":" + (item.requestId ?? item.localId);
+  if (action === "add" || storageGet(key) !== null) {
+    if (action === "remove") {
+      try { localStorage.removeItem(key); } catch { /* Storage may be disabled. */ }
+    } else return storageSet(key, JSON.stringify(item));
+    return;
+  }
+  // Older entries use the grouped format; update only the matching row.
+  // Never recreate a receipt another tab has already dismissed or confirmed.
+  const records = groupedUnconfirmed();
+  const items = records.get(from) ?? [];
+  const index = items.findIndex(entry => entry.requestId === item.requestId && entry.localId === item.localId &&
+    entry.text === item.text && !!entry.rejected === !!item.rejected);
+  if (index < 0) return;
+  if (action === "remove") items.splice(index, 1);
+  else items[index] = item;
+  if (items.length) records.set(from, items);
+  else records.delete(from);
+  storageSet(LS_UNCONFIRMED, JSON.stringify(Object.fromEntries(records)));
+}
+// Keep the original composition separate: the user can type a new draft
+// before the POST settles. A navigation abort does not prove non-delivery.
+function forgetUnconfirmed(from, item) {
+  const remaining = (state.unconfirmed.get(from) ?? []).filter((entry) => entry !== item);
+  if (remaining.length) state.unconfirmed.set(from, remaining);
+  else state.unconfirmed.delete(from);
+  persistUnconfirmed(from, item, "remove");
+}
+function hasReceipt(item) {
+  return !item.rejected && typeof item.requestId === "string" && RECEIPT_ID_RE.test(item.requestId);
+}
+function newSendId() {
+  try { return String(Date.now()) + "." + crypto.randomUUID(); }
+  catch { return undefined; } // Older clients still use the original recovery notice.
+}
+function receiptButton(view, item, notice, autoCheck) {
+  const button = el("button", "copy-button", "查发送状态");
+  button.type = "button";
+  const check = async () => {
+    if (button.disabled || !isCurrent(view) || view.recoveryNotices.get(item) !== notice) return;
+    button.disabled = true;
+    try {
+      const query = new URLSearchParams({ from: view.from, requestId: item.requestId });
+      const res = await fetch("/api/message-receipt?" + query, { cache: "no-store", signal: view.controller.signal });
+      if (!res.ok || (await res.json())?.status !== "accepted") return;
+      if (!isCurrent(view) || view.recoveryNotices.get(item) !== notice) return;
+      view.recoveryNotices.delete(item);
+      forgetUnconfirmed(view.from, item);
+      notice.remove();
+      void loadHistoryForView(view);
+    } catch { /* A missing response cannot prove whether the message was accepted. */ }
+    finally { button.disabled = false; }
+  };
+  button.addEventListener("click", () => void check());
+  notice.append(button);
+  if (autoCheck) void check();
+}
+function recoverUnconfirmed(from) {
+  const view = state.view;
+  const active = view?.from === from && isCurrent(view);
+  let automaticChecks = 0;
+  for (const item of state.unconfirmed.get(from) ?? []) {
+    const prior = active && view.recoveryNotices.get(item);
+    if (state.pendingPosts.get(from) === item || (prior && $("message-list").contains(prior))) continue;
+    const lookup = hasReceipt(item);
+    if (!lookup && !item.copyOnly && !state.drafts.has(from)) saveDraft(from, item.text, "");
+    if (!active) continue;
+    const input = $("input");
+    if (!lookup && !item.copyOnly && !input.value && state.drafts.get(from) === item.text) {
+      input.value = item.text;
+      resizeInput();
+    }
+    const notice = el("div", "line warning-line", item.rejected
+      ? "这条消息发送失败。"
+      : "这条消息发送状态未确认，请先核对会话记录，避免重复发送。");
+    if (item.rejected && !item.copyOnly && input.value === item.text && loadRecord(LS_DRAFTS).get(from) === item.text) {
+      forgetUnconfirmed(from, item); // A definite rejection can live in the draft alone.
+    } else {
+      // Restoring text is not confirmation of delivery. Keep the warning
+      // until dismissed, but never refill a draft the user later clears.
+      if (!lookup && !item.copyOnly) {
+        item.copyOnly = true;
+        persistUnconfirmed(from, item, "update");
+      }
+      view.recoveryNotices.set(item, notice);
+      const dismiss = el("button", "copy-button", "忽略");
+      dismiss.type = "button";
+      dismiss.addEventListener("click", () => {
+        if (!isCurrent(view) || view.recoveryNotices.get(item) !== notice) return;
+        view.recoveryNotices.delete(item);
+        forgetUnconfirmed(from, item);
+        notice.remove();
+      });
+      notice.append(el("div", "", item.text), copyButton("复制消息", () => item.text, view), dismiss);
+      if (lookup) receiptButton(view, item, notice, automaticChecks++ < 8);
+    }
+    appendNode(notice);
+  }
 }
 function setSessionTitle(from, text) {
   if (state.titles.has(from) || !text.trim()) return;
@@ -94,8 +233,7 @@ async function newSession() {
     const data = await res.json();
     if (navigation !== state.navigation || controller.signal.aborted) return;
     if (!res.ok || typeof data.from !== "string" || !FROM_RE.test(data.from)) throw new Error("无法创建会话");
-    if (!state.froms.includes(data.from)) state.froms.push(data.from);
-    state.froms = state.froms.slice(-50);
+    state.froms = visibleFroms([...state.froms, data.from], data.from);
     storageSet(LS_FROMS, JSON.stringify(state.froms));
     await switchSession(data.from);
   } catch (error) {
@@ -114,7 +252,7 @@ async function switchSession(from) {
   state.bootstrapController = null;
   $("new-session-btn").disabled = false;
   if (state.view) {
-    saveDraft(state.view.from, $("input").value);
+    if ($("input").value !== (state.drafts.get(state.view.from) ?? "")) saveDraft(state.view.from, $("input").value);
     state.view.es?.close();
     state.view.controller.abort();
     clearInterval(state.view.approvalTimer);
@@ -138,6 +276,7 @@ async function switchSession(from) {
     assistantMessages: new Map(),
     messageIds: new Set(),
     optimisticUsers: [],
+    recoveryNotices: new Map(),
     lastSequence: -1,
     eventIds: new Set(),
     approvals: new Map(),
@@ -172,6 +311,7 @@ async function switchSession(from) {
     $("messages").setAttribute("aria-busy", "false");
     $("agent-status").textContent = "等待连接就绪…";
     warningLine("连接尚未就绪，正在等待重连。会话连接完成后自动加载历史。");
+    recoverUnconfirmed(from);
   }
 }
 async function loadHistoryForView(view) {
@@ -197,6 +337,7 @@ async function loadHistoryForView(view) {
       $("agent-status").textContent = "就绪";
       const frames = view.buffer.splice(0);
       for (const frame of frames) dispatch(frame, view);
+      recoverUnconfirmed(view.from);
       updateControls(view);
       if (view.historyRefreshAgain) {
         view.historyRefreshAgain = false;
@@ -585,15 +726,27 @@ async function enrichSidebar(generation) {
 // Browser storage remembers drafts and navigation; the backend owns durable
 // conversations. Recover them after a browser reset and when another tab starts
 // a conversation, instead of only enriching already-known local ids.
+function visibleFroms(froms, selected) {
+  // A lost first POST may have no server session. Its only way back into
+  // the sidebar is the local recovery record, not the stale navigation cache.
+  const owners = [...state.drafts.keys(), ...state.unconfirmed.keys()];
+  const all = [...new Set([...froms, ...owners])];
+  if (all.length <= 50) return all;
+  const keep = new Set(all.includes(selected) ? [selected] : []);
+  // Use the stable record order, not the previous sidebar cut: with 51
+  // pending sessions the latter can alternate forever on each refresh.
+  for (let i = owners.length - 1; i >= 0 && keep.size < 50; i--) keep.add(owners[i]);
+  for (let i = all.length - 1; i >= 0 && keep.size < 50; i--) keep.add(all[i]);
+  return all.filter(from => keep.has(from));
+}
 function mergeKnownSessions(sessions) {
   const valid = sessions.filter(session => session && typeof session.from === "string" && FROM_RE.test(session.from));
   valid.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
   const stored = new Set(valid.map(session => session.from));
-  const combined = [...new Set([...valid.map(session => session.from), ...state.froms.filter(from => !stored.has(from))])];
-  let next = combined.slice(-50);
-  if (state.activeFrom && combined.includes(state.activeFrom) && !next.includes(state.activeFrom)) {
-    next = [...next.slice(1), state.activeFrom];
-  }
+  const next = visibleFroms(
+    [...valid.map(session => session.from), ...state.froms.filter(from => !stored.has(from))],
+    state.activeFrom ?? storageGet(LS_ACTIVE),
+  );
   const changed = JSON.stringify(next) !== JSON.stringify(state.froms);
   state.froms = next;
   for (const session of valid) {
@@ -608,38 +761,80 @@ function mergeKnownSessions(sessions) {
 async function sendMessage() {
   const view = state.view;
   const input = $("input");
-  const text = input.value.trim();
+  const draft = input.value;
+  const text = draft.trim();
   if (!view || !isCurrent(view) || !text || view.historyLoading || state.pendingPosts.has(view.from)) return;
-  const token = {};
+  const requestId = newSendId();
+  const token = { text: draft, requestId };
+  // Local identity only: no receipt checks or ID sent on older clients.
+  if (!requestId) token.localId = Date.now().toString(36) + "." + Math.random().toString(36).slice(2);
+  // Near the storage limit there may be room for the draft or its recovery
+  // record, not both. Retry the local write (never the POST) after clearing
+  // our own draft. If it still won't fit, restore the draft before dispatch.
+  const stored = persistUnconfirmed(view.from, token, "add");
+  const cleared = saveDraft(view.from, "", draft);
+  if (!stored && cleared && !persistUnconfirmed(view.from, token, "add")) {
+    saveDraft(view.from, draft, "");
+    errorLine("浏览器存储空间不足，消息未发送。请释放空间后重试。");
+    return;
+  }
+  if (!stored && !cleared) warningLine("无法保存发送记录，刷新后可能无法找回这条消息。");
   state.pendingPosts.set(view.from, token);
   const row = appendUserBubble(text, undefined, view);
   const optimistic = { row, text };
   view.optimisticUsers.push(optimistic);
+  state.unconfirmed.set(view.from, [...(state.unconfirmed.get(view.from) ?? []), token]);
   input.value = "";
-  saveDraft(view.from, "");
   resizeInput();
   updateControls(view);
   try {
-    const res = await postJson("/api/messages", { from: view.from, text }, view);
-    if (!isCurrent(view)) return;
-    if (!res.ok) {
-      const optimisticIndex = view.optimisticUsers.indexOf(optimistic);
-      if (optimisticIndex >= 0) view.optimisticUsers.splice(optimisticIndex, 1);
-      errorLine(`发送失败：${res.body?.error ?? "未知错误"}`);
-      if (!input.value) { input.value = text; saveDraft(view.from, text); resizeInput(); }
-      const retry = el("button", "copy-button", "重新编辑");
-      retry.addEventListener("click", () => {
-        if (!isCurrent(view)) return;
-        input.value = text;
-        saveDraft(view.from, text);
-        resizeInput();
-        updateControls(view);
-        input.focus();
-      });
-      row?.appendChild(retry);
+    const res = await postJson("/api/messages", { from: view.from, text, requestId }, view);
+    if (res.ok && res.status === 200 && (!requestId || res.body?.status === "accepted")) {
+      forgetUnconfirmed(view.from, token);
+      return;
     }
+    // A timeout, lost response or server error may follow admission.
+    token.rejected = res.status >= 400 && res.status < 500 && res.status !== 408;
+    if (!isCurrent(view)) {
+      if (token.rejected) persistUnconfirmed(view.from, token, "update");
+      return;
+    }
+    const restored = token.rejected && !input.value && saveDraft(view.from, draft, "");
+    const optimisticIndex = view.optimisticUsers.indexOf(optimistic);
+    if (optimisticIndex >= 0) {
+      view.optimisticUsers.splice(optimisticIndex, 1);
+      if (!restored) row?.remove();
+    }
+    if (!restored) return;
+    errorLine(`发送失败：${res.body?.error ?? "未知错误"}`);
+    input.value = draft;
+    resizeInput();
+    forgetUnconfirmed(view.from, token);
+    const retry = el("button", "copy-button", "重新编辑");
+    let copy;
+    retry.addEventListener("click", () => {
+      if (!isCurrent(view)) return;
+      const shared = loadRecord(LS_DRAFTS).get(view.from);
+      if ((input.value && input.value !== draft) || (shared && shared !== draft)) {
+        if (!copy) {
+          copy = copyButton("复制消息", () => draft, view);
+          row?.appendChild(copy);
+          warningLine("此会话已有新草稿。可复制原消息，或先处理新草稿后再点「重新编辑」。");
+        }
+        return;
+      }
+      input.value = draft;
+      saveDraft(view.from, draft, shared ?? "");
+      resizeInput();
+      updateControls(view);
+      input.focus();
+    });
+    row?.appendChild(retry);
   } finally {
-    if (state.pendingPosts.get(view.from) === token) state.pendingPosts.delete(view.from);
+    if (state.pendingPosts.get(view.from) === token) {
+      state.pendingPosts.delete(view.from);
+      recoverUnconfirmed(view.from);
+    }
     if (state.view?.from === view.from) updateControls(state.view);
   }
 }
@@ -721,6 +916,7 @@ async function init() {
     }
   });
   input.addEventListener("input", () => { saveDraft(state.activeFrom, input.value); resizeInput(); updateControls(); });
+  state.froms = visibleFroms(state.froms, storageGet(LS_ACTIVE));
   try {
     const res = await fetch("/api/sessions");
     if (res.ok) {

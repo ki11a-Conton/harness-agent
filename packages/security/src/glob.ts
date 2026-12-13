@@ -62,6 +62,19 @@ export function matchGlob(pattern: string, target: string): boolean {
  * space. Keep globToRegex available for callers that need the RegExp itself.
  */
 export function matchNormalizedGlob(pattern: string, target: string): boolean {
+  return matchTokens(pattern, target, "policy");
+}
+
+/**
+ * File discovery only. Native names can contain line terminators; globstars
+ * must accept them just like single stars. Never use this for policy checks.
+ */
+export function matchNormalizedSearchGlob(pattern: string, target: string): boolean {
+  return matchTokens(pattern, target, "search");
+}
+
+function matchTokens(pattern: string, target: string, mode: "policy" | "search"): boolean {
+  const dotAll = mode === "search";
   if (!pattern.includes("*") && !pattern.includes("?")) return pattern === target;
   // Every literal and '?' needs one code unit. Reject impossible long patterns
   // before allocating or walking a DP row for each token. A '**/' is optional.
@@ -102,13 +115,13 @@ export function matchNormalizedGlob(pattern: string, target: string): boolean {
             current[j] = previous[j]!;
             if (j > 0) {
               const ch = target[j - 1]!;
-              prefix = isDotCharacter(ch) && (prefix || previous[j - 1] === 1);
+              prefix = (dotAll || isDotCharacter(ch)) && (prefix || previous[j - 1] === 1);
               if (ch === "/" && prefix) current[j] = 1;
             }
           }
         } else {
           for (let j = 0; j <= target.length; j++) {
-            current[j] = previous[j] || (j > 0 && isDotCharacter(target[j - 1]!) ? current[j - 1]! : 0);
+            current[j] = previous[j] || (j > 0 && (dotAll || isDotCharacter(target[j - 1]!)) ? current[j - 1]! : 0);
           }
         }
       } else {

@@ -128,6 +128,11 @@ export class Gateway {
   // --- message routing ----------------------------------------------------
 
   private async handleMessage(msg: ChannelMessage): Promise<void> {
+    if (msg.requirePromptAdmission) {
+      if (!this.started) throw new Error("Gateway not started");
+      await this.handleUserMessage(msg);
+      return;
+    }
     if (!this.started) return;
     try {
       const approve = APPROVE_COMMAND.exec(msg.text);
@@ -154,7 +159,10 @@ export class Gateway {
     let sessionId = this.sessionByUser.get(key);
     if (sessionId === undefined) {
       sessionId = await this.bindSession(key, msg);
-      if (sessionId === undefined) return;
+      if (sessionId === undefined) {
+        if (msg.requirePromptAdmission) throw new Error("No session available for the prompt");
+        return;
+      }
     }
     let turnId: TurnId;
     try {

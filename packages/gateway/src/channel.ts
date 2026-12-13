@@ -5,6 +5,8 @@ export interface ChannelMessage {
   text: string;
   messageId: string;
   ts: number;
+  /** An explicit prompt whose caller needs admission errors to propagate. */
+  requirePromptAdmission?: true;
 }
 
 /**

@@ -12,6 +12,7 @@ import type { SseSink, WebChannelAdapter } from "./adapter.js";
 import { DeepseekTransport, type DeepseekService } from "./deepseek/transport.js";
 import { WebSocketServer, type WebSocket } from "ws";
 import { attachDeepseekSocket } from "./deepseek/socket.js";
+import { LegacySendReceipts, legacyRequestTime } from "./legacy-send-receipts.js";
 
 /** Browser identity format: [A-Za-z0-9-]{8,64} (uuid v4 fits). */
 export const FROM_RE = /^[A-Za-z0-9-]{8,64}$/;
@@ -91,6 +92,8 @@ export interface WebServerDeps {
   pollDelayMs?: number;
   /** Directory holding index.html / app.js / style.css. */
   staticDir?: string;
+  /** Persist legacy send receipts under the single-owner data directory. */
+  legacyReceiptPath?: string;
 }
 
 /**
@@ -130,6 +133,7 @@ export class WebServer {
   private server?: ReturnType<typeof createServer>;
   private boundPort?: number;
   private messageSeq = 0;
+  private readonly legacyReceipts: LegacySendReceipts;
 
   constructor(deps: WebServerDeps) {
     if (deps.deepseekServices !== undefined) {
@@ -139,6 +143,7 @@ export class WebServer {
     }
     this.deepseekHttp = deps.deepseekHttp;
     this.adapter = deps.adapter;
+    this.legacyReceipts = new LegacySendReceipts(deps.legacyReceiptPath);
     this.bindings = deps.bindings;
     this.events = deps.events;
     this.store = deps.store;
@@ -262,11 +267,13 @@ export class WebServer {
 
     if (req.method === "GET") {
       if (path.startsWith("/deepseek/plugins/") && await this.serveModuleAlias(req, res, url)) return;
+      if (path === "/legacy/") return this.serveVendor(res, "legacy/index.html");
       const asset = path === "/" ? "index.html" : path.slice(1);
       if (Object.hasOwn(STATIC_FILES, asset)) return this.serveStatic(res, asset as StaticFile);
       if (/^(?:deepseek|legacy)\/[A-Za-z0-9@._/-]+$/.test(asset) && !asset.split("/").some(part => !part || part === "." || part === ".." || part.startsWith("."))) return this.serveVendor(res, asset);
       if (path === "/api/bootstrap") return this.handleBootstrap(res, url);
       if (path === "/api/events") return this.handleEvents(res, url);
+      if (path === "/api/message-receipt") return this.handleMessageReceipt(res, url);
       if (path === "/api/history") return this.handleHistory(res, url);
       if (path === "/api/sessions") return this.handleSessions(res);
     }
@@ -432,7 +439,7 @@ export class WebServer {
 
   /** User text → gateway (find-or-create session, run turn). */
   private async handleMessages(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const { text, from } = await this.readJson(req);
+    const { text, from, requestId } = await this.readJson(req);
     if (typeof from !== "string" || !FROM_RE.test(from)) {
       this.json(res, 400, { ok: false, error: "invalid from" });
       return;
@@ -441,12 +448,47 @@ export class WebServer {
       this.json(res, 400, { ok: false, error: "text is required" });
       return;
     }
+    if (requestId !== undefined) {
+      if (typeof requestId !== "string" || legacyRequestTime(requestId) === undefined) {
+        this.json(res, 400, { ok: false, error: "invalid requestId" }); return;
+      }
+      const reservation = await this.legacyReceipts.reserve(from, requestId, text);
+      if (reservation === "conflict") {
+        this.json(res, 409, { ok: false, error: "requestId names a different message" }); return;
+      }
+      if (reservation === "expired" || reservation === "full") {
+        this.json(res, reservation === "expired" ? 422 : 503, { ok: false, error: "send receipt unavailable" }); return;
+      }
+      if (reservation === "unknown") {
+        this.json(res, 202, { status: "unknown" }); return;
+      }
+      if (reservation === "reserved") {
+        try {
+          await this.deliver({ channelId: "web", from, text, messageId: "web:" + requestId, ts: Date.now(), requirePromptAdmission: true });
+          await this.legacyReceipts.accept(from, requestId);
+        } catch {
+          // A delivery can have crossed admission before an error. Never
+          // report rejection or open up this request ID for redispatch.
+          this.json(res, 202, { status: "unknown" }); return;
+        }
+      }
+      this.json(res, 200, { ok: true, status: "accepted" }); return;
+    }
     try {
       await this.deliver({ channelId: "web", from, text, messageId: `web_${++this.messageSeq}`, ts: Date.now() });
       this.json(res, 200, { ok: true });
     } catch (err) {
       this.json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
+  }
+
+  private async handleMessageReceipt(res: ServerResponse, url: URL): Promise<void> {
+    const from = url.searchParams.get("from"), requestId = url.searchParams.get("requestId");
+    if (from === null || !FROM_RE.test(from) || requestId === null || legacyRequestTime(requestId) === undefined) {
+      this.json(res, 400, { ok: false, error: "invalid receipt identity" }); return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    this.json(res, 200, { status: await this.legacyReceipts.status(from, requestId) });
   }
 
   /** Approval / cancel commands → gateway (mirrors its command grammar). */
@@ -697,7 +739,7 @@ export class WebServer {
 
   private json(res: ServerResponse, status: number, body: unknown): void {
     const payload = JSON.stringify(body);
-    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache" });
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": res.getHeader("Cache-Control") ?? "no-cache" });
     res.end(payload);
   }
 }

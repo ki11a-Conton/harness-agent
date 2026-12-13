@@ -7,7 +7,7 @@ import type { Harness } from "@ar/harness";
 import type { RpcMethodRegistry } from "@ar/gateway";
 import { createEventsService, fail, keys, object, pause, string } from "./events.js";
 import { createSessionMetadataStore, type SessionMetadata, type SessionMetadataStore } from "./metadata.js";
-import { pageSessionHistory, projectSessionHistory } from "./projections.js";
+import { pageSessionHistory, projectSessionHistory, type PageProjection } from "./projections.js";
 import { codingStatusOf } from "./coding-status.js";
 import { createFeedbackService, type FeedbackAction } from "./feedback.js";
 import { createSessionReferences } from "./session-references.js";
@@ -35,6 +35,41 @@ export interface SessionHost {
     file: { attachmentId: string; name: string; bytes: number };
     text: string;
   }>;
+}
+
+function displayTextOf(details: SessionMetadata, content: string): string | undefined {
+  return details.displayTexts?.[createHash("sha256").update(content).digest("hex")];
+}
+
+/** indexOf returns UTF-16 units in the lowercased string. Keep whole-string
+ * casing (e.g. Greek final sigma), aligning each base and its combining marks
+ * only when locale casing has added or removed marks. */
+function originalSearchOffset(text: string, lower: string, index: number): number {
+  if (lower.length === text.length) return index;
+  const groups = /\P{M}\p{M}*|\p{M}+/gu;
+  const originals = text.matchAll(groups);
+  for (const group of lower.matchAll(groups)) {
+    const original = originals.next().value!;
+    const within = index - group.index;
+    if (within >= group[0].length) continue;
+    const added = group[0].length - original[0].length;
+    // Inserted marks belong to their base (İ → i + dot).
+    if (added >= 0) return original.index + Math.max(0, within - added);
+    // Turkish/Azeri casing can remove a dot after I, even across other marks.
+    const dot = original[0].indexOf("\u0307");
+    return original.index + within + (dot >= 0 && within >= dot ? 1 : 0);
+  }
+  return text.length;
+}
+
+function searchSnippet(text: string, lower: string, index: number): string {
+  let start = originalSearchOffset(text, lower, index);
+  // Move by whole code points without materializing the entire message as an array.
+  if (start > 0 && text.codePointAt(start - 1)! > 0xffff) start--;
+  for (let n = 0; n < 80 && start > 0; n++) start -= start >= 2 && text.codePointAt(start - 2)! > 0xffff ? 2 : 1;
+  let end = start;
+  for (let n = 0; n < 240 && end < text.length; n++) end += text.codePointAt(end)! > 0xffff ? 2 : 1;
+  return text.slice(start, end);
 }
 
 /** Full official session wire boundary over the actual single-owner Harness actor. */
@@ -74,11 +109,15 @@ export function createSessionService(host: SessionHost) {
     signal.throwIfAborted();
     const current = await session(id);
     const details = await meta(id, signal);
+    // Resolving the agent also waits for or repairs terminal publication.
+    // Snapshot after that fence, or the first cursor can omit its own turn/end.
+    signal.throwIfAborted();
+    const agentPreset = (await host.harness.runtime.getSessionAgent(id)).name;
     // Read source events after messages. Replay holds a commit barrier when the matching message has not appeared yet.
     const messages = await host.harness.store.listMessages(id);
     const displayTexts: Record<string, string> = {};
     for (const message of messages) if (message.role === "user") {
-      const text = details.displayTexts?.[createHash("sha256").update(message.content).digest("hex")];
+      const text = displayTextOf(details, message.content);
       if (text !== undefined) displayTexts[message.id] = text;
     }
     const events = await host.harness.events.list(id);
@@ -116,7 +155,6 @@ export function createSessionService(host: SessionHost) {
         }
       }
     }
-    const agentPreset = (await host.harness.runtime.getSessionAgent(id)).name;
     const visible = admissionBarrier === undefined ? events : events.filter(event => event.sequence < admissionBarrier);
     // This is a complete owner journal, including every retired prefix. Its
     // first observed event cannot prove a baseline: accepting it would conceal
@@ -224,7 +262,7 @@ export function createSessionService(host: SessionHost) {
     const details = await meta(id, signal);
     if (details.title) return details.title;
     if (!first) return undefined;
-    const text = details.displayTexts?.[createHash("sha256").update(first.content).digest("hex")] ?? first.content;
+    const text = displayTextOf(details, first.content) ?? first.content;
     return text.trim().replace(/\s+/gu, " ").slice(0, 80);
   });
 
@@ -369,11 +407,28 @@ export function createSessionService(host: SessionHost) {
         for (const row of await host.harness.store.listSessions()) {
           signal.throwIfAborted(); if (row.status === "failed") continue;
           const messages = await host.harness.store.listMessages(row.id);
-          const match = messages.find(message => message.role !== "system" && message.content.toLocaleLowerCase().includes(query));
-          if (match !== undefined) {
-            const points = Array.from(match.content); const prefix = Array.from(match.content.slice(0, match.content.toLocaleLowerCase().indexOf(query))).length;
-            items.push({ sessionId: row.id, snippet: points.slice(Math.max(0, prefix - 80), Math.max(0, prefix - 80) + 240).join("") });
+          let details: SessionMetadata | undefined;
+          for (const message of messages) {
+            if (message.role === "system" || message.contextCheckpoint !== undefined) continue;
+            let text = message.content;
+            let lower = text.toLocaleLowerCase();
+            let index = lower.indexOf(query);
+            if (index < 0) continue;
+            // References append model-only context to the visible prompt. Only
+            // candidate hits need the same display mapping used by session/page.
+            if (message.role === "user") {
+              details ??= await meta(row.id, signal);
+              const displayed = displayTextOf(details, text);
+              if (displayed !== undefined) {
+                text = displayed;
+                lower = text.toLocaleLowerCase();
+                index = lower.indexOf(query);
+                if (index < 0) continue;
+              }
+            }
+            items.push({ sessionId: row.id, snippet: searchSnippet(text, lower, index) });
             if (items.length > 20) return { items: items.slice(0, 20), hasMore: true };
+            break;
           }
         }
         signal.throwIfAborted(); return { items, hasMore: false };
@@ -436,13 +491,26 @@ export function createSessionService(host: SessionHost) {
       if (endpoint === "session/fork") {
         keys(request, ["sessionId"], ["atSeq"]); const owner = await session(request.sessionId);
         return serial(owner.id, async () => {
+          let boundary: ReturnType<PageProjection["forkBoundaries"]["get"]>;
           if (request.atSeq !== undefined) {
-            const projection = await projectUnlocked(owner.id, signal);
-            if (request.atSeq !== projection.cursor) fail("session/fork-unavailable", "This runtime currently forks only the latest settled history; exact earlier cuts require the prefix-fork owner");
+            if (typeof request.atSeq !== "number" || !Number.isSafeInteger(request.atSeq) || request.atSeq < 0 || Object.is(request.atSeq, -0)) {
+              fail("session/fork-unavailable", "Select a completed turn to fork");
+            }
+            boundary = (await projectUnlocked(owner.id, signal)).forkBoundaries.get(request.atSeq);
+            if (boundary === undefined) fail("session/fork-unavailable", "Select a completed turn with a settled history prefix to fork");
           }
-          const branch = await host.rpc.invoke("session.fork", { sessionId: owner.id }, { signal }) as Session;
-          const displayTexts = (await meta(owner.id, signal)).displayTexts;
-          if (displayTexts !== undefined) await meta(branch.id, signal, row => { row.displayTexts = structuredClone(displayTexts); });
+          const branch = await host.rpc.invoke("session.fork", { sessionId: owner.id,
+            ...(boundary === undefined ? {} : { throughTurnId: boundary.turnId, throughMessageId: boundary.messageId }),
+          }, { signal }) as Session;
+          const details = await meta(owner.id, signal);
+          if (details.displayTexts !== undefined) {
+            const inherited: Record<string, string> = {};
+            for (const message of await host.harness.store.listMessages(branch.id)) {
+              const text = message.role === "user" ? displayTextOf(details, message.content) : undefined;
+              if (text !== undefined) inherited[createHash("sha256").update(message.content).digest("hex")] = text;
+            }
+            if (Object.keys(inherited).length > 0) await meta(branch.id, signal, row => { row.displayTexts = inherited; });
+          }
           await host.bindSession?.(branch.id); return { sessionId: branch.id };
         });
       }

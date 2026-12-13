@@ -1,7 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { beforeEach, describe, expect, it } from "vitest";
 import type { MemoryEntry, MemoryScope, SessionId } from "@ar/contracts";
 import { newMemoryId } from "@ar/contracts";
 import { JsonlMemoryStore } from "./memory-store.js";
@@ -18,9 +19,6 @@ import {
 } from "./retrieval.js";
 
 const NOW = 1_800_000_000_000; // fixed clock for deterministic recency
-
-let dir: string;
-let store: SqliteMemoryStore;
 
 function makeEntry(overrides: Partial<MemoryEntry> = {}): MemoryEntry {
   return {
@@ -39,16 +37,6 @@ function makeEntry(overrides: Partial<MemoryEntry> = {}): MemoryEntry {
     ...overrides,
   };
 }
-
-beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), "retrieval-"));
-  store = new SqliteMemoryStore({ dataDir: dir });
-});
-
-afterEach(async () => {
-  store.close();
-  await rm(dir, { recursive: true, force: true });
-});
 
 describe("scope model (P0-4)", () => {
   it("scope hierarchy: broadest-first depths", () => {
@@ -73,6 +61,16 @@ describe("scope model (P0-4)", () => {
 });
 
 describe("retrieveMemories: P0-4 scenarios", () => {
+  let store: SqliteMemoryStore;
+
+  beforeEach(({ onTestFinished }) => {
+    // Exercise real SQLite + FTS5 without a disk/WAL lifecycle per ranking test.
+    // sqlite-memory-store.test.ts covers the file-backed WAL and reopen paths.
+    const db = new DatabaseSync(":memory:");
+    onTestFinished(() => db.close());
+    store = new SqliteMemoryStore({ db, dataDir: "" });
+  });
+
   it("same keyword, different scopes: session query prefers session-scoped memory", async () => {
     const sessionScoped = makeEntry({
       id: newMemoryId(),
@@ -354,8 +352,15 @@ describe("score observability (P0-4: no single opaque score)", () => {
 });
 
 describe("retrieval over the JSONL backend", () => {
+  let jsonl: JsonlMemoryStore;
+
+  beforeEach(async ({ onTestFinished }) => {
+    const dir = await mkdtemp(join(tmpdir(), "retrieval-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    jsonl = new JsonlMemoryStore({ dataDir: dir });
+  });
+
   it("produces the same scope-filtered results (backend-agnostic)", async () => {
-    const jsonl = new JsonlMemoryStore({ dataDir: dir });
     const sessionScoped = makeEntry({
       id: newMemoryId(),
       scope: "session",

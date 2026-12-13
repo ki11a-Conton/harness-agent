@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { errorInfo, isNodeErrorCode } from "@ar/contracts";
 import { isSimilarBasename, similarFiles } from "../similar-files.js";
-import { matchNormalizedGlob, normalizePath } from "@ar/security";
+import { matchNormalizedSearchGlob, normalizePath } from "@ar/security";
 
 export interface SearchFilesInput {
   pattern: string;
@@ -37,7 +37,7 @@ function directoryFilter(pattern: string): ((relativePath: string) => boolean) |
   return relativePath => {
     const parts = relativePath.split("/");
     if (globstar === -1 && parts.length > required.length) return false;
-    return parts.every((part, i) => i >= required.length || matchNormalizedGlob(required[i]!, part));
+    return parts.every((part, i) => i >= required.length || matchNormalizedSearchGlob(required[i]!, part));
   };
 }
 
@@ -115,7 +115,7 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
             if (!ok) return false;
           } else if (entry.isFile() || entry.isSymbolicLink()) {
             const candidate = wantBasename ? base : dotPrefix + rel;
-            if (matchNormalizedGlob(pattern, candidate)) {
+            if (matchNormalizedSearchGlob(pattern, candidate)) {
               if (hits.length >= maxResults) return false;
               hits.push(relative(context.cwd, abs).split(sep).join("/"));
             }

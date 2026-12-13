@@ -46,26 +46,28 @@ async function prepareSnapshot() {
   cleanup.push(async () => { controller.abort(); await following.return?.(); });
   const opening = (await following.next()).value as { type: string; cursor: number; records: unknown[] };
   const selecting = owners.selectModel(session.id, { providerKey: "chosen-route", modelId: "chosen" }, signal());
-  // The second owner takes its lease during selectModel. Propagate a refusal
-  // immediately instead of waiting for an activation that can never start.
-  const paused = await Promise.race([entered.promise.then(() => true), selecting.then(() => false)]);
-  if (!paused) throw new Error("Selection finished without entering the activation barrier");
-  return { session, sessions, following, opening, selecting, activate };
+  // The replacement acquires its own lease before reaching the activation
+  // gate. Surface a refusal immediately, while this attempt can still unwind.
+  await Promise.race([entered.promise, selecting.then(() => {
+    throw new Error("Expected held activation before selection completion");
+  })]);
+  return { sessions, session, following, opening, selecting, activate };
 }
 
 it("an existing follow and all snapshot reads wait for committed model-generation activation", async () => {
-  const { session, sessions, following, opening, selecting, activate } =
+  const { sessions, session, following, opening, selecting, activate } =
     await allocateAvailableLeaseFixture(prepareSnapshot, cleanup);
-  // The durable alias CAS has happened, but the real frozen replacement is
-  // still intentionally failed/private until its activation commits.
-  const reads = [following.next(), sessions.summary(session.id),
-    sessions.call("session/projections", { request: { sessionId: session.id } }, signal()),
-    sessions.call("session/page", { request: { address: { kind: "session", sessionId: session.id }, throughSeq: 0 } }, signal())];
-  const observed = reads.map(async promise => {
-    try { return { settled: true, value: await promise }; } catch (error) { return { settled: true, error }; }
-  });
+  let observed;
   try {
     expect(opening).toMatchObject({ type: "snapshot", projections: { values: { modelSelection: { next: { model: "original" } } } } });
+    // The durable alias CAS has happened, but the real frozen replacement is
+    // still intentionally failed/private until its activation commits.
+    const reads = [following.next(), sessions.summary(session.id),
+      sessions.call("session/projections", { request: { sessionId: session.id } }, signal()),
+      sessions.call("session/page", { request: { address: { kind: "session", sessionId: session.id }, throughSeq: 0 } }, signal())];
+    observed = reads.map(async promise => {
+      try { return { settled: true, value: await promise }; } catch (error) { return { settled: true, error }; }
+    });
     const early = await Promise.race([...observed, new Promise<null>(done => setTimeout(() => done(null), 80))]);
     expect(early).toBeNull();
   } finally { activate.resolve(); await selecting; }
