@@ -189,6 +189,8 @@ export interface ModelStartedPayload {
 export interface ModelFailedPayload {
   callId?: string;
   error?: unknown;
+  /** Audit-only receipts for rejected calls; no arguments or tool results. */
+  unexecutedToolCallIds?: string[];
   /** Present only after a visible incomplete assistant message was persisted. */
   messageId?: string;
   text?: string;

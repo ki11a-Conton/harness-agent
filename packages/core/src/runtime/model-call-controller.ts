@@ -206,7 +206,7 @@ export class ModelCallController {
   /** Both a transport failure and a terminal provider error settle only
    *  visible deltas. The after-append fence is the sole public message. */
   private async recordStreamFailure(ctx: TurnContext, callId: ModelCallId, error: ReturnType<typeof errorInfo>,
-    text: string, compaction = false): Promise<void> {
+    text: string, { compaction = false, rejected = [] }: { compaction?: boolean; rejected?: readonly ToolCall[] } = {}): Promise<void> {
     const { sessionId, turnId } = ctx;
     let partial: Message | undefined;
     if (!compaction && text.length > 0) {
@@ -214,7 +214,12 @@ export class ModelCallController {
         content: text, incomplete: { reason: "model_error", callId }, createdAt: this.deps.now() };
       await this.deps.store.appendMessage(partial);
     }
+    // Preserve per-id non-execution evidence for parsed JSON calls, never
+    // replayable requests, argument fragments or synthetic tool messages.
+    const unexecutedToolCallIds = [...new Set(rejected.filter(call => typeof call.id === "string" && call.id.length > 0
+      && typeof call.args === "object" && call.args !== null && !Array.isArray(call.args)).map(call => call.id))];
     await this.deps.emit(sessionId, "model.failed", { callId, error,
+      ...(unexecutedToolCallIds.length ? { unexecutedToolCallIds } : {}),
       ...(compaction ? { purpose: "compaction" } : {}),
       ...(partial ? { messageId: partial.id, text: partial.content, incomplete: partial.incomplete } : {}),
     }, turnId);
@@ -359,7 +364,7 @@ export class ModelCallController {
 
     // Preserve the visible prefix even if metering cancels the turn or
     // discovers a budget breach. The original terminal precedence still wins.
-    if (streamError) await this.recordStreamFailure(ctx, callId, streamError, assistantText);
+    if (streamError) await this.recordStreamFailure(ctx, callId, streamError, assistantText, { rejected: final.toolCalls ?? calls });
     const completionBreach = await accountCompletion?.();
     // Even a response that cannot proceed has completed and consumed usage.
     // Preserve the original terminal reason only after the durable call and
@@ -731,7 +736,7 @@ export class ModelCallController {
       }
 
       // A transport failure has no provider completion or usage record.
-      await this.recordStreamFailure(ctx, callId, modelFailed!, assistantText, compaction !== undefined);
+      await this.recordStreamFailure(ctx, callId, modelFailed!, assistantText, { compaction: compaction !== undefined });
       if (!compaction && retryAction.suppressLimitEvent !== true && attempt >= retryAction.maxAttempts) {
         await this.deps.emit(sessionId, "run.limit_reached", { limit: "maxRetries", used: attempt, allowed: retryAction.maxAttempts }, turnId);
       }
