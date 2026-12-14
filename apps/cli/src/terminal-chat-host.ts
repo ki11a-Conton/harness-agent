@@ -18,9 +18,10 @@ export function createTerminalChatHost(options: { input?: Readable; output?: Wri
   let active: AbortController | undefined;
   rl.on("line", line => { queue.push(line); wake?.(); });
   rl.on("close", () => { ended = true; wake?.(); });
+  const stopReading = () => { hardClosed = true; ended = true; queue.length = 0; wake?.(); };
   const interrupt = () => {
     if (active !== undefined) { active.abort(); error.write("\nCancelling current turn; conversation kept.\n"); }
-    else { hardClosed = true; ended = true; queue.length = 0; wake?.(); }
+    else stopReading();
   };
   process.on("SIGINT", interrupt);
   const read = async (signal?: AbortSignal): Promise<string | undefined> => {
@@ -36,7 +37,7 @@ export function createTerminalChatHost(options: { input?: Readable; output?: Wri
   };
   return {
     write(line) { output.write(`${line}\n`); },
-    async readMessage() { output.write("you> "); return read(); },
+    async readMessage() { if (hardClosed) return undefined; output.write("you> "); return read(); },
     beginTurn() {
       if (hardClosed) throw new Error("chat input is closed");
       active = new AbortController();
@@ -65,6 +66,11 @@ export function createTerminalChatHost(options: { input?: Readable; output?: Wri
             error.write("answer> ");
             const value = await read(signal);
             if (value === undefined || signal.aborted) return undefined;
+            // End chat as on EOF. Aborting the turn would cancel the parked question.
+            if (value.trim() === "/quit" || value.trim() === "/exit") {
+              stopReading();
+              return undefined;
+            }
             const problem = questionAnswerProblem(value);
             if (problem === undefined) return value;
             error.write(`${problem} (no NUL). Try again, or press Ctrl-C to cancel this task.\n`);
@@ -73,6 +79,6 @@ export function createTerminalChatHost(options: { input?: Readable; output?: Wri
       };
     },
     endTurn() { active = undefined; },
-    close() { process.off("SIGINT", interrupt); hardClosed = true; ended = true; queue.length = 0; active?.abort(); wake?.(); rl.close(); },
+    close() { process.off("SIGINT", interrupt); stopReading(); active?.abort(); rl.close(); },
   };
 }

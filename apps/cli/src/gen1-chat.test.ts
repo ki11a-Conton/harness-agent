@@ -363,6 +363,49 @@ it("reads measured usage after reopening a real session without sending another 
   } finally { await second.close?.(); }
 });
 
+it.each([
+  ["initial", "/quit"], ["--continue", "/quit"], ["--resume", " /exit  "],
+])("%s: quitting at the question prompt leaves it unanswered until an explicit reply", async (mode, quit) => {
+  const cwd = await root(), dataDir = await root();
+  const provider = new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("ask_user", { question: "Which color?", reason: "choice_required" }),
+    ScriptedModelProvider.text("Recorded."),
+  ]);
+  const chat = async (args: string[], lines: string) => {
+    const deps = await createDefaultDeps({ cwd, dataDir, provider });
+    const input = new PassThrough(), output = new PassThrough();
+    const host = createTerminalChatHost({ input, output, error: output });
+    deps.chatHost = host;
+    try {
+      input.end(lines);
+      await runCommand(["chat", cwd, ...args], deps);
+      const [session] = await deps.store.listSessions();
+      const turns = await deps.store.listTurns(session!.id);
+      const pending = await deps.askUserStore!.listPending(session!.id);
+      const messages = await deps.store.listMessages(session!.id);
+      return { session, turns, pending, messages };
+    } finally { host.close(); await deps.close?.(); }
+  };
+
+  const before = mode === "initial" ? undefined : await chat([], "Choose a color.\n");
+  const args = mode === "--resume" ? ["--resume", before!.session!.id] : mode === "--continue" ? ["--continue"] : [];
+  const paused = await chat(args, (before ? "" : "Choose a color.\n") + quit + "\nnot another task\n");
+  expect(provider.calls).toHaveLength(1);
+  expect(paused.turns.map(turn => turn.status)).toEqual(["waiting_for_user"]);
+  expect(paused.pending).toHaveLength(1);
+  if (before) {
+    expect(paused.pending).toEqual(before.pending);
+    expect(paused.messages).toEqual(before.messages);
+  }
+
+  const resumed = await chat(["--continue"], "blue\n/quit\n");
+  expect(provider.calls).toHaveLength(2);
+  expect(resumed.turns).toMatchObject([{ id: paused.turns[0]!.id, status: "completed" }]);
+  expect(resumed.pending).toEqual([]);
+  expect(resumed.messages.filter(message => message.askId === paused.pending[0]!.id).map(message => message.content))
+    .toEqual(["[user reply to your question]\nblue"]);
+});
+
 it("routes message and approval input through one queue; EOF denies and the next turn gets a fresh signal", async () => {
   const input = new PassThrough(); const output = new PassThrough(); const error = new PassThrough();
   const host = createTerminalChatHost({ input, output, error });
