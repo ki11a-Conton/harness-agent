@@ -92,6 +92,30 @@ it.each(["ts", "js"])("finds object shorthand references in .%s without matching
   expect(await search("方向", file, 1)).toMatchObject({ complete: false, limitReason: "max_results" });
 });
 
+it.each(["ts", "js"])("finds private class members and their uses in .%s without confusing public names", async ext => {
+  const file = "view." + ext;
+  await writeFile(join(root, file), [
+    "class View {",
+    "  #state = source;",
+    "  #render() { return this.#state; }",
+    "  render = () => this.#render();",
+    '  [source] = "#render"; // #state',
+    "}",
+  ].join("\n"));
+  expect(await search("#render", file)).toMatchObject({ complete: true, hits: [
+    { role: "definition", line: 3, column: 3 },
+    { role: "reference", line: 4, column: 23 },
+  ] });
+  expect(await search("#state", file)).toMatchObject({ complete: true, hits: [
+    { role: "definition", line: 2, column: 3 },
+    { role: "reference", line: 3, column: 27 },
+  ] });
+  expect((await search("render", file)).hits).toMatchObject([{ role: "definition", line: 4 }]);
+  expect((await search("source", file)).hits).toMatchObject([
+    { role: "reference", line: 2 }, { role: "reference", line: 5 },
+  ]);
+});
+
 it.each(["ts", "js"])("indexes only local bindings in nested .%s destructuring declarations", async ext => {
   const file = `z-library.${ext}`;
   await writeFile(join(root, file), [

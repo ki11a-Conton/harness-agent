@@ -69,7 +69,8 @@ export async function buildRelevantCodeMap(input: { root: string; query: string;
   for (const [i, file] of index.files.entries()) {
     input.signal?.throwIfAborted();
     for (const tag of file.tags) {
-      if (tag.role === "definition" || tag.name.length < 3) continue;
+      // JS/TS #private names cannot reference a declaration in another file.
+      if (tag.role === "definition" || tag.name.length < 3 || tag.name.startsWith("#")) continue;
       const targets = definitions.get(tag.name.toLowerCase()); if (!targets || targets.size > 8) continue;
       for (const target of targets) if (target !== i) {
         const weight = links[i]!.get(target);
