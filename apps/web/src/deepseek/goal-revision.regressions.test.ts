@@ -59,20 +59,15 @@ async function mutateLegacy(f: Fixture, change: Parameters<typeof sessionMetadat
 const readThenStop = () => [ScriptedModelProvider.toolCall('read_file', { path: 'proof.txt' }), ScriptedModelProvider.text('Read the actual proof; remaining work still needs verification.')];
 
 it('automatic round progress advances projections without invalidating a rendered pause ref', async () => {
-  const f = await fixture(readThenStop()), gate = barrier();
-  const owner = await f.composition.owners.ownerOf(f.sessionId), execute = owner.orchestrator.executeBound.bind(owner.orchestrator);
-  let entered = false;
-  owner.orchestrator.executeBound = async (request, context) => {
-    if (request.binding.definition.name === 'read_file') { entered = true; await gate.promise; }
-    return execute(request, context);
-  };
+  const f = await fixture(readThenStop());
+  const { entered, release: gate } = await holdRead(f);
   try {
     // Hold automatic admission until the rendered ref and projection cursor
     // are captured; a slow filesystem must not turn this into a timing race.
     await command(f, '/plan on');
     const rendered = await createGoal(f), before = await snapshot(f);
     await command(f, '/plan off');
-    await expect.poll(() => entered, { timeout: 10000 }).toBe(true);
+    await entered.promise;
     const after = await snapshot(f), goal = (await f.composition.controls.read(f.sessionId)).goal!;
     expect(goal.roundsStarted).toBe(1); expect(goal.revision).toBe(rendered.revision);
     expect(after.values.harnessGoal).toMatchObject({ revision: rendered.revision, roundsStarted: 1 });
@@ -221,17 +216,12 @@ it('a consumed legacy numeric claim survives reopen without colliding with the n
   const first = (await f.composition.harness.inbox.listAll(f.sessionId))[0]!;
   expect(first.promotedTurnId).toBeDefined(); expect(f.provider.calls).toHaveLength(2);
   await f.composition.close(); await f.base.close();
-  const next = await open(f.config, f.dataDir), restored = { ...f, ...next }, gate = barrier();
-  const owner = await next.composition.owners.ownerOf(f.sessionId), execute = owner.orchestrator.executeBound.bind(owner.orchestrator);
-  let entered = false;
-  owner.orchestrator.executeBound = async (request, context) => {
-    if (request.binding.definition.name === 'read_file') { entered = true; await gate.promise; }
-    return execute(request, context);
-  };
+  const next = await open(f.config, f.dataDir), restored = { ...f, ...next };
+  const { entered, release: gate } = await holdRead(restored);
   try {
     expect((await next.composition.sessions.metadata.read(f.sessionId)).requests[legacyId]?.promptId).toBe(first.id);
     await command(restored, '/plan off');
-    await expect.poll(() => entered, { timeout: 10000 }).toBe(true);
+    await entered.promise;
     const goal = (await next.composition.controls.read(f.sessionId)).goal!;
     expect(goal.roundsStarted).toBe(2); expect(goal.pending?.requestId).toBe(`goal-${rendered.id}-round-2`);
     expect(goal.pending?.requestId).not.toBe(legacyId);

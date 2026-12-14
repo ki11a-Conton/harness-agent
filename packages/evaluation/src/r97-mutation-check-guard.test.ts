@@ -38,6 +38,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
@@ -1168,22 +1169,18 @@ describe("E4-R17b (A6): the target rewritten by a foreign writer is its own dist
       ].join("\n"),
       "utf8",
     );
-    const child = spawn(process.execPath, [writer], { stdio: "ignore" });
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      const verdict = mod.verifyMutationStillApplied({
-        mutation,
-        intendedText: intended,
-        afterBuildText: readFileSync(file, "utf8"),
-      });
-      expect(verdict.landed, "a foreign rewrite during the build must be DETECTED").toBe(false);
-      expect(verdict.reason).toMatch(/DID NOT STAY APPLIED/);
-    } finally {
-      if (child.exitCode === null) {
-        child.kill();
-        await new Promise((resolve) => child.once("close", resolve));
-      }
-    }
+    // End the simulated build after the writer actually exits. Process
+    // startup on a busy runner can take longer than the write delay.
+    const child = spawn(process.execPath, [writer], { stdio: "ignore", timeout: 10_000 });
+    const [code, signal] = await once(child, "close");
+    expect([code, signal]).toEqual([0, null]);
+    const verdict = mod.verifyMutationStillApplied({
+      mutation,
+      intendedText: intended,
+      afterBuildText: readFileSync(file, "utf8"),
+    });
+    expect(verdict.landed, "a foreign rewrite during the build must be DETECTED").toBe(false);
+    expect(verdict.reason).toMatch(/DID NOT STAY APPLIED/);
   });
 
   it("reports a target changed under the gate as NOT LANDED, and says it in the tail", async () => {

@@ -273,7 +273,10 @@ it("model task writes obey the actual frozen deny policy and never dispatch the 
   const provider = new ScriptedModelProvider([ScriptedModelProvider.toolCall("schedule_create", { title: "Denied", prompt: "never run", after_seconds: 60 }), ScriptedModelProvider.text("Denied observed")]);
   const stack = await setup({ provider, denyModelEdits: true });
   await stack.sessions.call("session/prompt", { request: { requestId: "deny-task", sessionId: stack.id, mode: "queue", content: [{ type: "text", text: "Attempt denied task" }] } }, stack.signal);
-  await eventually(() => stack.harness.store.listTurns(stack.id), values => values[0]?.status === "completed");
+  // Wait for the durable turn, including the denial and follow-up model call.
+  // The short polling loop can expire during journal flushes on Windows.
+  await expect.poll(async () => (await stack.harness.store.listTurns(stack.id)).map(turn => turn.status),
+    { timeout: 30_000, interval: 50 }).toEqual(["completed"]);
   expect(await stack.activity.call("schedule/catalog", {}, stack.signal)).toEqual([]);
   expect((await stack.harness.events.list(stack.id)).some(event => event.type === "security.permission_denied" && event.payload.tool === "schedule_create")).toBe(true);
   expect((await stack.harness.events.list(stack.id)).some(event => event.type === "tool.started" && event.payload.tool === "schedule_create")).toBe(false);

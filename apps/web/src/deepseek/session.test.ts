@@ -44,6 +44,15 @@ async function eventually<T>(read: () => Promise<T>, accept: (value: T) => boole
   while (performance.now() < deadline) { const result = await read(); last = result; if (accept(result)) return result; await new Promise(done => setTimeout(done, 5)); }
   throw new Error(`Real Harness owner did not settle: ${JSON.stringify(last)}`);
 }
+// Answer submission only schedules the continuation. Observe its real owner
+// acknowledgement, then verify that the original turn actually completed.
+async function expectAnswerSettled(stack: Awaited<ReturnType<typeof setup>>, turnId: import("@ar/contracts").TurnId) {
+  await expect.poll(async () => {
+    const { answers } = await stack.service.metadata.read(stack.id);
+    return Object.values(answers).find(answer => answer.turnId === turnId)?.status;
+  }, { timeout: 30_000, interval: 50 }).toBe("settled");
+  expect((await stack.harness.store.getTurn(turnId))?.status).toBe("completed");
+}
 function send(id: string, requestId = "unique-request") { return { sessionId: id, requestId, mode: "queue", content: [{ type: "text", text: "Please answer" }] }; }
 
 it("control emits one opening baseline and waits for committed non-negative projection frames for a new draft", async () => {
@@ -157,7 +166,7 @@ it("waterfall answer is bound to its current generation and original ask; concur
   const args = { clientId: ready.clientId, eventId: frame.eventId, outcome: { kind: "result", value: { answers: [{ id: frame.request.questions[0]!.id, selected: ["a"] }] } } };
   await expect(stack.service.call("$events/result", { ...args, clientId: "foreign-generation" }, stack.signal)).rejects.toMatchObject({ code: "gateway/conflict" });
   await Promise.all([stack.service.call("$events/result", args, stack.signal), stack.service.call("$events/result", args, stack.signal)]);
-  await eventually(() => stack.harness.store.getTurn(turns[0]!.id), turn => turn?.status === "completed");
+  await expectAnswerSettled(stack, turns[0]!.id);
   const messages = await stack.harness.store.listMessages(stack.id);
   expect(messages.filter(message => message.askId !== undefined)).toHaveLength(1);
   expect(messages.filter(message => message.role === "assistant" && message.content === "Continued from original answer")).toHaveLength(1);
@@ -403,7 +412,7 @@ it("waiting-turn continuation reports a real running model and keeps original-tu
   await eventually(() => stack.service.summary(stack.id), value => value.running);
   expect(await stack.harness.store.listTurns(stack.id)).toHaveLength(1);
   release();
-  await eventually(() => stack.harness.store.getTurn(turns[0]!.id), turn => turn?.status === "completed");
+  await expectAnswerSettled(stack, turns[0]!.id);
   expect((await stack.service.summary(stack.id)).running).toBe(false);
 });
 

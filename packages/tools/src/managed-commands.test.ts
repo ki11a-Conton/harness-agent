@@ -524,7 +524,11 @@ describe("managed commands through real permission/sandbox/executor", () => {
 it("separate Harness registries share process capacity and canonical workspace barriers without sharing handles", async () => {
   const f = await fixture(),
     g = await fixture();
-  const id = (await f.start("setTimeout(()=>{},2500)")).output.jobId;
+  // The owner, not a sleep in the child, ends the barrier after both probes.
+  // The original process deadline remains an independent backstop.
+  const job = await f.start("setInterval(()=>{},1000)");
+  expect(job.output.state).toBe("running");
+  const id = job.output.jobId;
   const sameWorkspace = {
     ...g.context,
     cwd: f.cwd,
@@ -548,6 +552,7 @@ it("separate Harness registries share process capacity and canonical workspace b
   expect(
     await readFile(join(f.cwd, "cross-owner-write")).catch(() => null),
   ).toBe(null);
+  expect((await f.call("exec_cancel", { jobId: id })).output.state).toBe("cancelled");
 });
 it("recovered interrupted records block fresh starts and verification without replay", async () => {
   const f = await fixture();
