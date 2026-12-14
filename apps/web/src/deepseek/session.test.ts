@@ -13,10 +13,11 @@ import { createEventsService } from "./events.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const action of cleanup.splice(0).reverse()) await action(); });
-async function setup(provider: ModelProvider = new ScriptedModelProvider([ScriptedModelProvider.text("actual answer")])) {
+async function setup(provider: ModelProvider = new ScriptedModelProvider([ScriptedModelProvider.text("actual answer")]),
+  dataStore: "jsonl" | "sqlite" = "jsonl") {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-session-live-")));
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
-  const harness = await createHarness({ cwd: directory, dataDir: directory, profile: "interactive", modelProvider: provider,
+  const harness = await createHarness({ cwd: directory, dataDir: directory, dataStore, profile: "interactive", modelProvider: provider,
     model: { providerId: provider.id, modelId: "scripted-model" } });
   cleanup.push(() => harness.close());
   const rpc = createRuntimeRpc(harness.runtime, { sessionService: harness.sessionService, sessions: harness.sessions,
@@ -173,6 +174,43 @@ it("cross-parent reads, malformed args, unknown namespaces and pre-aborted mutat
   const cancelled = new AbortController(); cancelled.abort();
   await expect(stack.service.call("session/prompt", { request: send(stack.id) }, cancelled.signal)).rejects.toBeDefined();
   expect(await stack.harness.store.listTurns(stack.id)).toHaveLength(0);
+});
+
+it.each([
+  ["jsonl", "session/cancel"],
+  ["sqlite", "session/interrupt"],
+] as const)("%s: %s during queue binding does not strand the next accepted prompt", async (dataStore, stop) => {
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text("answer to second request")]);
+  const { harness, call, id } = await setup(provider, dataStore);
+  const bind = harness.inbox.bindPromotion.bind(harness.inbox);
+  let release!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  const spy = vi.spyOn(harness.inbox, "bindPromotion").mockImplementationOnce(async (...args) => {
+    await bind(...args); // The durable owner exists, but the actor hasn't begun execution.
+    await gate;
+  });
+  try {
+    await call("session/prompt", send(id, "first"));
+    await eventually(() => harness.inbox.listAll(id), rows => rows[0]?.status === "promoted");
+    expect(await call(stop, { sessionId: id })).toEqual({ accepted: true });
+    expect(await call("session/prompt", send(id, "second"))).toEqual({ accepted: true });
+    expect(provider.calls).toHaveLength(0);
+  } finally { release(); spy.mockRestore(); }
+
+  const rows = await eventually(() => harness.inbox.listAll(id), records => records[1]?.status === "consumed");
+  expect(rows.map(row => row.status)).toEqual(["consumed", "consumed"]);
+  const [first, second] = rows.map(row => row.promotedTurnId);
+  expect(first).not.toBe(second);
+  expect((await harness.store.getTurn(first!))?.status).toBe("cancelled");
+  expect((await harness.store.getTurn(second!))?.status).toBe("completed");
+  const events = await harness.events.list(id);
+  expect(events.filter(e => e.type === "turn.cancelled").map(e => e.turnId)).toEqual([first]);
+  expect(events.filter(e => e.type === "model.started").map(e => e.turnId)).toEqual([second]);
+  expect(provider.calls).toHaveLength(1);
+  // A retry of the cancelled request ID is not a new submission, even for identical text.
+  await call("session/prompt", send(id, "first"));
+  expect(await harness.inbox.listAll(id)).toHaveLength(2);
+  expect(await harness.store.listTurns(id)).toHaveLength(2);
 });
 
 it("holds an unbound queue promotion instead of changing an already followed prompt rpcId", async () => {

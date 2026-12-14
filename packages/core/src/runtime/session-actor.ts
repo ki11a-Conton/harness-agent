@@ -1841,8 +1841,8 @@ export class DefaultSessionActor implements SessionActor {
     let boundTurnId: TurnId | undefined;
 
     /** P38.1-3: a promotion that cannot produce a running owner. Reset the
-     *  starting slot, requeue the durable prompt (it was never consumed), and
-     *  terminally settle the waiting caller exactly once. */
+     *  starting slot, requeue only an unbound prompt, and terminally settle
+     *  the waiting caller exactly once. */
     const failPromotion = async (entryId: string, reason: string): Promise<void> => {
       if (this.state.kind === "starting" && this.state.requestId === requestId) {
         this.state = { kind: "idle" };
@@ -1922,25 +1922,29 @@ export class DefaultSessionActor implements SessionActor {
         return;
       }
 
-      // P38.3-2 step 6: revalidate the actor reservation AFTER the bind. If it
-      // was revoked between bind and promotion, P is durably promoted → T; we
-      // must NOT requeue (no T2) and must NOT execute T — terminalize it
-      // consistently so the lineage stays one-to-one.
-      if (this.state.kind !== "starting" || this.state.requestId !== requestId || controller.signal.aborted) {
+      // A bound turn that never runs has no outcome handler to clear the
+      // queue's single reservation. Acknowledge only a confirmed cancellation;
+      // an uncertain terminal write or failed ack stays bound for recovery.
+      const cancelBound = async (reason: string): Promise<void> => {
+        let consumed = false;
         try {
-          await this.terminalizeRevokedTurn(turn);
-        } catch (terminalizeErr) {
+          const outcome = await this.terminalizeRevokedTurn(turn);
+          if (outcome.status === "cancelled") {
+            await queue.completeReservedFollowup(entry.id);
+            consumed = true;
+          }
+        } catch (err) {
           process.stderr.write(
-            `[degraded] session ${this.sessionId} failed to terminalize revoked bound turn ${turn.id}: ${terminalizeErr instanceof Error ? terminalizeErr.message : String(terminalizeErr)}\n`,
+            `[degraded] session ${this.sessionId} failed to settle bound followup ${entry.id} for turn ${turn.id}: ${err instanceof Error ? err.message : String(err)}\n`,
           );
         }
-        if (this.state.kind === "starting" && this.state.requestId === requestId) {
-          this.state = { kind: "idle" };
-        }
-        this.settleFollowup(entry.id, {
-          kind: "err",
-          err: new AgentError(errorInfo("FOLLOWUP_PROMOTION_FAILED", `session ${this.sessionId} followup cancelled after bind (turn ${turn.id} terminalized)`)),
-        });
+        await failPromotion(entry.id, reason); // already bound: never requeue
+        if (consumed && queue.pendingCount > 0) this.requestFollowupWake();
+      };
+
+      // P38.3-2 step 6: revalidate the actor reservation AFTER the bind.
+      if (this.state.kind !== "starting" || this.state.requestId !== requestId || controller.signal.aborted) {
+        await cancelBound(`followup cancelled after bind (turn ${turn.id})`);
         return;
       }
 
@@ -1957,20 +1961,7 @@ export class DefaultSessionActor implements SessionActor {
         process.stderr.write(
           `[degraded] session ${this.sessionId} promote-to-running failed after bind for turn ${turn.id}: ${promoteErr instanceof Error ? promoteErr.message : String(promoteErr)}\n`,
         );
-        try {
-          await this.terminalizeRevokedTurn(turn);
-        } catch (terminalizeErr) {
-          process.stderr.write(
-            `[degraded] session ${this.sessionId} failed to terminalize bound turn ${turn.id} after promote failure: ${terminalizeErr instanceof Error ? terminalizeErr.message : String(terminalizeErr)}\n`,
-          );
-        }
-        if (this.state.kind === "starting" && this.state.requestId === requestId) {
-          this.state = { kind: "idle" };
-        }
-        this.settleFollowup(entry.id, {
-          kind: "err",
-          err: new AgentError(errorInfo("FOLLOWUP_PROMOTION_FAILED", `session ${this.sessionId} followup promotion to running failed (turn ${turn.id} terminalized)`)),
-        });
+        await cancelBound(`followup failed to promote bound turn ${turn.id}`);
         return;
       }
       reservedId = undefined;

@@ -463,12 +463,15 @@ describe("SessionActor (PHASE 25)", () => {
 
   it("P25-6: interrupt aborts the active turn and returns its outcome", async () => {
     const provider = new BlockingProvider();
-    const { actor, sessionId } = await setupActor({ provider });
+    const { actor, sessionId, inbox, store } = await setupActor({ provider });
     const handle = await actor.startTurn({ sessionId, text: "blocked" });
     await provider.blocked;
     const outcome = await actor.interrupt();
     expect(outcome?.status).toBe("cancelled");
     expect(handle.outcome).toBeDefined();
+    expect((await store.getTurn(handle.turnId))?.status).toBe("cancelled");
+    expect(await inbox.listAll(sessionId)).toEqual([]);
+    expect(actor.status().queuedFollowups).toBe(0);
   });
 
   it("P25-6: unload removes the actor from the manager after settling the turn", async () => {
@@ -1528,6 +1531,51 @@ describe("SessionActor (PHASE 25)", () => {
       const turns = await store.listTurns(sessionId);
       expect(turns.length).toBe(1);
       expect(["cancelled", "failed"].includes(turns[0]!.status)).toBe(true);
+    });
+
+    it("a confirmed cancellation wakes the existing FIFO without another submission", async () => {
+      const provider = new ScriptedModelProvider([ScriptedModelProvider.text("two"), ScriptedModelProvider.text("three")]);
+      const { runtime, store, sessionId, inbox, events } = await setupActor({ provider });
+      const actor = new DefaultSessionActor({ persistent: (await store.getSession(sessionId))!, runtime, store, inbox });
+      for (const text of ["one", "two", "three"]) await actor.inputQueue.enqueueFollowup({ sessionId, text });
+      const gated = gatedBindQueue(actor.inputQueue);
+      const drain = actor.drainFollowupsForTest(gated.queue);
+      try {
+        await gated.bindEntered;
+        await actor.interrupt();
+        gated.openBind();
+        await drain;
+        await waitFor(() => inbox.prompts.every(p => p.status === "consumed"));
+        const [one, two, three] = inbox.prompts.map(p => p.promotedTurnId);
+        const journal = await events.list(sessionId);
+        expect(journal.filter(e => e.type === "turn.cancelled").map(e => e.turnId)).toEqual([one]);
+        expect(journal.filter(e => e.type === "model.started").map(e => e.turnId)).toEqual([two, three]);
+        expect((await store.listTurns(sessionId)).length).toBe(3);
+      } finally { gated.openBind(); await actor.close(); }
+    });
+
+    it.each(["cancellation", "acknowledgement"] as const)("a failed %s write keeps the original binding for recovery", async failure => {
+      const { runtime, store, sessionId, inbox } = await setupActor();
+      const actor = new DefaultSessionActor({ persistent: (await store.getSession(sessionId))!, runtime, store, inbox });
+      const first = await actor.inputQueue.enqueueFollowup({ sessionId, text: "one" });
+      await actor.inputQueue.enqueueFollowup({ sessionId, text: "two" });
+      const caller = actor.registerFollowupCallerForTest(first).catch(error => error);
+      const gated = gatedBindQueue(actor.inputQueue);
+      const drain = actor.drainFollowupsForTest(gated.queue);
+      try {
+        await gated.bindEntered;
+        const turnId = inbox.prompts[0]!.promotedTurnId!;
+        if (failure === "cancellation") store.updateTurn = async () => { throw new Error("cancel write failed"); };
+        else inbox.markConsumed = async () => { throw new Error("ack write failed"); };
+        await actor.interrupt();
+        gated.openBind();
+        await drain;
+        expect(await caller).toMatchObject({ info: { code: "FOLLOWUP_PROMOTION_FAILED" } });
+        expect((await store.getTurn(turnId))?.status).toBe(failure === "cancellation" ? "running" : "cancelled");
+        expect(inbox.prompts).toMatchObject([{ status: "promoted", promotedTurnId: turnId }, { status: "pending" }]);
+        expect(await actor.inputQueue.reservePendingFollowup()).toBeUndefined();
+        expect(await store.listTurns(sessionId)).toHaveLength(1);
+      } finally { gated.openBind(); await actor.close(); }
     });
 
     it("Crash Window C — after run starts, prompt is already durably bound (P.promotedTurnId === T.id)", async () => {
