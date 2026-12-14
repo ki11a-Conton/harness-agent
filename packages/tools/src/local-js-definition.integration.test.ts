@@ -128,6 +128,30 @@ it("follows a renamed import and named re-export, preserving 1-based UTF-16 colu
     definition: { file: "lib/math.ts", line: 2, column: decl.length + 1, name: "calculate", sha256: hash(source) } } });
 });
 
+it.each(["import", "re-export"])("distinguishes an aliased %s's remote name from the selected binding", async kind => {
+  const fromCaller = kind === "import";
+  const edge = fromCaller ? "import" : "export";
+  const targets = [
+    edge + " { solve as alternate } from './other.js';",
+    edge + " { solve } from './live.js';",
+  ].join("\n");
+  await write("caller.js", (fromCaller ? targets : "import { solve } from './api.js';") + "\nsolve();");
+  if (!fromCaller) await write("api.js", targets);
+  await write("other.js", leaf.replace("42", "99"));
+  await write("live.js", leaf);
+  const reads = vi.spyOn(reader, "readIndexedSource");
+  const result = await run({ ...call, path: "caller.js", line: fromCaller ? 3 : 2 });
+  expect(result.output).toMatchObject({ status: "unique", semantic: false,
+    definition: { file: "live.js", name: "solve", sha256: hash(leaf) } });
+  expect(reads.mock.calls.map(([file]) => file)).not.toContain(join(root, "other.js"));
+});
+
+it("does not treat an aliased import's original spelling as a local binding", async () => {
+  await write("live.ts", leaf);
+  await write("caller.ts", "import { solve as alternate } from './live';\nsolve();");
+  expect(await run()).toMatchObject(unresolved);
+});
+
 it("does not guess between two extensionless module candidates", async () => {
   await write("caller.ts", "import { solve } from './live';\nsolve();");
   await write("live.ts", leaf);
