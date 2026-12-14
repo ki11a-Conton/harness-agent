@@ -49,6 +49,8 @@ Windows PowerShell 可以用 `$env:OPENAI_API_KEY`、`$env:OPENAI_BASE_URL`、`$
 
 恢复必须使用同一项目、模型、提示词和验收配置；不能用新策略悄悄继续旧会话。恢复旧 legacy `run` / Web 会话时，显式设置 `HARNESS_AGENT_PROMPT=legacy`。
 
+在 `agent chat` 的 `you>` 提示符下输入 `/reply`，可在终端重新显示当前会话最后一轮的最终回复，恢复会话后也能用。若最后一轮未完成、被截断、回复为空或记录不完整，命令不会改用更早的答案。它保留换行和缩进，转义终端控制字符，不调用模型或工具，也不写剪贴板。交互参考 [Aider 的 /copy](https://aider.chat/docs/usage/commands.html) 和 [OpenCode 的消息复制](https://opencode.ai/docs/cli/keybinds)。
+
 Web 从项目目录启动，显式选择持久目录与验收：
 
 ```sh

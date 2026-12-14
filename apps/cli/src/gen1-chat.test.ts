@@ -63,6 +63,81 @@ it("runs two chat turns on one actual runtime session and resumes that same id a
   } finally { await second.close?.(); }
 });
 
+it("reprints only the last answer after a verification retry, including after reopening the session", async () => {
+  const cwd = await root(), dataDir = await root();
+  const answer = "修好了 👩‍💻\n\treturn 42;";
+  const provider = new ScriptedModelProvider([
+    ScriptedModelProvider.text("superseded answer"),
+    ScriptedModelProvider.toolCall("write_file", { path: "answer.txt", content: "not the reply" }),
+    [{ type: "started", timestamp: 0 }, { type: "completed", timestamp: 0, result: {
+      finishReason: "stop", text: answer, reasoningContent: "private thinking",
+    } }],
+  ]);
+  const config = { cwd, dataDir, provider, task: { id: "reply", goal: "check file", verification: [
+    { kind: "command" as const, command: process.execPath, args: ["-e", "process.exit(require('fs').existsSync('answer.txt') ? 0 : 1)"] },
+  ] } };
+  const first = await createDefaultDeps(config);
+  let id: Session["id"];
+  try {
+    const host = scriptedHost(["Write answer.txt", "/reply", "/quit"]); first.chatHost = host;
+    const result = await runCommand(["chat", cwd], first);
+    expect(result.exitCode, host.output.join("\n")).toBe(0);
+    id = (await first.store.listSessions())[0]!.id;
+    const events = await first.events.list(id);
+    expect(events.filter(event => event.type === "verification.failed")).toHaveLength(1);
+    expect(events.filter(event => event.type === "verification.completed")).toHaveLength(1);
+    expect(host.output).toContain(`reply:\n${answer}`);
+    expect(provider.calls).toHaveLength(3);
+  } finally { await first.close?.(); }
+
+  const second = await createDefaultDeps(config);
+  try {
+    const before = await second.events.list(id!);
+    const messages = await second.store.listMessages(id!);
+    const turns = await second.store.listTurns(id!);
+    await writeFile(join(cwd, "answer.txt"), "later edit");
+    const host = scriptedHost(["/help", " /reply ", "/reply extra", "/reply", "/new", "/reply", "/quit"]);
+    second.chatHost = host;
+    const result = await runCommand(["chat", cwd, "--resume", id!], second);
+    expect(result.exitCode, result.lines.join("\n")).toBe(0);
+    expect(host.output.filter(line => line.startsWith("reply:"))).toEqual([
+      `reply:\n${answer}`, `reply:\n${answer}`, "reply: no turns in this session",
+    ]);
+    expect(host.output.find(line => line.startsWith("/reply  "))).toContain("final answer");
+    expect(host.output).toContain("usage: /reply");
+    expect(host.output.join("\n")).not.toContain("private thinking");
+    expect(provider.calls).toHaveLength(3);
+    expect(await second.store.listTurns(id!)).toEqual(turns);
+    expect(await second.store.listMessages(id!)).toEqual(messages);
+    expect(await second.events.list(id!)).toEqual(before);
+    expect(await readFile(join(cwd, "answer.txt"), "utf8")).toBe("later edit");
+  } finally { await second.close?.(); }
+});
+
+it("never reuses an older reply when the latest turn was length-limited, blank or interrupted", async () => {
+  const cwd = await root();
+  const provider = new ScriptedModelProvider([
+    ScriptedModelProvider.text("old answer"),
+    [{ type: "started", timestamp: 0 }, { type: "completed", timestamp: 0, result: { finishReason: "length", text: "cut off" } }],
+    ScriptedModelProvider.text("  \n"),
+    [{ type: "started", timestamp: 0 }, { type: "text_delta", text: "partial", timestamp: 0 },
+      { type: "error", timestamp: 0, error: { code: "MODEL_ERROR", message: "interrupted", retryable: false, safeToRetry: false } }],
+  ]);
+  const deps = await createDefaultDeps({ cwd, provider });
+  try {
+    const host = scriptedHost(["first", "/reply", "long", "/reply", "blank", "/reply", "interrupted", "/reply", "/quit"]);
+    deps.chatHost = host;
+    expect((await runCommand(["chat", cwd], deps)).exitCode).toBe(1);
+    const turns = await deps.store.listTurns((await deps.store.listSessions())[0]!.id);
+    expect(turns.map(turn => turn.status)).toEqual(["completed", "completed", "completed", "failed"]);
+    expect(turns[1]!.terminalOutcome?.terminationReason).toBe("context_limit");
+    expect(host.output.filter(line => line.startsWith("reply:"))).toEqual([
+      "reply:\nold answer", ...Array(3).fill("reply: no final answer for the latest turn"),
+    ]);
+    expect(provider.calls).toHaveLength(4);
+  } finally { await deps.close?.(); }
+});
+
 it("marks only the interrupted reply when resuming identical visible answers", async () => {
   const cwd = await root(), dataDir = await root();
   const text = "Checks passed. 中文🙂\n";

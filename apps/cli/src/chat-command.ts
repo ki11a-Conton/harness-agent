@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { Session } from "@ar/contracts";
 import type { AgentSummary } from "@ar/gateway";
 import { runSessionTurn, type CommandDeps, type CommandResult } from "./commands.js";
+import { chatReply } from "./chat-reply.js";
 import { chatResumeLines } from "./chat-resume.js";
 import { chatChanges } from "./chat-changes.js";
 
@@ -82,6 +83,16 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
       const text = await host.readMessage();
       if (text === undefined || text.trim() === "/quit" || text.trim() === "/exit") break;
       if (!text.trim()) continue;
+      if (text.trim() === "/reply") {
+        try { host.write(await chatReply(session, deps)); }
+        catch { host.write("reply unavailable: could not read session history"); }
+        continue;
+      }
+      const hasReplyArgs = /^\/reply(?:\s|=)/u.test(text.trim());
+      if (hasReplyArgs || text.trim() === "/help") {
+        host.write("/reply  Show the latest turn's final answer here without sending a prompt.");
+        if (hasReplyArgs) { host.write("usage: /reply"); continue; }
+      }
       if (text.trim() === "/help") {
         host.write("/help  /status  /changes  /new  /quit; approvals require exactly allow or deny for one tool call.");
         continue;
