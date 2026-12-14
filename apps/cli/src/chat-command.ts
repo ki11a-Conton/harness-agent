@@ -4,6 +4,7 @@ import type { AgentSummary } from "@ar/gateway";
 import { runSessionTurn, type CommandDeps, type CommandResult } from "./commands.js";
 import { chatResumeLines } from "./chat-resume.js";
 import { chatChanges } from "./chat-changes.js";
+import { chatUsage } from "./chat-usage.js";
 
 export interface ChatArguments { cwd: string; resume?: string; continue?: boolean; verificationCommand?: string }
 
@@ -115,7 +116,7 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
       if (text === undefined || text.trim() === "/quit" || text.trim() === "/exit") break;
       if (!text.trim()) continue;
       if (text.trim() === "/help") {
-        host.write("/help  /status  /changes  /new  /quit; approvals require exactly allow or deny for one tool call.");
+        host.write("/help  /status  /changes  /usage  /new  /quit; approvals require exactly allow or deny for one tool call.");
         continue;
       }
       if (text.trim() === "/status") {
@@ -127,6 +128,14 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
         else {
           try { for (const line of await chatChanges(session, deps)) host.write(line); }
           catch { host.write("changes unavailable: could not read the session journal"); }
+        }
+        continue;
+      }
+      if (/^\/usage(?:\s|$)/u.test(text.trim())) {
+        if (text.trim() !== "/usage") host.write("usage: /usage");
+        else {
+          try { for (const line of await chatUsage(session, deps)) host.write(line); }
+          catch { host.write("usage unavailable: could not read the session journal"); }
         }
         continue;
       }
