@@ -144,7 +144,7 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
         host.write(`session: ${session.id}\nproject: ${session.cwd}\nmodel: ${session.model.providerId}/${session.model.modelId}`);
         continue;
       }
-      if (/^\/changes(?:\s|$)/u.test(text.trim())) {
+      if (/^\/changes(?:\s|=|$)/u.test(text.trim())) {
         if (text.trim() !== "/changes") host.write("usage: /changes");
         else {
           try { for (const line of await chatChanges(session, deps)) host.write(line); }
@@ -152,7 +152,7 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
         }
         continue;
       }
-      if (/^\/usage(?:\s|$)/u.test(text.trim())) {
+      if (/^\/usage(?:\s|=|$)/u.test(text.trim())) {
         if (text.trim() !== "/usage") host.write("usage: /usage");
         else {
           try { for (const line of await chatUsage(session, deps)) host.write(line); }

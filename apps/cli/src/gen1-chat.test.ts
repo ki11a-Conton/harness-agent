@@ -341,7 +341,8 @@ it("reads measured usage after reopening a real session without sending another 
   try {
     const before = await second.events.list(id!);
     const turns = await second.store.listTurns(id!);
-    const host = scriptedHost(["/help", "/usage", "/usage extra", "/new", "/usage", "/quit"]);
+    const host = scriptedHost(["/help", "/usage", "/usage extra",
+      "/usage=1", "/changes=1", "/reply=1", "/turns=1", "/reply", "/turns", "/new", "/usage", "/quit"]);
     second.chatHost = host;
     expect((await runCommand(["chat", cwd, "--resume", id!], second)).exitCode).toBe(0);
     expect(host.output.find(line => line.startsWith("/help  "))).toContain("/usage");
@@ -350,7 +351,11 @@ it("reads measured usage after reopening a real session without sending another 
     expect(host.output).toContain("input tokens (includes cache): 100 (1/1 correlated attempts measured)");
     expect(host.output).toContain("output tokens: 17 (1/1 correlated attempts measured)");
     expect(host.output).toContain("cache read tokens (input subset): 23 (1/1 correlated attempts measured)");
-    expect(host.output).toContain("usage: /usage");
+    expect(host.output.filter(line => line.startsWith("usage: /"))).toEqual([
+      "usage: /usage", "usage: /usage", "usage: /changes", "usage: /reply", "usage: /turns",
+    ]);
+    expect(host.output).toContain("reply:\nfinal answer");
+    expect(host.output).toContain("turns: 2 of 2 (newest first by start time)");
     expect(host.output).toContain("usage: no settled turn in this session");
     expect(provider.calls).toHaveLength(2);
     expect(await second.store.listTurns(id!)).toEqual(turns);
