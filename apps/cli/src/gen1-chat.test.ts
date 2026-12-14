@@ -34,6 +34,91 @@ it("rejects missing, empty and duplicate persistent data-directory options", () 
   expect(() => parseChatArguments([".", "--typo"])).toThrow(/unknown/);
 });
 
+it("accepts --continue with a project check, but not another session selector", () => {
+  expect(parseChatArguments(["--continue", "--verify", "npm test"])).toEqual({
+    cwd: process.cwd(), continue: true, verificationCommand: "npm test",
+  });
+  expect(() => parseChatArguments(["--continue", "--continue"])).toThrow(/duplicate/);
+  expect(() => parseChatArguments(["--continue", "--resume", "session_a"])).toThrow(/--continue.*--resume/);
+  expect(() => parseChatArguments(["--resume", "session_a", "--continue"])).toThrow(/--continue.*--resume/);
+  expect(() => parseChatArguments(["--continue=session_a"])).toThrow(/unknown/);
+});
+
+it("--continue opens only the most recently updated root in the requested project after restart", async () => {
+  const cwd = await root(), otherCwd = await root(), dataDir = await root();
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text("saved reply")]);
+  const first = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider });
+  let original: Session;
+  try {
+    first.chatHost = scriptedHost(["saved task", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(0);
+    original = (await first.store.listSessions())[0]!;
+    const { agentId, model } = original;
+    const newer = await first.sessionService.create({ agentId, model, cwd });
+    const child = await first.sessionService.spawnChild(original.id);
+    const foreign = await first.sessionService.create({ agentId, model, cwd: otherCwd });
+    // Session list order is creation time, not activity. Avoid clock-resolution races.
+    await first.store.updateSession({ ...original, createdAt: 1, updatedAt: 30 });
+    await first.store.updateSession({ ...newer, createdAt: 2, updatedAt: 20 });
+    await first.store.updateSession({ ...child, createdAt: 3, updatedAt: 40 });
+    await first.store.updateSession({ ...foreign, createdAt: 4, updatedAt: 50 });
+  } finally { await first.close?.(); }
+
+  const second = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider });
+  try {
+    const host = scriptedHost(["/quit"]); second.chatHost = host;
+    const messages = vi.spyOn(second.store, "listMessages");
+    const turns = vi.spyOn(second.store, "listTurns");
+    const result = await runCommand(["chat", cwd, "--continue"], second);
+    expect(result.exitCode, result.lines.join("\n")).toBe(0);
+    expect(host.output).toContain(`chat: session ${original!.id}`);
+    expect(host.output).toContain("you: saved task");
+    expect(host.output).toContain("agent: saved reply");
+    expect(new Set([...messages.mock.calls, ...turns.mock.calls].map(([id]) => id))).toEqual(new Set([original!.id]));
+    expect(provider.calls).toHaveLength(1);
+    expect(await second.store.listSessions()).toHaveLength(4);
+    expect(await second.store.listTurns(original!.id)).toHaveLength(1);
+  } finally { await second.close?.(); }
+});
+
+it("--continue includes an empty /new but never guesses across projects, ties or unusable roots", async () => {
+  const cwd = await root(), otherCwd = await root(), dataDir = await root();
+  const provider = new ScriptedModelProvider([]);
+  const deps = await createDefaultDeps({ cwd, dataDir, provider });
+  try {
+    const seed = scriptedHost(["/new", "/quit"]); deps.chatHost = seed;
+    expect((await runCommand(["chat", cwd], deps)).exitCode).toBe(0);
+    const sessions = await deps.store.listSessions();
+    const newest = sessions.find(session => seed.output.at(-1) === `chat: session ${session.id}`)!;
+    const older = sessions.find(session => session.id !== newest.id)!;
+    await deps.store.updateSession({ ...older, updatedAt: 10 });
+    await deps.store.updateSession({ ...newest, updatedAt: 20 });
+    const host = scriptedHost(["/quit"]); deps.chatHost = host;
+    expect((await runCommand(["chat", cwd, "--continue"], deps)).exitCode).toBe(0);
+    expect(host.output).toContain(`chat: session ${newest.id}`);
+
+    const rejected = scriptedHost(["must not start"]); deps.chatHost = rejected;
+    const refuse = async (directory: string, reason: RegExp) => {
+      const result = await runCommand(["chat", directory, "--continue"], deps);
+      expect(result.exitCode).toBe(1);
+      expect(result.lines.join("\n")).toMatch(reason);
+    };
+    await refuse(otherCwd, /no .*session.*--data-dir/);
+    await deps.store.updateSession({ ...newest, updatedAt: 10 });
+    await refuse(cwd, /--resume <sessionId>/);
+    await deps.store.updateSession({ ...newest, updatedAt: 20, status: "failed" });
+    await refuse(cwd, /not active/);
+    await deps.store.updateSession({ ...newest, updatedAt: 20 });
+    vi.spyOn(deps.store, "getSession").mockResolvedValueOnce(older);
+    await refuse(cwd, /metadata changed/);
+    await deps.store.updateSession({ ...newest, updatedAt: Number.NaN });
+    await refuse(cwd, /timestamp/);
+    expect(rejected.output).toEqual([]);
+    expect(await deps.store.listSessions()).toHaveLength(2);
+    expect(provider.calls).toHaveLength(0);
+  } finally { await deps.close?.(); }
+});
+
 it("runs two chat turns on one actual runtime session and resumes that same id after restart", async () => {
   const cwd = await root(); const dataDir = await root();
   const initialScript = new ScriptedModelProvider([ScriptedModelProvider.text("first reply"), ScriptedModelProvider.text("second reply")]);
@@ -146,6 +231,14 @@ it("refuses another project and incompatible prompt policy instead of silently f
     legacy.chatHost = scriptedHost(["/quit"]);
     expect((await runCommand(["chat", cwd, "--resume", id!], legacy)).exitCode).toBe(1);
     expect(await legacy.store.listSessions()).toHaveLength(1);
+    // A compatible but older session must not replace the newest one.
+    expect((await runCommand(["chat", cwd], legacy)).exitCode).toBe(0);
+    const compatible = (await legacy.store.listSessions()).find(session => session.id !== id!)!;
+    await legacy.store.updateSession({ ...compatible, updatedAt: 1 });
+    const result = await runCommand(["chat", cwd, "--continue"], legacy);
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join("\n")).toMatch(/config drifted/);
+    expect(await legacy.store.listSessions()).toHaveLength(2);
   } finally { await legacy.close?.(); }
 });
 

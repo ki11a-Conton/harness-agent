@@ -1,21 +1,25 @@
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { Session } from "@ar/contracts";
 import type { AgentSummary } from "@ar/gateway";
 import { runSessionTurn, type CommandDeps, type CommandResult } from "./commands.js";
 import { chatResumeLines } from "./chat-resume.js";
 import { chatChanges } from "./chat-changes.js";
 
-export interface ChatArguments { cwd: string; resume?: string; verificationCommand?: string }
+export interface ChatArguments { cwd: string; resume?: string; continue?: boolean; verificationCommand?: string }
 
 /** Strict flags keep a typo from changing the workspace or silently starting
  * a fresh conversation instead of resuming the requested one. */
 export function parseChatArguments(args: string[], defaultCwd = process.cwd()): ChatArguments {
   let cwd: string | undefined;
   let resume: string | undefined;
+  let continueLatest = false;
   let verificationCommand: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const value = args[i]!;
-    if (value === "--resume" || value === "--verify") {
+    if (value === "--continue") {
+      if (continueLatest) throw new Error("duplicate --continue");
+      continueLatest = true;
+    } else if (value === "--resume" || value === "--verify") {
       const next = args[++i];
       if (next === undefined || !next.trim() || next.startsWith("--")) throw new Error(`${value} requires a value`);
       if (value === "--resume") {
@@ -32,8 +36,30 @@ export function parseChatArguments(args: string[], defaultCwd = process.cwd()): 
       cwd = value;
     }
   }
-  return { cwd: resolve(cwd ?? defaultCwd), ...(resume !== undefined ? { resume } : {}),
+  if (continueLatest && resume !== undefined) throw new Error("--continue and --resume cannot be used together");
+  return { cwd: resolve(cwd ?? defaultCwd), ...(resume !== undefined ? { resume } : {}), ...(continueLatest ? { continue: true } : {}),
     ...(verificationCommand !== undefined ? { verificationCommand } : {}) };
+}
+
+/** The store lists by creation time. Rank durable metadata only; children can
+ * be delegated workers, and a relative saved cwd cannot identify a project
+ * across invocations. Never search backwards for a compatible session. */
+function latestProjectSession(sessions: Session[], cwd: string): Session {
+  let latest: Session | undefined;
+  let tied = false;
+  for (const candidate of sessions) {
+    if (candidate.parentId !== undefined || !isAbsolute(candidate.cwd) || resolve(candidate.cwd) !== cwd) continue;
+    if (!Number.isFinite(candidate.updatedAt)) throw new Error("invalid session timestamp; choose --resume <sessionId>");
+    if (!latest || candidate.updatedAt > latest.updatedAt) {
+      latest = candidate;
+      tied = false;
+    } else if (candidate.updatedAt === latest.updatedAt) tied = true;
+  }
+  if (!latest) throw new Error("no saved top-level session for this project; check the project directory and --data-dir, or omit --continue to start a new chat");
+  if (tied) throw new Error("multiple sessions share the latest update; list IDs with agent sessions --data-dir <chat-data-dir> and choose --resume <sessionId>");
+  if (typeof latest.id !== "string" || !latest.id) throw new Error("invalid latest session ID");
+  if (latest.status !== "active") throw new Error("the latest session is not active; choose --resume <sessionId> or start a new chat");
+  return latest;
 }
 
 export async function chatCommand(args: string[], deps: CommandDeps): Promise<CommandResult> {
@@ -44,12 +70,18 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
     const agents = await deps.rpc.request("agent.list") as AgentSummary[];
     if (agents.length === 0) throw new Error("no agents registered");
     const create = async () => deps.rpc.request("session.create", { agentId: agents[0]!.id, cwd: options.cwd }) as Promise<Session>;
+    const latest = options.continue ? latestProjectSession(await deps.store.listSessions(), options.cwd) : undefined;
+    const resumeId = latest ? latest.id : options.resume;
     let session: Session;
-    if (options.resume !== undefined) {
+    if (resumeId !== undefined) {
       // Check the project before loading the actor. Resume then performs the
       // existing frozen-config check; it must never fork or silently replace it.
-      const previous = await deps.store.getSession(options.resume as Session["id"]);
-      if (previous === undefined) throw new Error(`unknown session: ${options.resume}`);
+      const previous = await deps.store.getSession(resumeId as Session["id"]);
+      if (previous === undefined) throw new Error(`unknown session: ${resumeId}`);
+      if (latest && (previous.id !== latest.id || previous.cwd !== latest.cwd || previous.parentId !== undefined ||
+          previous.updatedAt !== latest.updatedAt || previous.status !== latest.status)) {
+        throw new Error("latest session metadata changed; choose --resume <sessionId>");
+      }
       if (resolve(previous.cwd) !== options.cwd) throw new Error(`session belongs to project ${JSON.stringify(previous.cwd)}; select that directory to resume`);
       session = await deps.rpc.request("session.resume", { sessionId: previous.id }) as Session;
       const history = await deps.store.listMessages(session.id);
@@ -63,7 +95,7 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
     host.write(`data: ${deps.doctor.dataDir ?? "in-memory (configure a persistent data directory to resume after exit)"}`);
     host.write("/help for commands; /quit exits. Ctrl-C cancels the current turn; the session is kept.");
     let exitCode = 0;
-    if (options.resume !== undefined) {
+    if (resumeId !== undefined) {
       const waiting = (await deps.store.listTurns(session.id)).filter(turn => turn.status === "waiting_for_user");
       if (waiting.length > 1) throw new Error("multiple parked questions require recovery before starting another task");
       if (waiting[0]) {
