@@ -21,7 +21,7 @@ interface ParsedTags { tags: SyntaxTag[]; complete: boolean; bytes: number }
 const cache = new Map<string, ParsedTags>();
 let cachedBytes = 0;
 const declaration = /^(?:function_declaration|generator_function_declaration|method_definition|method_declaration|class_declaration|class_definition|interface_declaration|type_alias_declaration|enum_declaration|variable_declarator|function_definition|assignment|function_item|struct_item|enum_item|trait_item|type_item|const_item|static_item|mod_item|type_spec|var_spec|const_spec)$/;
-const identifier = /^(?:identifier|type_identifier|field_identifier|property_identifier|shorthand_property_identifier(?:_pattern)?)$/;
+const identifier = /^(?:identifier|type_identifier|field_identifier|(?:private_)?property_identifier|shorthand_property_identifier(?:_pattern)?)$/;
 
 /** Keep the location in original UTF-16 columns and the token in the displayed
  * window. Copy the excerpt so a cached tag cannot pin the whole source. */
@@ -56,6 +56,11 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
         // Some grammars assign the same field to multiple names (Go var/const).
         const field = node.type === "assignment" ? "left" : "name";
         for (const name of node.childrenForFieldName(field)) if (name) bindings.set(name.id, node.type);
+      } else if (node.type === "field_definition" || node.type === "public_field_definition") {
+        // JS and TS give class fields different AST shapes. A computed key
+        // [source] is a use, not a declaration of the identifier inside it.
+        const key = node.childForFieldName(node.type === "field_definition" ? "property" : "name");
+        if (key?.type === "property_identifier" || key?.type === "private_property_identifier") bindings.set(key.id, node.type);
       } else if (binding) {
         // Follow only binding positions during the existing bounded walk.
         // Object keys, defaults and member/subscript receivers are references.

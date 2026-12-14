@@ -62,14 +62,18 @@ function candidates(file: string, source: string): string[] {
 
 const hasToken = (node: Node, token: string) => node.children.some(child => child?.type === token);
 
-function namedEdge(specifier: Node, local: Node): Import | undefined {
+function namedEdge(specifier: Node, occurrence: Node): Import | "remote" | undefined {
   const statement = specifier.type === "import_specifier" ? specifier.parent?.parent?.parent : specifier.parent?.parent;
   const name = specifier.childForFieldName("name");
   if (statement?.parent?.type !== "program" || name?.type !== "identifier" ||
-      (specifier.childForFieldName("alias") ?? name).id !== local.id ||
       hasToken(specifier, "type") || hasToken(statement, "type") || hasToken(statement, "import_attribute")) return;
   const source = statement.childForFieldName("source");
-  if (source?.type === "string") return { source: source.text.slice(1, -1), name: name.text };
+  if (source?.type !== "string") return;
+  const alias = specifier.childForFieldName("alias");
+  // In { solve as alternate } from './other', only alternate is introduced
+  // here. The remote spelling solve is not another binding or export.
+  if (alias?.type === "identifier" && name.id === occurrence.id) return "remote";
+  if ((alias ?? name).id === occurrence.id) return { source: source.text.slice(1, -1), name: name.text };
 }
 
 function directExport(node: Node, parent: Node): Location | undefined {
@@ -112,6 +116,7 @@ function inspect(root: Node, symbol: string, deadline: number, site?: LocalJsDef
     const edge = parent.type === (site ? "import_specifier" : "export_specifier")
       ? namedEdge(parent, node)
       : site ? undefined : directExport(node, parent);
+    if (edge === "remote") continue;
     if (!edge) return "unresolved";
     step = step ? "ambiguous" : edge;
   }

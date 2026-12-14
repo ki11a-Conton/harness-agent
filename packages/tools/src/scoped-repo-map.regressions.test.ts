@@ -138,6 +138,17 @@ it.each([
   expect(Buffer.byteLength(JSON.stringify(map))).toBeLessThanOrEqual(6400);
 });
 
+it("keeps private member definitions local to their class instead of linking unrelated files", async () => {
+  const root = await fixture({
+    "alpha.ts": "class Alpha { #state = 1; get() { return this.#state; } }",
+    "beta.js": "class Beta { #state = 2; read() { return this.#state; } }",
+  });
+  const map = await buildRelevantCodeMap({ root, query: "#state" });
+  expect(map.files).toHaveLength(2);
+  for (const file of map.files) expect(file.symbols.map(symbol => symbol.name)).toContain("#state");
+  expect(map.edges).toEqual([]);
+});
+
 it("prices truncation metadata before admitting the last symbol at a byte boundary", async () => {
   const root = await fixture({ "src/target.ts": "export function firstTarget() { return 1; }\nexport function secondTarget() { return 2; }\n" });
   const query = "target" + " ".repeat(300);

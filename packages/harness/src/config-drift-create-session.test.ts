@@ -2,7 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { SessionId } from "@ar/contracts";
 import { ScriptedModelProvider } from "@ar/model";
+import { migrateJsonlToSqlite, SqliteRuntimeStore } from "@ar/store";
 import { createHarness } from "./create-harness.js";
 import type { HarnessConfig } from "./config.js";
 
@@ -95,6 +97,43 @@ describe("PKG-001: the config-drift baseline is frozen at session creation", () 
       await expect(same.sessions.load(session.id)).resolves.toBeDefined();
     } finally {
       await same.close();
+    }
+  });
+
+  it("preserves the real JSONL snapshot and original fingerprint across migration and SQLite reopen", async () => {
+    const dir = await dataDir();
+    const created = await createHarness(config(dir, 50));
+    let id: SessionId;
+    let snapshot: Record<string, unknown> | undefined;
+    try {
+      const agent = created.agents[0]!;
+      const session = await created.sessionService.create({ agentId: agent.id, model: agent.model, cwd: created.config.cwd });
+      id = session.id;
+      snapshot = await created.store.loadStateSnapshot(id);
+    } finally {
+      await created.close();
+    }
+
+    const source = { sessionDataDir: dir, eventDataDir: dir };
+    const target = new SqliteRuntimeStore({ dataDir: dir });
+    try {
+      expect(await migrateJsonlToSqlite({ source, target, dryRun: true })).toMatchObject({ states: 1, allSourcesClean: true });
+      expect(await target.loadStateSnapshot(id)).toBeUndefined();
+      expect(await migrateJsonlToSqlite({ source, target })).toMatchObject({ states: 1, allSourcesClean: true });
+    } finally {
+      target.close();
+    }
+
+    const reopened = await createHarness({ ...config(dir, 50), dataStore: "sqlite" });
+    try {
+      const drift = await reopened.checkSessionConfigDrift(id);
+      expect(drift.fingerprint.prev).toBe(created.resolvedConfig.fingerprint);
+      expect(drift.severity).toBe("restart_required");
+      // A backend switch is process-static, not a new session without a baseline.
+      await expect(reopened.sessions.load(id)).rejects.toThrow(/config drifted: .*dataStore/);
+      expect(await reopened.store.loadStateSnapshot(id)).toEqual(snapshot);
+    } finally {
+      await reopened.close();
     }
   });
 });
