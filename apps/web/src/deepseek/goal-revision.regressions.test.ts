@@ -112,6 +112,86 @@ it('pausing a newly named goal prompt still denies a write before its controlled
   } finally { gate.release(); }
 }, 120000);
 
+async function holdRead(f: Fixture) {
+  const entered = barrier(), release = barrier();
+  const owner = await f.composition.owners.ownerOf(f.sessionId), execute = owner.orchestrator.executeBound.bind(owner.orchestrator);
+  owner.orchestrator.executeBound = async (request, context) => {
+    if (request.binding.definition.name === 'read_file') { entered.release(); await release.promise; }
+    return execute(request, context);
+  };
+  return { entered, release };
+}
+
+it.each(['draft', 'review'])('defers a reserved goal round when plan mode reaches %s before admission', async phase => {
+  const manual = 'Manual plan: read the proof first.';
+  const f = await fixture([...(phase === 'review' ? [ScriptedModelProvider.text(manual)] : []),
+    ScriptedModelProvider.text('Automatic response, not a plan.')]);
+  const reserved = barrier(), proceed = barrier(), settled = barrier();
+  const sessions = f.composition.sessions, call = sessions.call.bind(sessions);
+  // Hold only the first driver submission between reservation and admission.
+  // Both the user and driver still call the real serialized session endpoint.
+  let waiting = true;
+  sessions.call = async (endpoint, args, abort) => {
+    if (endpoint !== 'session/prompt' || !waiting) return call(endpoint, args, abort);
+    waiting = false; reserved.release(); await proceed.promise;
+    try { return await call(endpoint, args, abort); }
+    finally { settled.release(); }
+  };
+  try {
+    const ref = await createGoal(f, 1), requestId = `goal-${ref.id}-round-1`;
+    await reserved.promise;
+    await command(f, '/plan on');
+    if (phase === 'review') {
+      await sessions.call('session/prompt', { request: { sessionId: f.sessionId, requestId: 'manual-plan', mode: 'queue',
+        content: [{ type: 'text', text: 'Make a plan for reading this file.' }] } }, signal());
+      await expect.poll(async () => (await f.composition.controls.read(f.sessionId)).plan.content, { timeout: 15000 }).toBe(manual);
+    }
+    const before = await f.composition.controls.read(f.sessionId);
+    const rendered = await snapshot(f);
+    expect(before.plan.status).toBe(phase);
+    expect(before.goal).toMatchObject({ phase: 'active', revision: ref.revision, roundsStarted: 1, pending: { requestId } });
+    expect(rendered.values.harnessGoal).toMatchObject({ revision: ref.revision, roundsStarted: 1 });
+    proceed.release(); await settled.promise;
+    expect((await sessions.metadata.read(f.sessionId)).requests[requestId]).toBeUndefined();
+    expect(await f.composition.harness.inbox.listAll(f.sessionId)).toHaveLength(phase === 'review' ? 1 : 0);
+    expect(f.provider.calls).toHaveLength(phase === 'review' ? 1 : 0);
+
+    // Even the final reserved round survives restart without another claim.
+    await f.composition.close(); await f.base.close();
+    const next = await open(f.config, f.dataDir);
+    expect(await next.composition.controls.read(f.sessionId)).toEqual(before);
+    await command({ ...f, ...next }, '/plan off');
+    await expect.poll(async () => (await next.composition.controls.read(f.sessionId)).goal?.phase, { timeout: 15000 }).toBe('blocked');
+    const receipt = (await next.composition.sessions.metadata.read(f.sessionId)).requests[requestId];
+    const inbox = await next.composition.harness.inbox.listAll(f.sessionId);
+    expect(inbox.at(-1)).toMatchObject({ id: receipt!.promptId, status: 'consumed' });
+    expect(inbox).toHaveLength(phase === 'review' ? 2 : 1);
+    expect(f.provider.calls).toHaveLength(inbox.length);
+    const final = await snapshot({ ...f, ...next });
+    expect(final.asOfSeq).toBeGreaterThan(rendered.asOfSeq);
+    expect(final.values.harnessGoal).toMatchObject({ revision: ref.revision + 1, roundsStarted: 1, blockedReason: { code: 'round-limit' } });
+  } finally { proceed.release(); }
+}, 120000);
+
+it('does not publish a previously admitted goal answer as a newly requested plan', async () => {
+  const f = await fixture(readThenStop()), { entered, release } = await holdRead(f);
+  try {
+    await createGoal(f, 1);
+    await entered.promise;
+    await command(f, '/plan on');
+    const plan = (await f.composition.controls.read(f.sessionId)).plan;
+    expect(plan.status).toBe('draft');
+    release.release();
+    await expect.poll(async () => (await f.composition.harness.inbox.listAll(f.sessionId)).map(row => row.status), { timeout: 15000 }).toEqual(['consumed']);
+    // Join the serial plan projection queued by the actual terminal event.
+    await f.composition.owners.withSessionLock(f.sessionId, async () => {
+      expect((await f.composition.controls.read(f.sessionId)).plan).toEqual(plan);
+    });
+    expect(f.provider.calls).toHaveLength(2);
+    expect((await f.composition.harness.store.listMessages(f.sessionId)).at(-1)?.content).toContain('Read the actual proof');
+  } finally { release.release(); }
+}, 120000);
+
 it('a human edit still invalidates the old pause ref and cannot be overwritten by stale controls', async () => {
   const f = await fixture(readThenStop()); await command(f, '/plan on');
   const rendered = await createGoal(f);
@@ -129,7 +209,14 @@ it('a consumed legacy numeric claim survives reopen without colliding with the n
   await mutateLegacy(f, row => {
     const goal = row.controls!.goal!; goal.roundsStarted = 1; goal.revision = 2; goal.pending = { requestId: legacyId, text };
   });
-  await f.composition.sessions.call('session/prompt', { request: { sessionId: f.sessionId, requestId: legacyId, mode: 'queue', content: [{ type: 'text', text }] } }, signal());
+  // Let the driver admit the numeric claim outside plan mode. Freeze future
+  // dispatches during its actual read so round two cannot race the restart.
+  const held = await holdRead(f);
+  try {
+    await command(f, '/plan off');
+    await held.entered.promise;
+    await command(f, '/plan on');
+  } finally { held.release.release(); }
   await expect.poll(async () => (await f.composition.harness.inbox.listAll(f.sessionId)).map(row => row.status), { timeout: 15000 }).toEqual(['consumed']);
   const first = (await f.composition.harness.inbox.listAll(f.sessionId))[0]!;
   expect(first.promotedTurnId).toBeDefined(); expect(f.provider.calls).toHaveLength(2);
