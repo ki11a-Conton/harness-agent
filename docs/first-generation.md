@@ -39,6 +39,8 @@ node /path/to/harness-agent-1.9.0/agent.mjs chat /path/to/project --resume sessi
 
 `/changes` 回看当前会话最近一个已结算回合的本地回执，重启后也可用。它只列出日志中成功的 `write_file` / `edit_file` 以及已记录的验证结论，不扫描文件、不运行工具、不请求模型。这不是 Git diff，不包含 shell、其他进程或个人另外做的改动。交互上参考 [Aider 的 /diff](https://aider.chat/docs/usage/commands.html) 和 [OpenCode 的本轮审阅范围](https://opencode.ai/docs/cli/config)。
 
+`/usage` 查看当前会话最近一个已结算回合的实际模型用量，重启后也可用。参考 [OpenCode 的用量统计](https://opencode.ai/docs/cli/commands/#stats)，但这里仅汇总本地日志中同一回合的实测输入、输出与缓存计数，不是 [Aider 的当前上下文统计](https://aider.chat/docs/usage/commands.html)，也不查账单或账号额度。缓存读写是输入的子集，不再加一次；每个数字带有实际记录的次数，缺失不等于零。命令本身不请求模型、不重跑任务。
+
 查看 chat 默认目录中的已保存会话时，为通用 `sessions` 命令指定相同目录：
 
 ```sh

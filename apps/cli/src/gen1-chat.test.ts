@@ -149,6 +149,47 @@ it("refuses another project and incompatible prompt policy instead of silently f
   } finally { await legacy.close?.(); }
 });
 
+it("reads measured usage after reopening a real session without sending another prompt", async () => {
+  const cwd = await root(), dataDir = await root();
+  const provider = new ScriptedModelProvider([
+    ScriptedModelProvider.text("earlier turn"),
+    [
+      { type: "started", timestamp: 0 },
+      { type: "text_delta", text: "final answer", timestamp: 0 },
+      { type: "usage", usage: { inputTokens: 70 }, timestamp: 0 },
+      { type: "completed", result: { finishReason: "stop", text: "final answer",
+        usage: { inputTokens: 100, outputTokens: 17, cacheReadTokens: 23 } }, timestamp: 0 },
+    ],
+  ]);
+  const first = await createDefaultDeps({ cwd, dataDir, provider });
+  let id: Session["id"];
+  try {
+    first.chatHost = scriptedHost(["first task", "second task", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(0);
+    id = (await first.store.listSessions())[0]!.id;
+    expect(provider.calls).toHaveLength(2);
+  } finally { await first.close?.(); }
+  const second = await createDefaultDeps({ cwd, dataDir, provider });
+  try {
+    const before = await second.events.list(id!);
+    const turns = await second.store.listTurns(id!);
+    const host = scriptedHost(["/help", "/usage", "/usage extra", "/new", "/usage", "/quit"]);
+    second.chatHost = host;
+    expect((await runCommand(["chat", cwd, "--resume", id!], second)).exitCode).toBe(0);
+    expect(host.output.find(line => line.startsWith("/help  "))).toContain("/usage");
+    expect(host.output).toContain(`usage: ${turns[1]!.id} (completed)`);
+    expect(host.output).toContain("journal model attempts: 1");
+    expect(host.output).toContain("input tokens (includes cache): 100 (1/1 correlated attempts measured)");
+    expect(host.output).toContain("output tokens: 17 (1/1 correlated attempts measured)");
+    expect(host.output).toContain("cache read tokens (input subset): 23 (1/1 correlated attempts measured)");
+    expect(host.output).toContain("usage: /usage");
+    expect(host.output).toContain("usage: no settled turn in this session");
+    expect(provider.calls).toHaveLength(2);
+    expect(await second.store.listTurns(id!)).toEqual(turns);
+    expect(await second.events.list(id!)).toEqual(before);
+  } finally { await second.close?.(); }
+});
+
 it("routes message and approval input through one queue; EOF denies and the next turn gets a fresh signal", async () => {
   const input = new PassThrough(); const output = new PassThrough(); const error = new PassThrough();
   const host = createTerminalChatHost({ input, output, error });
