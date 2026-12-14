@@ -291,6 +291,62 @@ it("shows a prior turn's writes after restart without admitting a prompt or touc
   } finally { await second.close?.(); }
 });
 
+it.each(["--resume", "--continue"])("freezes an empty chat before its first %s", async selector => {
+  const cwd = await root(), dataDir = await root();
+  const provider = new ScriptedModelProvider([]);
+  const config = { cwd, dataDir, provider, agentPrompt: "coding-v1" as const };
+  const first = await createDefaultDeps(config);
+  let id: Session["id"];
+  try {
+    first.chatHost = scriptedHost(["/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(0);
+    const sessions = await first.store.listSessions();
+    expect(sessions).toHaveLength(1);
+    id = sessions[0]!.id;
+  } finally { await first.close?.(); }
+
+  const changed = await createDefaultDeps({ ...config, agentPrompt: "coding-v2" });
+  try {
+    const host = scriptedHost(["/quit"]); changed.chatHost = host;
+    const args = selector === "--resume" ? [selector, id] : [selector];
+    const result = await runCommand(["chat", cwd, ...args], changed);
+    expect(result.exitCode, result.lines.join("\n")).toBe(1);
+    expect(result.lines.join("\n")).toMatch(/config drifted: .*agentPromptPolicy/);
+    expect(host.output).toEqual([]);
+    expect((await changed.store.loadStateSnapshot(id))?.["p27.configFingerprint"]).toBe(first.resolvedConfig!.fingerprint);
+  } finally { await changed.close?.(); }
+
+  const original = await createDefaultDeps(config);
+  try {
+    const host = scriptedHost(["/quit"]); original.chatHost = host;
+    expect((await runCommand(["chat", cwd, "--resume", id], original)).exitCode).toBe(0);
+    expect(host.output).toContain(`chat: session ${id}`);
+    expect(await original.store.listSessions()).toHaveLength(1);
+    expect(await original.store.listTurns(id)).toEqual([]);
+    expect(provider.calls).toHaveLength(0);
+  } finally { await original.close?.(); }
+});
+
+it("does not publish or retry an empty chat when the initial config snapshot fails", async () => {
+  const cwd = await root(), dataDir = await root();
+  const provider = new ScriptedModelProvider([]);
+  const deps = await createDefaultDeps({ cwd, dataDir, provider, agentPrompt: "coding-v1" });
+  try {
+    const save = deps.store.saveStateSnapshot.bind(deps.store);
+    deps.store.saveStateSnapshot = async (id, snapshot) => {
+      if (snapshot["p27.configFingerprint"] !== undefined) throw new Error("baseline write failed");
+      await save(id, snapshot);
+    };
+    const host = scriptedHost(["/quit"]); deps.chatHost = host;
+    const result = await runCommand(["chat", cwd], deps);
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join("\n")).toContain("baseline write failed");
+    expect(host.output).toEqual([]);
+    expect(await deps.store.listSessions()).toEqual([expect.objectContaining({ status: "failed" })]);
+    expect(provider.calls).toHaveLength(0);
+  } finally { await deps.close?.(); }
+});
+
 it("refuses another project and incompatible prompt policy instead of silently forking", async () => {
   const cwd = await root(); const otherCwd = await root(); const dataDir = await root();
   const deps = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider: new ScriptedModelProvider([ScriptedModelProvider.text("initial reply")]) });

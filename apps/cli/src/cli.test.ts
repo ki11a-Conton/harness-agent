@@ -645,15 +645,31 @@ describe("default host wiring (createDefaultDeps)", () => {
         agentId: agents[0]!.id,
         cwd: "C:\\work",
       })) as Session;
-      const deps2 = await createDefaultDeps({
+      await deps1.close?.();
+
+      // Scripted provider content is part of its frozen identity, even if
+      // the session was closed before the first turn.
+      const changed = await createDefaultDeps({
         dataDir,
         provider: new ScriptedModelProvider([ScriptedModelProvider.text("second")]),
       });
-      const resume = await runCommand(["resume", session.id], deps2);
-      expect(resume.exitCode).toBe(0);
-      expect(resume.lines.join("\n")).toContain(`session: ${session.id}`);
-      const sessions = await runCommand(["sessions"], deps2);
-      expect(sessions.lines.join("\n")).toContain(session.id);
+      try {
+        const refused = await runCommand(["resume", session.id], changed);
+        expect(refused.exitCode).toBe(1);
+        expect(refused.lines.join("\n")).toContain("modelProvider.configIdentity.scripts");
+      } finally { await changed.close?.(); }
+
+      const deps2 = await createDefaultDeps({
+        dataDir,
+        provider: new ScriptedModelProvider([ScriptedModelProvider.text("first")]),
+      });
+      try {
+        const resume = await runCommand(["resume", session.id], deps2);
+        expect(resume.exitCode).toBe(0);
+        expect(resume.lines.join("\n")).toContain(`session: ${session.id}`);
+        const sessions = await runCommand(["sessions"], deps2);
+        expect(sessions.lines.join("\n")).toContain(session.id);
+      } finally { await deps2.close?.(); }
     } finally {
       await rm(dataDir, { recursive: true, force: true });
     }

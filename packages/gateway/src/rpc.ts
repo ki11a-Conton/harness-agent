@@ -149,7 +149,14 @@ export function createRuntimeRpc(
       if (agent === undefined) {
         throw new AgentError(errorInfo("INTERNAL_ERROR", `unknown agent: ${agentIdValue}`));
       }
-      return runtime.createSession({ agent, cwd: requireParam("cwd", cwd) });
+      const directory = requireParam("cwd", cwd);
+      // Harness commits the frozen config before publishing an active session.
+      // An empty chat may close before its first load. Never retry a failed
+      // host commit via the bare runtime path.
+      if (deps.sessionService.hasHostCreator) {
+        return deps.sessionService.create({ agentId: agent.id, model: agent.model, cwd: directory });
+      }
+      return runtime.createSession({ agent, cwd: directory });
     })
     .register("session.send", async (params) => {
       const { sessionId, text } = params as { sessionId: SessionId; text: string };
