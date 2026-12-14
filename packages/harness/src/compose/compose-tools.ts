@@ -15,6 +15,7 @@ import {
 } from "@ar/tools";
 import { Delegator, ParallelDelegator } from "@ar/agents";
 import { READONLY_TOOL_NAMES } from "../tool-names.js";
+import { withVerificationFeedback } from "../verification-feedback.js";
 import { workerAgentDefinition } from "../worker-agent.js";
 import { createDelegationTools } from "../delegation-tools.js";
 import { DefaultChildWorkspaceManager } from "../workspace-manager.js";
@@ -55,7 +56,7 @@ export function composeTools(
     availableTools: () => registry.names(),
     workspaceRoot: () => cwd,
     harnessProfile: () => config.profile,
-  });
+  }).map(tool => config.dataDir === undefined ? tool : withVerificationFeedback(tool, config.task?.verification));
   for (const tool of productionTools) registry.register(tool);
 
   // P3-1/P3-7: model-callable delegation tools are registered BEFORE the
