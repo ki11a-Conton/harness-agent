@@ -170,19 +170,51 @@ describe("R1: incomplete native-provider output never reaches tools or successfu
   });
 
   it.each(["", toolIntent, sse({ choices: [{ delta: { tool_calls: [{ index: 0, id: "broken", function: { name: "write_file", arguments: '{"path":"x' } }] } }] })])("ends a length-capped turn without executing any truncated intent or passing verification (%s)", async intent => {
-    const env = setup([...(intent === toolIntent ? [] : [sse({ choices: [{ delta: { content: "partial answer" } }] })]), intent, terminal("length")]);
+    const privateDelta = sse({ choices: [{ delta: { reasoning_content: "PRIVATE-REASONING" } }] });
+    const env = setup([privateDelta, ...(intent === toolIntent ? [] : [sse({ choices: [{ delta: { content: "partial answer" } }] })]), intent, terminal("length")]);
     const session = await env.runtime.createSession({ agent: env.agent, cwd: "/offline" });
     const turn = await env.runtime.startTurn(session.id, "first task");
     const outcome = await env.runtime.runTurn(session.id, turn.id, new AbortController().signal);
     expect(outcome.status).toBe("completed"); expect(outcome.error).toBeUndefined();
     expect(outcome.grade).toBe("unverified_complete"); expect(outcome.terminationReason).toBe("context_limit");
     expect(env.verify).not.toHaveBeenCalled(); expect(env.orchestrator.calls).toHaveLength(0);
-    expect(env.store.messages.some(message => message.role === "assistant" && message.content === "partial answer")).toBe(true);
+    const completed = (await env.events.list(session.id)).filter(event => event.type === "model.completed");
+    expect(completed.map(event => event.payload)).toMatchObject([{ finishReason: "length", final: false, toolCalls: 0 }]);
+    const replies = env.store.messages.filter(message => message.role === "assistant" || message.role === "tool");
+    expect(replies).toMatchObject([{ role: "assistant", content: "partial answer",
+      incomplete: { reason: "output_limit", callId: completed[0]!.payload.callId } }]);
+    expect(replies[0]!.reasoningContent).toBeUndefined();
+    expect(replies[0]!.toolCalls).toBeUndefined();
     expect(() => assertToolProtocol(env.store.messages)).not.toThrow();
     env.fetch.mockResolvedValue(new Response(stop));
     const next = await env.runtime.startTurn(session.id, "continue");
     expect((await env.runtime.runTurn(session.id, next.id, new AbortController().signal)).status).toBe("completed");
     expect(env.fetch).toHaveBeenCalledTimes(2);
+    const wire = JSON.parse(String(env.fetch.mock.calls[1]![1].body)).messages as SerializedChatMessage[];
+    expect(findSerializedWireIssues(wire)).toEqual([]);
+    expect(wire.filter(message => message.role === "assistant" || message.role === "tool"))
+      .toEqual([{ role: "assistant", content: expect.stringMatching(/^partial answer\n\n\[Historical DATA: incomplete assistant response.*output limit/) }]);
+    expect(replies[0]!.content).toBe("partial answer");
+    expect(env.store.messages.at(-1)!.incomplete).toBeUndefined();
+  });
+
+  it("meters an output cap without visible text but creates no synthetic answer", async () => {
+    const env = setup([sse({ choices: [{ delta: { reasoning_content: "PRIVATE", tool_calls: [
+      { index: 0, id: "unfinished", function: { name: "read_file", arguments: '{"path":"unfinished.txt' } },
+    ] }, finish_reason: "length" }], usage: { prompt_tokens: 13, completion_tokens: 8 } })]);
+    const session = await env.runtime.createSession({ agent: env.agent, cwd: "/offline" });
+    const turn = await env.runtime.startTurn(session.id, "task");
+    expect(await env.runtime.runTurn(session.id, turn.id, new AbortController().signal))
+      .toMatchObject({ status: "completed", terminationReason: "context_limit", grade: "unverified_complete" });
+    expect(env.store.messages.map(message => message.role)).toEqual(["user"]);
+    const journal = await env.events.list(session.id);
+    expect(journal.filter(event => event.type === "model.completed").map(event => event.payload)).toMatchObject([
+      { finishReason: "length", accountingOnly: true, outputChars: 0, usage: { inputTokens: 13, outputTokens: 8 } },
+    ]);
+    expect(JSON.stringify(journal)).not.toMatch(/PRIVATE|unfinished\.txt/);
+    expect(env.fetch).toHaveBeenCalledTimes(1);
+    expect(env.orchestrator.calls).toHaveLength(0);
+    expect(env.verify).not.toHaveBeenCalled();
   });
 
   it("does not replay rejected intents when resuming the pre-model checkpoint", async () => {

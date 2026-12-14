@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
-import { newAgentId, newEventId, newMessageId, newSessionId, newToolCallId, newTurnId } from "@ar/contracts";
+import { newAgentId, newEventId, newMessageId, newModelCallId, newSessionId, newToolCallId, newTurnId } from "@ar/contracts";
 import type { AgentEvent, EventType, Message, Session } from "@ar/contracts";
 import { pageSessionHistory, projectSessionHistory } from "./projections.js";
 import type { PageProjection, SessionAssistantStreamBaseline, SessionAssistantStreamFrame, SessionFollowFrame, SessionHistoryRecord, SessionWireEvent } from "./projections.js";
@@ -100,6 +100,37 @@ describe("official DeepSeek Harness history projection", () => {
     const end = f.project().records.find(record => record.event.type === "turn/end")!;
     expect(JSON.stringify(end)).toContain("max-tokens"); officialClient().assertEvent(end.event);
   });
+  it.each([true, false])("settles an output cap as max-tokens with visible text=%s", visible => {
+    const f = fixture(); f.message("user", "work"); f.event("turn.started", { text: "work" });
+    const callId = newModelCallId();
+    f.event("model.started", { callId });
+    const start = f.project();
+    const usage = { inputTokens: 12, outputTokens: 5, source: "measured" };
+    const capped = f.event("model.completed", { callId, finishReason: "length", final: false, toolCalls: 0, usage,
+      ...(visible ? { text: "prefix" } : { accountingOnly: true, outputChars: 0 }) });
+    if (visible) {
+      expect(f.project().sourceCursor).toBe(start.sourceCursor);
+      f.message("assistant", "prefix", { incomplete: { reason: "output_limit", callId } });
+    }
+    f.event("turn.completed", { terminationReason: "context_limit", grade: "unverified_complete" });
+    const history = f.project();
+    expect(history.sourceCursor).toBe(f.events.at(-1)!.sequence);
+    expect(history.assistantStream.activeAttempt).toBeUndefined();
+    const settled = history.records.filter(record => record.event.type === "assistant/message" || record.event.type === "assistant/attempt");
+    expect(settled).toHaveLength(1);
+    const event = settled[0]!.event;
+    expect(history.sourceSequenceBySeq[event.seq]).toBe(capped.sequence);
+    expect(event.type).toBe(visible ? "assistant/message" : "assistant/attempt");
+    if (visible) expect(recordData(event).interrupted).toBe(true);
+    expect(recordData(event).stream).toEqual(expect.arrayContaining([
+      expect.objectContaining({ chunk: expect.objectContaining({ type: "usage" }) }),
+      expect.objectContaining({ chunk: { type: "finish", reason: { kind: "max-tokens" } } }),
+    ]));
+    expect(history.records.at(-1)!.event.data).toMatchObject({ reason: { kind: "max-tokens" } });
+    const client = officialClient();
+    for (const { event } of history.records) client.assertEvent(event);
+  });
+
   it("preserves actual message ids, tool arguments, full results, and official surface envelopes", () => {
     const f = fixture();
     f.event("session.created", {}, false);

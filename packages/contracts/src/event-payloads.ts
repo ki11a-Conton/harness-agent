@@ -137,8 +137,8 @@ export interface ToolPermissionResolvedPayload {
 /** model.completed — a model call finished. */
 export interface ModelCompletedPayload {
   callId?: string;
-  /** A provider returned a terminal error. Only model.failed can settle its
-   *  visible prefix; this record carries cost/latency, not an answer. */
+  /** Cost/latency only: either a terminal error (only model.failed can settle
+   *  its visible prefix) or an output cap with no visible text. */
   accountingOnly?: true;
   /** Output cap consumption when the accounting record omits the body. */
   outputChars?: number;

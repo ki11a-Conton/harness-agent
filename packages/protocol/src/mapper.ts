@@ -67,6 +67,8 @@ export class ProtocolEventMapper {
                 ? event.payload.text
                 : "",
             final: event.payload.final === true,
+            ...(event.payload.finishReason === "length" && event.payload.final === false
+              && typeof event.payload.text === "string" && event.payload.text.length > 0 ? { incomplete: true } : {}),
             usage: visibleUsage(event.payload.usage),
           },
         };

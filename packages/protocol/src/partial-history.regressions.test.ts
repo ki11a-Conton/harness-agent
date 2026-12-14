@@ -24,6 +24,15 @@ it("keeps old failure journals and private compaction failures out of assistant 
     incomplete: { reason: "model_error", callId: "summary" } }), "thread")).toBeNull();
 });
 
+it("marks a visible output cap as incomplete without dropping usage or inventing an empty answer", () => {
+  const usage = { inputTokens: 9, outputTokens: 4 };
+  const event: AgentEvent = { ...failure({ finishReason: "length", final: false, text: "prefix", usage }), type: "model.completed" };
+  expect(mapper.map(event, "thread")).toMatchObject({ type: "item/completed", item: {
+    kind: "agent_message", text: "prefix", final: false, incomplete: true, usage,
+  } });
+  expect(mapper.map({ ...event, payload: { finishReason: "length", final: false, accountingOnly: true, usage } }, "thread")).toBeNull();
+});
+
 it("does not project provider error accounting as a second answer or reinterpret older completions", () => {
   const metered: AgentEvent = { ...failure({ finishReason: "error", final: false, accountingOnly: true,
     usage: { inputTokens: 9, outputTokens: 4 } }), type: "model.completed" };

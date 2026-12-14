@@ -285,7 +285,8 @@ export class ModelCallController {
     // A length cap or provider error is not completed tool intent. Never
     // repair, commit or execute possibly truncated operations.
     const streamError = final.finishReason === "error" ? final.error ?? errorInfo("MODEL_ERROR", "model finished with error") : undefined;
-    let repairedCalls = streamError || final.finishReason === "length" ? [] : final.toolCalls ?? calls;
+    const capped = final.finishReason === "length";
+    let repairedCalls = streamError || capped ? [] : final.toolCalls ?? calls;
     let malformedFailure: ReturnType<typeof errorInfo> | undefined;
     if (repairedCalls.length > 0) {
       const dedup = repairDuplicateToolCallIds(repairedCalls, () => newRepairId());
@@ -310,7 +311,11 @@ export class ModelCallController {
     }
     const toolCalls = repairedCalls;
     const reasoningContent = final.reasoningContent ?? reasoningText;
-    if (!streamError) await this.deps.store.appendMessage({
+    // A cap is a metered completion, not a failed stream. Keep only its
+    // visible prefix; a reasoning/tool-only cap has no answer to replay.
+    const text = final.text ?? assistantText;
+    const accountingOnly = streamError !== undefined || (capped && text.length === 0);
+    if (!accountingOnly) await this.deps.store.appendMessage({
       id: newMessageId(),
       sessionId,
       turnId,
@@ -319,17 +324,16 @@ export class ModelCallController {
       // (session/selectModel), so history projections must read provenance from
       // the message instead of the live session row.
       model: agent.model,
-      content: final.text ?? assistantText,
+      content: text,
+      ...(capped ? { incomplete: { reason: "output_limit", callId } } : {}),
       ...(toolCalls.length > 0 ? { toolCalls } : {}),
-      ...(reasoningContent.length > 0 ? { reasoningContent } : {}),
+      ...(!capped && reasoningContent.length > 0 ? { reasoningContent } : {}),
       createdAt: this.deps.now(),
     });
     await this.deps.emit(sessionId, "model.completed", {
       callId,
       finishReason: final.finishReason,
-      // A provider can finish with an error after semantic output. Retain
-      // its single accounting record, never the uncommitted final body.
-      ...(streamError ? { accountingOnly: true, outputChars: modelOutputChars(modelResult) } : { text: final.text ?? assistantText }),
+      ...(accountingOnly ? { accountingOnly: true, outputChars: modelOutputChars(modelResult) } : { text }),
       final: final.finishReason === "stop" && toolCalls.length === 0,
       toolCalls: toolCalls.length,
       durationMs: this.deps.now() - callStartedAt,
@@ -387,7 +391,7 @@ export class ModelCallController {
         completionBreach.error, completionBreach.terminationReason, toolLedger) };
     }
 
-    if (final.finishReason === "length") {
+    if (capped) {
       await this.deps.emit(sessionId, "run.limit_reached", { limit: "maxOutputTokens", finishReason: "length", discardedToolCalls: (final.toolCalls ?? calls).length }, turnId);
       state.terminate("completed");
       // Preserve the partial answer and let the user continue in a new turn.
