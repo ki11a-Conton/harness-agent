@@ -22,6 +22,10 @@ SDK：`createHarness({ ...config, agentPromptPolicy: createCodingPromptPolicy() 
 
 CLI/Web 显式启用新策略时，共享启动器返回 `agentPromptChallenger`，以该策略独立运行，不自动叠加现有冠军或生成 AppliedProof。原冠军状态保留，legacy 启动仍通过原应用门禁。SDK 手动传入 `completionGuidance` 的精确拼接能力保留，但该组合的质量必须另行评估，不能沿用旧冠军证明。
 
+## 可选的重复读取提示
+
+`HARNESS_AGENT_PROMPT=coding-v2-progress` 在主 Agent 的 `coding-v2` 基础上，针对连续两次取得相同结果的 3 至 5 步读取或搜索循环给出一次提示。它不自动执行操作、增加迭代预算或替代验证。请在新会话试用。恢复时每次都要指定同一策略，保留原项目、数据目录和验证参数。见[触发条件、恢复边界与离线对照](../tasks/CODING-READ-CYCLE-20261214.md)。
+
 ## 做了哪些移植
 
 源码读取于工作区聚合快照 `HARNESS-SRC-FORK@1a46ea13de9a3f5e6987c5dd0319b2000fe49c92`；这是收集仓库的 SHA，不冒充各上游仓库的独立 revision。DeepSeek 来源为 `deepseek-harness@5badb15009ae1756c3afe0ae0cef1faafc290ccc`。

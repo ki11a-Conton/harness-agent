@@ -79,7 +79,7 @@ export interface DefaultDepsOptions {
    *  never written into the workspace. */
   memory?: boolean;
   /** Explicit Agent policy; otherwise HARNESS_AGENT_PROMPT (default legacy). */
-  agentPrompt?: "legacy" | "coding-v1" | "coding-v2";
+  agentPrompt?: "legacy" | import("@ar/harness").CodingPromptVersion;
   /** Explicit per-turn loop budget; otherwise HARNESS_MAX_ITERATIONS_PER_TURN.
    * Omitted preserves 20 and does not alter any tool, time or cost limit. */
   maxIterationsPerTurn?: number;
