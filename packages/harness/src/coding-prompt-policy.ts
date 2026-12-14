@@ -16,9 +16,16 @@ export interface AgentPromptPolicy {
   readonly readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
 }
 
-export type CodingPromptVersion = typeof CODING_PROMPT_VERSION | typeof CODING_PROMPT_V2 | typeof PROGRESS_POLICY;
+const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY] as const;
+export type CodingPromptVersion = typeof versions[number];
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
+  if (version === FOCUS_POLICY || version === HANDOFF_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    return version === FOCUS_POLICY
+      ? Object.freeze({ ...base, version, primary: base.primary + "\n\n" + FOCUS_GUIDANCE })
+      : Object.freeze({ ...base, version, primary: HANDOFF_PREFIX + base.primary, handoffAdvice: HANDOFF_ADVICE });
+  }
   if (version === CODING_PROMPT_V2 || version === PROGRESS_POLICY) {
     const tools = createProductionTools({ networkMode: "deny", availableTools: () => [] });
     return Object.freeze({ version,
@@ -40,16 +47,8 @@ export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-
 /** Shared CLI/Web opt-in. Legacy is the unchanged baseline; quality promotion
  * requires a real paired evaluation, independently of engineering acceptance. */
 export function resolveAgentPromptPolicy(value?: string): AgentPromptPolicy | undefined {
-  if (value === FOCUS_POLICY) {
-    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
-    return Object.freeze({ ...base, version: FOCUS_POLICY, primary: base.primary + "\n\n" + FOCUS_GUIDANCE });
-  }
   if (value === undefined || value === "legacy") return undefined;
-  if (value === HANDOFF_POLICY) {
-    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
-    return Object.freeze({ ...base, version: HANDOFF_POLICY, primary: HANDOFF_PREFIX + base.primary, handoffAdvice: HANDOFF_ADVICE });
-  }
-  if (value === CODING_PROMPT_VERSION) return createCodingPromptPolicy();
-  if (value === CODING_PROMPT_V2 || value === PROGRESS_POLICY) return createCodingPromptPolicy(value);
-  throw new TypeError(`Unsupported HARNESS_AGENT_PROMPT: use legacy, ${CODING_PROMPT_VERSION}, ${CODING_PROMPT_V2} or ${PROGRESS_POLICY}`);
+  const version = versions.find(candidate => candidate === value);
+  if (version !== undefined) return createCodingPromptPolicy(version);
+  throw new TypeError(`Unsupported HARNESS_AGENT_PROMPT: use legacy, ${versions.join(", ")}`);
 }

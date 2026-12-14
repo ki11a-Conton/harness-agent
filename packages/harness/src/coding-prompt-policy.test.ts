@@ -27,6 +27,20 @@ it("policy selector defaults to unchanged legacy and rejects unsupported/empty v
   }
   expect(Object.isFrozen(createCodingPromptPolicy())).toBe(true);
 });
+
+it("keeps the SDK and environment selectors in sync for every opt-in coding variant", () => {
+  const baseline = createCodingPromptPolicy("coding-v2");
+  for (const version of ["coding-v2-progress", "coding-v2-focus", "coding-v2-handoff"] as const) {
+    const policy = createCodingPromptPolicy(version);
+    expect(resolveAgentPromptPolicy(version)).toEqual(policy);
+    expect(policy.version).toBe(version);
+    expect(policy.readonlyWorker).toBe(baseline.readonlyWorker);
+    expect(policy.writeWorker).toBe(baseline.writeWorker);
+    expect(policy.readCycleFeedback !== undefined).toBe(version === "coding-v2-progress");
+    expect(policy.handoffAdvice !== undefined).toBe(version === "coding-v2-handoff");
+    expect(() => resolveAgentPromptPolicy("unknown")).toThrow(version);
+  }
+});
 it("benchmark/test defaults preserve the original primary and worker prompts byte for byte", async () => {
   expect(hashRuleContent(DEFAULT_MAIN_SYSTEM_PROMPT)).toBe("66cd48195dc8b44cb40922d0b4072a940b0b649ab2c419f98465e71d24486e14");
   for (const profile of ["test", "benchmark"] as const) {
