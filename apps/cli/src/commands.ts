@@ -683,9 +683,11 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
 
     const events = (await deps.events.list(session.id)).filter(event => event.turnId === turnId);
     const messages = await deps.store.listMessagesByTurn(session.id, turnId as import("@ar/contracts").TurnId);
-    const summary = [...messages]
-      .reverse()
-      .find((m) => m.role === "assistant" && m.toolCalls === undefined)?.content ?? "(no assistant text)";
+    // A textless cap has no message. Do not fall back to an earlier failed
+    // verification answer or an internal checkpoint from the same turn.
+    const last = events.findLast(event => event.type === "model.completed" && event.payload.purpose === undefined);
+    const emptyCap = last?.payload.finishReason === "length" && last.payload.accountingOnly === true;
+    const summary = emptyCap ? undefined : messages.findLast(m => m.role === "assistant" && m.toolCalls === undefined)?.content;
     const files = outcome.state?.filesChanged ?? [];
     const task = deps.resolvedConfig?.value.task;
     const verification = verificationLine(events, (task?.verification?.length ?? 0) > 0 || task?.completionPolicy?.requiresVerification === true);
@@ -702,7 +704,7 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
         ...(outcome.pendingAsk ? [`question ${outcome.pendingAsk.id}: ${outcome.pendingAsk.question}`, ...chatResumeLines(session, deps)] : []),
         `grade: ${outcome.grade ?? "ungraded"}`,
         `termination: ${outcome.terminationReason ?? "unknown"}`,
-        `summary: ${summary}`,
+        `summary: ${summary ?? "(no assistant text)"}`,
         `files changed: ${files.length === 0 ? "(none)" : files.join(", ")}`,
         `tests: ${verification}`,
         `verification: ${verification}`,

@@ -523,6 +523,22 @@ it("labels PowerShell quoting and falls back to data for multiline text or nonpe
   expect(chatResumeLines(session, { doctor: {} }).join("\n")).not.toContain("--resume");
 });
 
+it("does not summarize a rejected earlier answer when the retry hits the output cap without text", async () => {
+  const cwd = await root();
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text("superseded answer"), [
+    { type: "completed", timestamp: 0, result: { finishReason: "length", reasoningContent: "private capped reasoning" } },
+  ]]);
+  const deps = await createDefaultDeps({ cwd, provider, task: { id: "empty-cap", goal: "check",
+    verification: [{ kind: "command", command: process.execPath, args: ["-e", "process.exit(1)"] }] } });
+  deps.runHost = { async approve() { return "allow"; } };
+  try {
+    const result = await runCommand(["run", cwd, "check"], deps);
+    expect(provider.calls).toHaveLength(2);
+    expect(result.lines).toContain("termination: context_limit");
+    expect(result.lines).toContain("summary: (no assistant text)");
+  } finally { await deps.close?.(); }
+});
+
 it("distinguishes a capped answer from an identical normal one after restart without replaying either", async () => {
   const cwd = await root(), dataDir = await root(), text = "Checks passed. 中文🙂\n";
   const provider = new ScriptedModelProvider([ScriptedModelProvider.text(text), [
