@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const before = '\ufeffexports.first = 1;\r\nexports.second = 2;\n';
-const expected = '\ufeffexports.first = 10;\r\nexports.second = 20;\n';
+const gap = '// unchanged\n'.repeat(80);
+const before = '\ufeffexports.first = 1;\r\n' + gap + 'const first = 1;\nexports.second = 2;\n';
+const afterFirst = '\ufeffexports.first = 10;\r\n' + gap + 'const first = 10;\nexports.second = 2;\n';
+const expected = afterFirst.replace('second = 2', 'second = 20');
 const external = '// external writer retained\n';
 // Native successes are plain JSON on the Chat Completions wire; failures
 // retain their explicit status prefix. Inspect the actual transport shape.
@@ -50,13 +52,13 @@ export async function runEditReceiptAcceptance(outputDir, entrypoints) {
         run.noOpStatus = status(last); assert.equal(await readFile(run.target, 'utf8'), before);
         if (entrypoints.requireReceipts !== false) { assert.equal(run.noOpStatus, 'failed', last); assert.match(last, /no change|identical/i); }
         else { assert.equal(run.noOpStatus, 'success'); assert.deepEqual(payload(last).diff, ['(no change)']); }
-        name = 'edit_file'; args = { path: 'values.cjs', expectedSha256: run.version, oldText: 'first = 1', newText: 'first = 10' }; run.phase = 'first';
+        name = 'edit_file'; args = { path: 'values.cjs', expectedSha256: run.version, oldText: 'first = 1', newText: 'first = 10', replaceAll: true }; run.phase = 'first';
       } else if (run.phase === 'first') {
         const receipt = payload(last); run.firstReceipt = receipt;
-        assert.equal(await readFile(run.target, 'utf8'), before.replace('first = 1', 'first = 10'));
+        assert.equal(await readFile(run.target, 'utf8'), afterFirst);
         if (receipt.sha256 !== undefined) {
           assert.equal(receipt.sha256, digest(await readFile(run.target))); run.version = receipt.sha256;
-          if (run.scenario === 'external-writer') await writeFile(run.target, before.replace('first = 1', 'first = 10') + external);
+          if (run.scenario === 'external-writer') await writeFile(run.target, afterFirst + external);
           editSecond(); run.phase = run.scenario === 'external-writer' ? 'stale' : 'second';
         } else {
           assert.equal(entrypoints.requireReceipts, false, 'successful edit must expose its actual version');
@@ -64,7 +66,7 @@ export async function runEditReceiptAcceptance(outputDir, entrypoints) {
         }
       } else if (run.phase === 'stale') {
         assert.equal(status(last), 'failed', last); assert.match(last, /version changed|missing|read the file again/i);
-        assert.equal(await readFile(run.target, 'utf8'), before.replace('first = 1', 'first = 10') + external);
+        assert.equal(await readFile(run.target, 'utf8'), afterFirst + external);
         run.externalPreservedAfterRefusal = true; name = 'read_file'; args = { path: 'values.cjs', versioned: true }; run.phase = 'refresh';
       } else if (run.phase === 'refresh') {
         const read = payload(last); assert.match(read.sha256, /^[a-f0-9]{64}$/); run.version = read.sha256;
@@ -166,6 +168,12 @@ export async function runEditReceiptAcceptance(outputDir, entrypoints) {
       assert.equal(run.calls.read, scenario === 'sequential' && entrypoints.requireReceipts !== false ? 1 : 2);
       if (scenario === 'external-writer') assert(run.externalPreservedAfterRefusal);
       assert(run.approvals >= 3, 'state-changing calls used the actual approval path');
+    }
+    if (entrypoints.requireReceipts !== false) for (const run of runs) {
+      assert.equal(run.firstReceipt.replacements, 2);
+      assert.deepEqual(run.firstReceipt.diff, [
+        '- \ufeffexports.first = 1;\r', '- const first = 1;', '+ \ufeffexports.first = 10;\r', '+ const first = 10;',
+      ], `${run.surface}/${run.scenario}: replaceAll receipt must show both changes, not the untouched gap`);
     }
     const result = { status: 'PASS', kind: 'actual-CLI-Web-edit-receipts', sourceSha: entrypoints.sourceSha,
       sourceTreeClean: entrypoints.sourceTreeClean ?? entrypoints.installed === true, agentPrompt: 'coding-v2',

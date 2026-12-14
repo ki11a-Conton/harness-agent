@@ -47,6 +47,8 @@ export interface ApplyResult {
   matched: number;
   /** Changed spans in original UTF-16 offsets, ordered by the batch preflight. */
   batchSpans?: ReplacementSpan[];
+  /** Prepared while the normalized view is available, without retaining every match. */
+  replaceAllDiff?: string[];
   ambiguous?: true;
   /** Diagnostic read window only; it never authorizes a replacement. */
   reread?: EditReadWindow;
@@ -193,7 +195,7 @@ function replacementRenderer(body: string, replacement: string) {
   };
 }
 
-/** Only scan twice if a dense replaceAll could exceed V8's hard limit.
+/** Only preflight size if a dense replaceAll could exceed V8's hard limit.
  * Count real disjoint matches, untouched gaps and locally rendered EOLs.
  * Return the match count on overflow without joining any output chunks. */
 function oversizedReplaceAll(body: string, bomLength: number, text: string, first: number, anchor: string, replacement: string): number | undefined {
@@ -287,7 +289,24 @@ export function applyReplace(
   }
   parts.push(body.slice(cursor));
   chunks.push(parts.join(""));
-  return { ok: true, content: chunks.join(""), count, matched };
+  const next = chunks.join("");
+  const result: ApplyResult = { ok: true, content: next, count, matched };
+  if (count > 1 && body.includes("\n") && next !== content) {
+    // Replay the selected, non-overlapping matches on the same LF view.
+    // Keeping an array of spans here would cost millions of objects for a
+    // dense replaceAll. Fresh monotone cursors recover the original widths,
+    // including each match's own CRLF rendering, without storing them.
+    function* spans(): Generator<ReplacementSpan> {
+      const offset = offsetCursor(body);
+      const render = replacementRenderer(body, replacement);
+      for (let i = first; i >= 0; i = view.text.indexOf(anchor, i + anchor.length)) {
+        const start = offset(i), end = offset(i + anchor.length);
+        yield { start: bom.length + start, end: bom.length + end, insertedLength: render(start, end).length };
+      }
+    }
+    result.replaceAllDiff = lineDiff(content, next, undefined, spans());
+  }
+  return result;
 }
 
 /** A replacement anchored in the original file snapshot. */
@@ -488,7 +507,7 @@ export function applyLineRange(
  * text with an explicit truncation marker. This is a preview, not verification.
  */
 export function lineDiff(
-  before: string, after: string, maxLines = 6, batchSpans: readonly ReplacementSpan[] = [],
+  before: string, after: string, maxLines = 6, spans: Iterable<ReplacementSpan> = [],
 ): string[] {
   if (before === after) return ["(no change)"];
   const removed: string[] = [], added: string[] = [];
@@ -503,18 +522,20 @@ export function lineDiff(
   // An untouched LF separates consecutive replacement windows, even when a
   // neighboring edit adds or removes lines. Skip complete lines inside that
   // gap and retain each partial edge in its respective comparison.
-  let oldStart = 0, newStart = 0, delta = 0;
-  for (let i = 1; i < batchSpans.length; i++) {
-    const previous = batchSpans[i - 1]!;
-    delta += previous.insertedLength - (previous.end - previous.start);
-    const gap = before.slice(previous.end, batchSpans[i]!.start);
-    const firstLF = gap.indexOf("\n");
-    if (firstLF < 0) continue;
-    const lastLF = gap.lastIndexOf("\n");
-    const oldEnd = previous.end + firstLF + 1;
-    collect(before.slice(oldStart, oldEnd), after.slice(newStart, oldEnd + delta));
-    oldStart = previous.end + lastLF + 1;
-    newStart = oldStart + delta;
+  let oldStart = 0, newStart = 0, delta = 0, previousEnd: number | undefined;
+  for (const span of spans) {
+    if (previousEnd !== undefined) {
+      const gap = before.slice(previousEnd, span.start);
+      const firstLF = gap.indexOf("\n");
+      if (firstLF >= 0) {
+        const oldEnd = previousEnd + firstLF + 1;
+        collect(before.slice(oldStart, oldEnd), after.slice(newStart, oldEnd + delta));
+        oldStart = previousEnd + gap.lastIndexOf("\n") + 1;
+        newStart = oldStart + delta;
+      }
+    }
+    previousEnd = span.end;
+    delta += span.insertedLength - (span.end - span.start);
   }
   collect(before.slice(oldStart), after.slice(newStart));
   if (removedCount > removed.length) removed.push(`…${removedCount} line(s) removed`);
