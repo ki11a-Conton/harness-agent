@@ -1,6 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { AgentEvent, Message, Session, Turn } from "@ar/contracts";
+import type { AgentEvent, Message, Session, SessionId, Turn } from "@ar/contracts";
 import { EVENT_ABI_VERSION } from "@ar/contracts";
 import type { SqliteRuntimeStore } from "./sqlite-runtime-store.js";
 
@@ -57,6 +57,18 @@ function parseRecord<T>(raw: unknown, label: string): T {
 function isDocument(raw: unknown): raw is { id: string } {
   return typeof raw === "object" && raw !== null && !Array.isArray(raw)
     && typeof (raw as { id?: unknown }).id === "string" && (raw as { id: string }).id.length > 0;
+}
+
+function migrationSnapshot(record: Record<string, unknown>): Record<string, unknown> | undefined {
+  const { schemaVersion: _version, ...fields } = record;
+  const keys = Object.keys(fields);
+  // Prefer JSONLSessionStore's envelope when a legacy flat record with only
+  // a "snapshot" field would be indistinguishable. Unwrap exactly once;
+  // preserve all other flat records (including the empty one) as-is.
+  if (keys.length !== 1 || keys[0] !== "snapshot") return fields;
+  const snapshot = fields.snapshot;
+  if (typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot)) return undefined;
+  return snapshot as Record<string, unknown>;
 }
 
 function migrationEvent(raw: unknown): AgentEvent {
@@ -172,16 +184,16 @@ export async function migrateJsonlToSqlite(input: {
   // --- state snapshots -----------------------------------------------------
   for (const file of await readDirSafe(join(source.sessionDataDir, "state"))) {
     if (!file.endsWith(".json")) continue;
-    const sessionId = file.replace(/\.json$/, "");
+    const sessionId = file.replace(/\.json$/, "") as SessionId;
     const rec = await readJsonFile<Record<string, unknown>>(join(source.sessionDataDir, "state", file));
-    if (rec === undefined) {
+    const snapshot = rec === undefined ? undefined : migrationSnapshot(rec);
+    if (snapshot === undefined) {
       allSourcesClean = false;
       continue;
     }
     counts.states += 1;
-    if (!dryRun && (await target.loadStateSnapshot(sessionId as never)) === undefined) {
-      const { schemaVersion: _ignored, ...snapshot } = rec;
-      await target.saveStateSnapshot(sessionId as never, snapshot as Record<string, unknown>);
+    if (!dryRun && (await target.loadStateSnapshot(sessionId)) === undefined) {
+      await target.saveStateSnapshot(sessionId, snapshot);
     }
   }
 

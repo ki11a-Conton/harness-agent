@@ -460,6 +460,47 @@ db.close();
 });
 
 describe("P5-4: JSONL → SQLite migration", () => {
+  it("unwraps only the storage envelope, leaves legacy fields intact and never overwrites an existing snapshot", async () => {
+    const root = await freshDir();
+    const source = { sessionDataDir: root, eventDataDir: root };
+    const target = trackStore(new SqliteRuntimeStore({ dataDir: join(root, "sqlite") }));
+    const wrapped = newSessionId();
+    const legacy = newSessionId();
+    const empty = newSessionId();
+    const legacyEmpty = newSessionId();
+    const snapshot = { schemaVersion: 7, snapshot: { label: "inner" }, plan: ["next"] };
+    const flat = { plan: ["legacy"], snapshot: { label: "other field" } };
+    await mkdir(join(root, "state"));
+    await writeFile(join(root, "state", `${wrapped}.json`), JSON.stringify({ schemaVersion: 1, snapshot }));
+    await writeFile(join(root, "state", `${legacy}.json`), JSON.stringify({ schemaVersion: 1, ...flat }));
+    await writeFile(join(root, "state", `${empty}.json`), JSON.stringify({ schemaVersion: 1, snapshot: {} }));
+    await writeFile(join(root, "state", `${legacyEmpty}.json`), JSON.stringify({ schemaVersion: 1 }));
+
+    expect(await migrateJsonlToSqlite({ source, target })).toMatchObject({ states: 4, allSourcesClean: true });
+    expect(await target.loadStateSnapshot(wrapped)).toEqual(snapshot);
+    expect(await target.loadStateSnapshot(legacy)).toEqual(flat);
+    expect(await target.loadStateSnapshot(empty)).toEqual({});
+    expect(await target.loadStateSnapshot(legacyEmpty)).toEqual({});
+    await target.saveStateSnapshot(wrapped, { plan: ["newer"] });
+    await migrateJsonlToSqlite({ source, target });
+    expect(await target.loadStateSnapshot(wrapped)).toEqual({ plan: ["newer"] });
+  });
+
+  it("does not certify or write malformed snapshot envelopes in dry-run or write mode", async () => {
+    const root = await freshDir();
+    const source = { sessionDataDir: root, eventDataDir: root };
+    const target = trackStore(new SqliteRuntimeStore({ dataDir: join(root, "sqlite") }));
+    await mkdir(join(root, "state"));
+    const id = newSessionId();
+    for (const snapshot of [null, [], "not a snapshot"]) {
+      await writeFile(join(root, "state", `${id}.json`), JSON.stringify({ schemaVersion: 1, snapshot }));
+      for (const dryRun of [true, false]) {
+        expect(await migrateJsonlToSqlite({ source, target, dryRun })).toMatchObject({ states: 0, allSourcesClean: false });
+        expect(await target.loadStateSnapshot(id)).toBeUndefined();
+      }
+    }
+  });
+
   it("migrates sessions/turns/messages/states/events idempotently with a dry-run report", async () => {
     const root = await freshDir();
     const jsonlSession = join(root, "session");
