@@ -1,10 +1,12 @@
 import { buildCodingSystemPrompt, buildCodingV2SystemPrompt, CODING_PROMPT_VERSION, CODING_PROMPT_V2 } from "@ar/agents";
 import { createProductionTools } from "@ar/tools";
 import { PRODUCTION_TOOL_NAMES, READONLY_TOOL_NAMES } from "./tool-names.js";
+import { HANDOFF_ADVICE, HANDOFF_POLICY, HANDOFF_PREFIX } from "./final-check-followthrough.js";
 
 /** Persist actual compiled text, not just an identifier: the existing config
  * fingerprint then rejects silent same-version prompt changes on resume. */
 export interface AgentPromptPolicy {
+  readonly handoffAdvice?: typeof HANDOFF_ADVICE;
   readonly version: string;
   readonly primary: string;
   readonly readonlyWorker: string;
@@ -33,6 +35,10 @@ export function createCodingPromptPolicy(version: "coding-v1" | "coding-v2" = "c
  * requires a real paired evaluation, independently of engineering acceptance. */
 export function resolveAgentPromptPolicy(value?: string): AgentPromptPolicy | undefined {
   if (value === undefined || value === "legacy") return undefined;
+  if (value === HANDOFF_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    return Object.freeze({ ...base, version: HANDOFF_POLICY, primary: HANDOFF_PREFIX + base.primary, handoffAdvice: HANDOFF_ADVICE });
+  }
   if (value === CODING_PROMPT_VERSION) return createCodingPromptPolicy();
   if (value === CODING_PROMPT_V2) return createCodingPromptPolicy(CODING_PROMPT_V2);
   throw new TypeError(`Unsupported HARNESS_AGENT_PROMPT: use legacy, ${CODING_PROMPT_VERSION} or ${CODING_PROMPT_V2}`);
