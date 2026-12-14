@@ -23,7 +23,7 @@ async function waitForFrame(turn: Promise<TurnOutcome>, phase: Promise<void>, ti
 }
 
 describe.each(["jsonl", "sqlite"] as const)("interrupted visible history with real SSE and %s", dataStore => {
-  it("persists only the exact visible partial, reopens it and identifies it in the next physical request", async () => {
+  it.each(["disconnect", "sse-error"])("persists only the visible partial after %s and identifies it in the next physical request", async failure => {
     const root = await mkdtemp(join(tmpdir(), "ar-partial-history-")), cwd = join(root, "project");
     await mkdir(cwd);
     const requests: Array<{ messages: Array<Record<string, unknown>> }> = [];
@@ -74,7 +74,9 @@ describe.each(["jsonl", "sqlite"] as const)("interrupted visible history with re
       await waitForFrame(running, visibleCommitted, 5000, "visible SSE delta did not reach its durable fence");
       const beforeFailure: AgentEvent[] = await harness.events.list(session.id);
       expect(beforeFailure.some(event => event.type === "model.delta" && event.payload.text === VISIBLE)).toBe(true);
-      interrupted!.destroy();
+      if (failure === "disconnect") interrupted!.destroy();
+      else interrupted!.end(sse({ choices: [], usage: { prompt_tokens: 9, completion_tokens: 4 } })
+        + sse({ error: { status: 503, message: "overloaded mid-stream" } }) + "data: [DONE]\n\n");
       expect(await running).toMatchObject({ status: "failed", terminationReason: "model_error" });
       const events = await harness.events.list(session.id), messages = await harness.store.listMessages(session.id);
       const partial = messages.find(message => message.role === "assistant" && message.content === VISIBLE);
@@ -84,8 +86,18 @@ describe.each(["jsonl", "sqlite"] as const)("interrupted visible history with re
       expect(partial!.toolCalls).toBeUndefined(); expect(partial!.reasoningContent).toBeUndefined();
       expect(requests).toHaveLength(1);
       expect(events.slice(0, beforeFailure.length)).toEqual(beforeFailure);
-      expect(events.filter(event => event.type === "model.completed" || event.type === "tool.requested" || event.type === "verification.started" || event.type === "turn.completed")).toHaveLength(0);
-      expect(events.find(event => event.type === "model.failed")?.payload).toMatchObject({ messageId: partial!.id, text: VISIBLE, incomplete: partial!.incomplete });
+      expect(events.filter(event => event.type === "model.retry" || event.type === "tool.requested" || event.type === "verification.started" || event.type === "turn.completed")).toHaveLength(0);
+      const completions = events.filter(event => event.type === "model.completed");
+      if (failure === "disconnect") expect(completions).toHaveLength(0);
+      else {
+        expect(completions).toHaveLength(1);
+        expect(completions[0]!.payload.text).toBeUndefined();
+        expect(completions[0]!.payload).toMatchObject({ callId: partial!.incomplete!.callId, accountingOnly: true, outputChars: VISIBLE.length,
+          finishReason: "error", final: false, toolCalls: 0, usage: { inputTokens: 9, outputTokens: 4, source: "measured" } });
+      }
+      expect(events.filter(event => event.type === "model.failed").map(event => event.payload))
+        .toEqual([expect.objectContaining({ callId: partial!.incomplete!.callId, messageId: partial!.id, text: VISIBLE, incomplete: partial!.incomplete })]);
+      expect(messages.filter(message => message.role === "assistant" || message.role === "tool")).toEqual([partial]);
       expect(events.find(event => event.type === "model.failed")?.payload.usage).toBeUndefined();
       expect(JSON.stringify({ events, messages })).not.toContain(PRIVATE);
       await expect(readFile(join(cwd, "forbidden.txt"))).rejects.toMatchObject({ code: "ENOENT" });
@@ -101,6 +113,7 @@ describe.each(["jsonl", "sqlite"] as const)("interrupted visible history with re
       expect(String(wirePartial!.content)).toContain("Historical DATA");
       expect(wirePartial!.tool_calls).toBeUndefined(); expect(wirePartial!.reasoning_content).toBeUndefined();
       expect(JSON.stringify(requests[1])).not.toContain(PRIVATE);
+      expect(JSON.stringify(requests[1])).not.toContain("partial_write");
       expect((await harness.store.listMessages(session.id)).find(message => message.id === partial!.id)).toEqual(partial as Message);
     } finally {
       abort.abort(); interrupted?.destroy();

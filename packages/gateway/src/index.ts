@@ -1,6 +1,7 @@
 export {
   RpcMethodRegistry,
   createRuntimeRpc,
+  questionAnswerProblem,
   toRpcError,
   rpcErrorBody,
 } from "./rpc.js";

@@ -384,7 +384,7 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
         }
         break;
       case "model.completed":
-        if (event.payload.purpose === "compaction") break;
+        if (event.payload.purpose === "compaction" || event.payload.accountingOnly === true) break;
         for (const message of anchored) publishMessage(message, event, message.role === "assistant" && plan.modelMessages.has(message.id));
         appendHarnessEvent(append, event);
         break;
@@ -535,7 +535,7 @@ function planMessageAnchors(input: SessionProjectionInput): AnchorPlan {
       if (index === undefined) barriers.add(event.sequence);
       else anchor(index, event);
     }
-    if (event.type === "model.completed" && event.payload.purpose !== "compaction") {
+    if (event.type === "model.completed" && event.payload.purpose !== "compaction" && event.payload.accountingOnly !== true) {
       const index = find(message => message.role === "assistant" && message.incomplete === undefined && message.turnId === event.turnId
         && (typeof event.payload.text !== "string" || message.content === event.payload.text)
         && (typeof event.payload.toolCalls !== "number" || (message.toolCalls?.length ?? 0) === event.payload.toolCalls));

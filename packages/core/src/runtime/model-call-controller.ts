@@ -138,6 +138,12 @@ export type ModelCompletionInput = {
   usage: UsageSnapshot | undefined;
 };
 
+/** Count a final-only response without double-counting repeated streamed
+ *  output or refunding a longer visible prefix. Replay needs the same count. */
+export function modelOutputChars(result: ModelCompletionInput): number {
+  return Math.max(result.assistantText.length, result.final?.text?.length ?? 0);
+}
+
 export interface ModelCallControllerDeps {
   store: SessionStore;
   emit: (
@@ -197,6 +203,28 @@ export interface ModelCallControllerDeps {
 export class ModelCallController {
   constructor(private readonly deps: ModelCallControllerDeps) {}
 
+  /** Both a transport failure and a terminal provider error settle only
+   *  visible deltas. The after-append fence is the sole public message. */
+  private async recordStreamFailure(ctx: TurnContext, callId: ModelCallId, error: ReturnType<typeof errorInfo>,
+    text: string, { compaction = false, rejected = [] }: { compaction?: boolean; rejected?: readonly ToolCall[] } = {}): Promise<void> {
+    const { sessionId, turnId } = ctx;
+    let partial: Message | undefined;
+    if (!compaction && text.length > 0) {
+      partial = { id: newMessageId(), sessionId, turnId, role: "assistant", model: ctx.agent.model,
+        content: text, incomplete: { reason: "model_error", callId }, createdAt: this.deps.now() };
+      await this.deps.store.appendMessage(partial);
+    }
+    // Preserve per-id non-execution evidence for parsed JSON calls, never
+    // replayable requests, argument fragments or synthetic tool messages.
+    const unexecutedToolCallIds = [...new Set(rejected.filter(call => typeof call.id === "string" && call.id.length > 0
+      && typeof call.args === "object" && call.args !== null && !Array.isArray(call.args)).map(call => call.id))];
+    await this.deps.emit(sessionId, "model.failed", { callId, error,
+      ...(unexecutedToolCallIds.length ? { unexecutedToolCallIds } : {}),
+      ...(compaction ? { purpose: "compaction" } : {}),
+      ...(partial ? { messageId: partial.id, text: partial.content, incomplete: partial.incomplete } : {}),
+    }, turnId);
+  }
+
   private async continueForSteering(ctx: TurnContext, state: AgentState, verificationFailures: number): Promise<CompletionResult | undefined> {
     if (!await this.deps.hasPendingSteering?.(ctx)) return undefined;
     // Re-enter the existing bounded loop: its next sampling boundary performs
@@ -254,9 +282,10 @@ export class ModelCallController {
     // repair evidence preserved via `protocol.repaired`. If the resulting set
     // is empty on a tool_calls turn the turn FAILS SAFE via
     // `protocol.repair_failed` — never a fabricated completion.
-    // A length cap is not completed tool intent. Keep partial text but never
-    // repair/execute a possibly truncated operation or leave dangling calls.
-    let repairedCalls = final.finishReason === "length" ? [] : final.toolCalls ?? calls;
+    // A length cap or provider error is not completed tool intent. Never
+    // repair, commit or execute possibly truncated operations.
+    const streamError = final.finishReason === "error" ? final.error ?? errorInfo("MODEL_ERROR", "model finished with error") : undefined;
+    let repairedCalls = streamError || final.finishReason === "length" ? [] : final.toolCalls ?? calls;
     let malformedFailure: ReturnType<typeof errorInfo> | undefined;
     if (repairedCalls.length > 0) {
       const dedup = repairDuplicateToolCallIds(repairedCalls, () => newRepairId());
@@ -281,7 +310,7 @@ export class ModelCallController {
     }
     const toolCalls = repairedCalls;
     const reasoningContent = final.reasoningContent ?? reasoningText;
-    await this.deps.store.appendMessage({
+    if (!streamError) await this.deps.store.appendMessage({
       id: newMessageId(),
       sessionId,
       turnId,
@@ -298,9 +327,9 @@ export class ModelCallController {
     await this.deps.emit(sessionId, "model.completed", {
       callId,
       finishReason: final.finishReason,
-      // The protocol mapper projects this durable event into the SDK's
-      // visible assistant item. Preserve answer text, never thinking content.
-      text: final.text ?? assistantText,
+      // A provider can finish with an error after semantic output. Retain
+      // its single accounting record, never the uncommitted final body.
+      ...(streamError ? { accountingOnly: true, outputChars: modelOutputChars(modelResult) } : { text: final.text ?? assistantText }),
       final: final.finishReason === "stop" && toolCalls.length === 0,
       toolCalls: toolCalls.length,
       durationMs: this.deps.now() - callStartedAt,
@@ -333,6 +362,9 @@ export class ModelCallController {
       ) };
     };
 
+    // Preserve the visible prefix even if metering cancels the turn or
+    // discovers a budget breach. The original terminal precedence still wins.
+    if (streamError) await this.recordStreamFailure(ctx, callId, streamError, assistantText, { rejected: final.toolCalls ?? calls });
     const completionBreach = await accountCompletion?.();
     // Even a response that cannot proceed has completed and consumed usage.
     // Preserve the original terminal reason only after the durable call and
@@ -451,10 +483,11 @@ export class ModelCallController {
       await this.deps.emit(sessionId, "model.failed", { error: info }, turnId);
       return { action: "finish", outcome: await this.deps.finishTurn(ctx, "failed", state, working, info, "model_error", toolLedger) };
     }
-    if (final.finishReason === "error" || final.finishReason === "cancelled") {
-      // P2-41/PROTOCOL: the stream died / was cancelled after it had already
-      // streamed tool calls. They are never executed on this path, so they must
-      // still be answered to keep the transcript protocol-valid.
+    if (streamError) {
+      return { action: "finish", outcome: await this.deps.finishTurn(ctx, "failed", state, working, streamError, "model_error", toolLedger) };
+    }
+    if (final.finishReason === "cancelled") {
+      // P2-41/PROTOCOL: committed calls must be answered even on cancellation.
       await settleUnexecutedToolCalls(
         (call) =>
           `[not executed] the model call ended with "${final!.finishReason}" after requesting "${call.name}"; no tool ran.`,
@@ -702,22 +735,8 @@ export class ModelCallController {
         continue;
       }
 
-      // fail
-      // Commit only the text already shown to the user. A failed stream is no
-      // completed model call: do not persist reasoning/tool intent, emit a
-      // completion/usage record, or send this response through verification.
-      // The new failure fence follows the append so read-side projections can
-      // settle the existing stream without rewriting its published prefix.
-      let partial: Message | undefined;
-      if (!compaction && assistantText.length > 0) {
-        partial = { id: newMessageId(), sessionId, turnId, role: "assistant", model: ctx.agent.model,
-          content: assistantText, incomplete: { reason: "model_error", callId }, createdAt: this.deps.now() };
-        await this.deps.store.appendMessage(partial);
-      }
-      await this.deps.emit(sessionId, "model.failed", { callId, error: modelFailed,
-        ...(compaction ? { purpose: "compaction" } : {}),
-        ...(partial ? { messageId: partial.id, text: partial.content, incomplete: partial.incomplete } : {}),
-      }, turnId);
+      // A transport failure has no provider completion or usage record.
+      await this.recordStreamFailure(ctx, callId, modelFailed!, assistantText, { compaction: compaction !== undefined });
       if (!compaction && retryAction.suppressLimitEvent !== true && attempt >= retryAction.maxAttempts) {
         await this.deps.emit(sessionId, "run.limit_reached", { limit: "maxRetries", used: attempt, allowed: retryAction.maxAttempts }, turnId);
       }

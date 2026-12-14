@@ -429,6 +429,47 @@ describe("managed commands through real permission/sandbox/executor", () => {
     expect((await verifier.verify(task, f.verification)).passed).toBe(true);
     expect(checks).toBe(1);
   });
+  it.each([false, true])("resolves only linked retries after a durable success (reject save: %s)", async rejectSave => {
+    const f = await fixture({ save: async records => {
+      if (rejectSave && records.some(r => r.state === "succeeded")) throw new Error("terminal save rejected");
+    } });
+    const code = "if(require('node:fs').readFileSync('value','utf8')!=='ok')process.exitCode=7";
+    const retry = async (supersedes?: string) => {
+      const start = await f.start(code, supersedes ? { supersedes } : {});
+      expect(start.status).toBe("success");
+      return (await f.pollDone(start.output.jobId)).output;
+    };
+    await writeFile(join(f.cwd, "value"), "wrong");
+    const first = await retry();
+    const second = await retry(first.jobId);
+    const independent = await retry(); // Even identical argv is not a replacement without an explicit link.
+    expect([first, second, independent].map(r => r.exitCode)).toEqual([7, 7, 7]);
+    const args = { command: process.execPath, args: ["-e", code], supersedes: second.jobId };
+    for (const extra of [{ cwd: "." }, { env: { MODE: "other" } }, { args: ["-e", "process.exit(0)"] }]) {
+      expect((await f.call("exec_start", { ...args, ...extra })).status).toBe("denied");
+    }
+    expect((await f.call("exec_start", args, { ...f.context, turnId: newTurnId() })).status).toBe("denied");
+    const verifier = f.managed.verifier(new TaskVerifier());
+    const verify = () => verifier.verify({
+      id: "independent-check", goal: "require a real check",
+      verification: [{ kind: "command", command: process.execPath, args: ["-e", "require('node:fs').appendFileSync('checks','1')"] }],
+    }, f.verification);
+    expect((await verify()).passed).toBe(false);
+    await writeFile(join(f.cwd, "value"), "ok");
+    const third = await retry(second.jobId);
+    expect(third.state).toBe(rejectSave ? "unknown" : "succeeded");
+    for (const original of [first, second, independent]) {
+      const receipt = (await f.pollDone(original.jobId)).output;
+      expect(receipt).toMatchObject({ state: "failed", exitCode: 7 });
+      expect(receipt.supersededBy).toBe(rejectSave || original === independent ? undefined : third.jobId);
+    }
+    expect((await verify()).passed).toBe(false);
+    await expect(readFile(join(f.cwd, "checks"))).rejects.toMatchObject({ code: "ENOENT" });
+    if (rejectSave) return;
+    expect((await retry(independent.jobId)).state).toBe("succeeded");
+    expect((await verify()).passed).toBe(true);
+    expect(await readFile(join(f.cwd, "checks"), "utf8")).toBe("1");
+  });
   it("query recovers current owner handles without replay or cross-owner data", async () => {
     const f = await fixture();
     const id = (await f.start("setTimeout(()=>{},2500)")).output.jobId;

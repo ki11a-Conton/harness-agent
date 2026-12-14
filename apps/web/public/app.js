@@ -621,7 +621,7 @@ function handleAgentEvent(event, view) {
     case "turn.failed": setRunning(false, view); setStatus("任务失败", "", view); errorLine(`任务失败：${errorText(payload.error)}`); break;
     case "model.started": setStatus("正在思考…", "running", view); break;
     case "model.delta": if (payload.kind === "tool_call") setStatus(`准备调用 ${payload.name ?? "工具"}…`, "running", view); break;
-    case "model.completed": setStatus("模型响应已完成", "", view); break;
+    case "model.completed": if (!payload.accountingOnly) setStatus("模型响应已完成", "", view); break;
     case "model.failed": errorLine(`模型错误：${errorText(payload.error)}`); break;
     case "text_delta": {
       if (typeof payload.text === "string" && typeof payload.messageId === "string") {

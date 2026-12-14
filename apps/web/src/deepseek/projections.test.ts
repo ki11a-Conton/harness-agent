@@ -268,7 +268,7 @@ describe("official DeepSeek Harness history projection", () => {
     for (const { event } of projection.records) client.assertEvent(event);
   });
 
-  it("C2 settles an incomplete visible answer at its failure fence without rewriting its followed prefix", () => {
+  it.each(["disconnect", "provider error"])("C2 settles an incomplete %s answer at its failure fence without rewriting its followed prefix", failure => {
     const f = fixture();
     f.message("user", "continue after an interrupted answer"); f.event("turn.started", { text: "continue after an interrupted answer" });
     f.event("model.started", { callId: "partial-call", stepId: "partial-step" });
@@ -276,6 +276,12 @@ describe("official DeepSeek Harness history projection", () => {
     const reconnect = f.project();
     f.event("model.delta", { kind: "text", text: "partial answer." });
     f.event("model.delta", { kind: "tool_call", name: "unexecuted_partial_intent" });
+    if (failure === "provider error") {
+      const accounting = f.event("model.completed", { callId: "partial-call", finishReason: "error", final: false,
+        accountingOnly: true, toolCalls: 0, usage: { inputTokens: 9, outputTokens: 4, source: "measured" } });
+      expect(f.project().sourceCursor).toBe(accounting.sequence);
+      expect(f.project().records.some(record => record.event.type === "assistant/message")).toBe(false);
+    }
     const followed = f.project();
     const incomplete = { reason: "model_error" as const, callId: "partial-call" as never };
     const answer = f.message("assistant", "Visible partial answer.", { incomplete, model: { providerId: "original-route", modelId: "original-model" } });

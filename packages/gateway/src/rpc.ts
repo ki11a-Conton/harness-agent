@@ -125,6 +125,13 @@ function requireParam(name: string, value: unknown): string {
   return value;
 }
 
+/** Check the original line, not a trimmed or truncated substitute. Hosts can
+ * prompt again before yielding the input queue back to the task composer. */
+export function questionAnswerProblem(text: string): string | undefined {
+  if (!text.trim() || text.length > 64_000 || text.includes("\0")) return "question answer must contain 1–64000 text characters";
+  return undefined;
+}
+
 /**
  * Bind the §84 method surface to an AgentRuntime. All side effects stay in
  * the runtime (which routes through ToolOrchestrator / PermissionEngine /
@@ -167,7 +174,8 @@ export function createRuntimeRpc(
       const input = params as { sessionId?: SessionId; turnId?: TurnId; askId: AskId; text: string };
       const askId = requireParam("askId", input.askId) as AskId;
       const text = requireParam("text", input.text);
-      if (!text.trim() || text.length > 64_000 || text.includes("\0")) throw new AgentError(errorInfo("INTERNAL_ERROR", "question answer must contain 1–64000 text characters"));
+      const problem = questionAnswerProblem(text);
+      if (problem !== undefined) throw new AgentError(errorInfo("INTERNAL_ERROR", problem));
       ctx.signal?.throwIfAborted();
       let sessionId = input.sessionId, turnId = input.turnId;
       if (sessionId === undefined && turnId === undefined) {

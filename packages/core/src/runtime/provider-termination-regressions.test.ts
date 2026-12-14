@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentDefinition, CheckpointData, CheckpointStore, VerificationResult } from "@ar/contracts";
-import { assertToolProtocol, buildCheckpoint, newAgentId, newCheckpointId, newWorkingState } from "@ar/contracts";
+import type { AgentDefinition, CheckpointData, CheckpointStore, SerializedChatMessage, VerificationResult } from "@ar/contracts";
+import { assertToolProtocol, buildCheckpoint, findSerializedWireIssues, newAgentId, newCheckpointId, newWorkingState } from "@ar/contracts";
 import { OpenAICompatibleProvider } from "@ar/model";
 import { AgentRuntime } from "./runtime.js";
 import { RunBudgetTracker } from "./run-budget.js";
@@ -29,7 +29,7 @@ class MemoryCheckpointStore implements CheckpointStore {
 }
 
 function setup(firstResponse: string[] | null) {
-  const fetch = vi.fn(async () => new Response(firstResponse === null ? null : firstResponse.join(""), {
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => new Response(firstResponse === null ? null : firstResponse.join(""), {
     status: 200, headers: { "content-type": "text/event-stream" },
   }));
   vi.stubGlobal("fetch", fetch);
@@ -93,12 +93,12 @@ describe("R1: incomplete native-provider output never reaches tools or successfu
     { name: "DONE without finish reason", suffix: ["data: [DONE]\n\n"] },
   ];
   for (const fixture of abnormal) {
-    it(`settles complete JSON read/write intents after ${fixture.name}, then permits a protocol-valid new turn`, async () => {
-      const env = setup([toolIntent, ...fixture.suffix]);
+    it(`audits rejected JSON intents after ${fixture.name} without replaying them to the next turn`, async () => {
+      const privateDelta = sse({ choices: [{ delta: { reasoning_content: "PRIVATE-REASONING" } }] });
+      const env = setup([stop]);
       // A normal response is available to a later turn, but an incomplete
       // response must not automatically call it in this turn.
-      env.fetch.mockResolvedValueOnce(new Response([toolIntent, ...fixture.suffix].join("")));
-      env.fetch.mockResolvedValue(new Response(stop));
+      env.fetch.mockResolvedValueOnce(new Response([privateDelta, toolIntent, ...fixture.suffix].join("")));
       const session = await env.runtime.createSession({ agent: env.agent, cwd: "/offline" });
       const turn = await env.runtime.startTurn(session.id, "first task");
       const outcome = await env.runtime.runTurn(session.id, turn.id, new AbortController().signal);
@@ -109,20 +109,51 @@ describe("R1: incomplete native-provider output never reaches tools or successfu
       expect(env.orchestrator.calls).toHaveLength(0);
       expect(env.verify).not.toHaveBeenCalled();
       const messages = await env.store.listMessages(session.id);
-      expect(messages.find((message) => message.role === "assistant")?.content).toBe("partial answer");
-      expect(messages.filter((message) => message.role === "tool").map((message) => message.toolCallId)).toEqual(["call_write", "call_read"]);
-      for (const message of messages.filter((message) => message.role === "tool")) expect(message.content).toContain("not executed");
+      const replies = messages.filter(message => message.role === "assistant" || message.role === "tool");
+      expect(replies).toMatchObject([{ role: "assistant", content: "partial answer", incomplete: { reason: "model_error" } }]);
+      expect(replies[0]!.toolCalls).toBeUndefined();
+      expect(replies[0]!.reasoningContent).toBeUndefined();
       expect(() => assertToolProtocol(messages)).not.toThrow();
       const firstEvents = await env.events.list(session.id);
       expect(firstEvents.some((event) => event.type === "verification.completed" || event.type === "turn.completed")).toBe(false);
-      expect(firstEvents.filter((event) => event.type === "model.completed")[0]?.payload.usage).toMatchObject({ inputTokens: 11, outputTokens: 7, source: "measured" });
+      expect(firstEvents.filter(event => event.type === "model.completed").map(event => event.payload))
+        .toMatchObject([{ callId: replies[0]!.incomplete!.callId, accountingOnly: true, final: false, finishReason: "error",
+          usage: { inputTokens: 11, outputTokens: 7, source: "measured" } }]);
+      // Each rejected id still has one not-executed receipt, but these are
+      // audit evidence, not assistant requests or synthetic tool messages.
+      expect(firstEvents.filter(event => event.type === "model.failed").map(event => event.payload))
+        .toMatchObject([{ messageId: replies[0]!.id, incomplete: replies[0]!.incomplete,
+          unexecutedToolCallIds: ["call_write", "call_read"] }]);
+      expect(JSON.stringify(firstEvents)).not.toMatch(/PRIVATE-REASONING|a\.txt|b\.txt/);
       const next = await env.runtime.startTurn(session.id, "next task");
       expect((await env.runtime.runTurn(session.id, next.id, new AbortController().signal)).status).toBe("completed");
       expect(env.fetch).toHaveBeenCalledTimes(2);
+      const wire = JSON.parse(String(env.fetch.mock.calls[1]![1].body)).messages as SerializedChatMessage[];
+      expect(findSerializedWireIssues(wire)).toEqual([]);
+      expect(wire.filter(message => message.role === "assistant" || message.role === "tool"))
+        .toEqual([{ role: "assistant", content: expect.stringMatching(/^partial answer\n\n\[Historical DATA: incomplete assistant response/) }]);
+      expect(JSON.stringify(wire)).not.toMatch(/PRIVATE-REASONING|call_write|call_read|a\.txt|b\.txt/);
       expect(env.orchestrator.calls).toHaveLength(0);
       expect(() => assertToolProtocol(env.store.messages)).not.toThrow();
     });
   }
+
+  it("audits each parsed rejected id once and omits unfinished argument fragments", async () => {
+    const moreCalls = sse({ choices: [{ delta: { tool_calls: [
+      { index: 2, id: "call_write", function: { name: "write_file", arguments: '{"path":"duplicate.txt"}' } },
+      { index: 3, id: "unfinished", function: { name: "read_file", arguments: '{"path":"unfinished.txt' } },
+    ] } }] });
+    const env = setup([toolIntent, moreCalls, sse({ error: { status: 503, message: "overloaded" } })]);
+    const session = await env.runtime.createSession({ agent: env.agent, cwd: "/offline" });
+    const turn = await env.runtime.startTurn(session.id, "task");
+    expect((await env.runtime.runTurn(session.id, turn.id, new AbortController().signal)).status).toBe("failed");
+    const events = await env.events.list(session.id);
+    expect(events.filter(event => event.type === "model.failed").map(event => event.payload.unexecutedToolCallIds))
+      .toEqual([["call_write", "call_read"]]);
+    expect(JSON.stringify(events)).not.toMatch(/duplicate\.txt|unfinished\.txt/);
+    expect(env.fetch).toHaveBeenCalledTimes(1);
+    expect(env.orchestrator.calls).toHaveLength(0);
+  });
 
   it.each([
     { name: "content filter", parts: [sse({ choices: [{ delta: { content: "partial answer" }, finish_reason: "content_filter" }] })] },

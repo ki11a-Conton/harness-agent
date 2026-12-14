@@ -564,9 +564,11 @@ export class SqliteRuntimeStore
       .run(prompt.id, prompt.sessionId, prompt.status, prompt.admittedAt, docOf(prompt));
   }
 
+  // Match the live queue and JSONL inbox: FIFO is insertion order, not the
+  // wall clock. Promotion and consumption update the original row in place.
   async listPending(sessionId: SessionId): Promise<AdmittedPrompt[]> {
     const rows = this.db
-      .prepare("SELECT doc FROM inbox WHERE session_id = ? AND status = 'pending' ORDER BY admitted_at")
+      .prepare("SELECT doc FROM inbox WHERE session_id = ? AND status = 'pending' ORDER BY rowid")
       .all(sessionId);
     return rows.map((row) => parseDoc<AdmittedPrompt>(row.doc, "inbox prompt"));
   }
@@ -576,7 +578,7 @@ export class SqliteRuntimeStore
   async listRecoverable(sessionId: SessionId): Promise<AdmittedPrompt[]> {
     const rows = this.db
       .prepare(
-        "SELECT doc FROM inbox WHERE session_id = ? AND status IN ('pending', 'promoted') ORDER BY admitted_at",
+        "SELECT doc FROM inbox WHERE session_id = ? AND status IN ('pending', 'promoted') ORDER BY rowid",
       )
       .all(sessionId);
     return rows.map((row) => parseDoc<AdmittedPrompt>(row.doc, "inbox prompt"));
@@ -584,7 +586,7 @@ export class SqliteRuntimeStore
 
   async listAll(sessionId: SessionId): Promise<AdmittedPrompt[]> {
     const rows = this.db
-      .prepare("SELECT doc FROM inbox WHERE session_id = ? ORDER BY admitted_at")
+      .prepare("SELECT doc FROM inbox WHERE session_id = ? ORDER BY rowid")
       .all(sessionId);
     return rows.map((row) => parseDoc<AdmittedPrompt>(row.doc, "inbox prompt"));
   }

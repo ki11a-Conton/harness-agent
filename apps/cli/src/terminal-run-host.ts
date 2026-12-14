@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { questionAnswerProblem } from "@ar/gateway";
 import type { CommandDeps } from "./commands.js";
 
 /** One persistent input queue also supports piped approval answers. EOF denies
@@ -46,8 +47,10 @@ export function createTerminalRunHost(): NonNullable<CommandDeps["runHost"]> & {
         }
         if (signal.aborted) return undefined;
         const value = lines.shift();
-        if (value === undefined || value.trim()) return value;
-        process.stderr.write("Enter an answer, or press Ctrl-C to cancel this task.\n");
+        if (value === undefined) return undefined;
+        const problem = questionAnswerProblem(value);
+        if (problem === undefined) return value;
+        process.stderr.write(`${problem} (no NUL). Try again, or press Ctrl-C to cancel this task.\n`);
       }
     },
     close() { process.off("SIGINT", interrupt); rl.close(); },

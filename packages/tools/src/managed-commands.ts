@@ -559,8 +559,22 @@ export class ManagedCommands {
                 ? "cancelled"
                 : "failed";
         await this.save();
-        if (job.record.state === "succeeded" && previous)
-          previous.supersededBy = job.record.id;
+        if (job.record.state === "succeeded") {
+          // A retry may itself fail. Only after the successful exit is
+          // durable, reconcile its explicit chain, not other matching jobs.
+          // Keep every original exit and point back to the actual success.
+          let ancestor = previous;
+          while (
+            ancestor &&
+            ancestor.owner === job.owner &&
+            ancestor.signature === job.signature &&
+            !ancestor.supersededBy &&
+            ["failed", "timed_out"].includes(this.state(ancestor))
+          ) {
+            ancestor.supersededBy = job.record.id;
+            ancestor = ancestor.supersedes ? this.jobs.get(ancestor.supersedes) : undefined;
+          }
+        }
       } catch (err) {
         job.record.state = "unknown";
         job.result = {
@@ -667,7 +681,7 @@ export class ManagedCommands {
   }
   /** A verifier cannot promote active, failed, unknown or involuntarily
    * cancelled jobs. An exact same-command successful repair resolves its
-   * predecessor; an explicit service shutdown can finish without exit 0. */
+   * linked failures; an explicit service shutdown can finish without exit 0. */
   verifier(delegate: Verifier): Verifier {
     return {
       verify: async (task, context) => {

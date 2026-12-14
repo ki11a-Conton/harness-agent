@@ -308,3 +308,34 @@ it("labels PowerShell quoting and falls back to data for multiline text or nonpe
   expect(JSON.parse(fallback!.slice(fallback!.indexOf("{"))).argv.at(-1)).toBe(command);
   expect(chatResumeLines(session, { doctor: {} }).join("\n")).not.toContain("--resume");
 });
+
+it("labels an explicit provider error as incomplete after reopening", async () => {
+  const cwd = await root(), dataDir = await root();
+  const text = "Checks passed. 中文🙂\n";
+  const error = { code: "MODEL_ERROR" as const, message: "stream interrupted", retryable: false, safeToRetry: false };
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text(text), [
+    { type: "started", timestamp: 0 },
+    { type: "text_delta", text, timestamp: 0 },
+    { type: "completed", timestamp: 0, result: { finishReason: "error", text, error } },
+  ]]);
+  const first = await createDefaultDeps({ cwd, dataDir, provider });
+  let session: Session;
+  try {
+    first.chatHost = scriptedHost(["check once", "check twice", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(1);
+    session = (await first.store.listSessions())[0]!;
+    expect((await first.store.listTurns(session.id)).map(turn => turn.status)).toEqual(["completed", "failed"]);
+  } finally { await first.close?.(); }
+
+  const second = await createDefaultDeps({ cwd, dataDir, provider });
+  try {
+    const host = scriptedHost(["/quit"]); second.chatHost = host;
+    const result = await runCommand(["chat", cwd, "--resume", session!.id], second);
+    expect(result.exitCode, result.lines.join("\n")).toBe(0);
+    expect(host.output.filter(line => line.startsWith("agent"))).toEqual([`agent: ${text}`, `agent [incomplete]: ${text}`]);
+    const replies = (await second.store.listMessages(session!.id)).filter(message => message.role === "assistant");
+    expect(replies.map(message => message.content)).toEqual([text, text]);
+    expect(replies[1]!.incomplete?.reason).toBe("model_error");
+    expect(provider.calls).toHaveLength(2);
+  } finally { await second.close?.(); }
+});

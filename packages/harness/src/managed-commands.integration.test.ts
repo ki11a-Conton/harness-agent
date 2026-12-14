@@ -465,3 +465,75 @@ it("quiet long command polls advance real observation tokens without triggering 
     }
   }
 });
+
+it.each([true, false])("reconciles linked failures but still requires independent verification (pass: %s)", async pass => {
+  const code = "const fs=require('node:fs');const value=fs.readFileSync('source','utf8');" +
+    "fs.appendFileSync('attempts',value+';');if(value!=='fixed')process.exitCode=7";
+  const receipts: Array<{ jobId: string; state: string; exitCode: number; supersedes?: string }> = [];
+  let next: "start" | "observe" | "repair" = "start";
+  const provider: ModelProvider = {
+    id: "managed-host-offline",
+    listModels: async () => [{ id: "scripted", capabilities: { contextWindowTokens: 128000 } }],
+    createClient: () => ({
+      async *generate(request) {
+        if (next === "repair") {
+          next = "start";
+          yield* ScriptedModelProvider.toolCall("write_file", {
+            path: "source", content: receipts.length === 1 ? "partial" : "fixed",
+          });
+          return;
+        }
+        if (next === "start") {
+          next = "observe";
+          yield* ScriptedModelProvider.toolCall("exec_start", {
+            command: process.execPath, args: ["-e", code], yieldMs: 0,
+            ...(receipts.length ? { supersedes: receipts.at(-1)!.jobId } : {}),
+          });
+          return;
+        }
+        const message = request.messages.findLast(m => m.role === "tool")!;
+        const envelope = JSON.parse(message.content);
+        const receipt = envelope.output ?? envelope;
+        if (receipt.state === "running") {
+          yield* ScriptedModelProvider.toolCall("exec_poll", {
+            jobId: receipt.jobId, pollToken: receipt.pollToken, waitMs: 5000,
+          });
+          return;
+        }
+        receipts.push(receipt);
+        if (receipt.state === "failed") next = "repair";
+        yield* ScriptedModelProvider.text("Check attempt " + receipts.length);
+      },
+    }),
+  };
+  const f = await create(true, "finish", {
+    // Test the retry chain under the existing turn budget without charging
+    // ten scripted model steps for disk journal latency on busy CI hosts.
+    dataDir: undefined,
+    modelProvider: provider,
+    task: {
+      id: "repair-chain", goal: "Repair and verify the source",
+      completionPolicy: { requiresVerification: true },
+      verification: [{
+        kind: "command", command: process.execPath,
+        args: ["-e", "const fs=require('node:fs');fs.appendFileSync('checks','1');" +
+          `if(fs.readFileSync('source','utf8')!=='${pass ? "fixed" : "fully-fixed"}')process.exitCode=8`],
+      }],
+    },
+  });
+  try {
+    const result = await f.run();
+    expect(await readFile(join(f.cwd, "attempts"), "utf8")).toBe("RELATED;partial;fixed;");
+    expect(receipts.map(r => [r.state, r.exitCode, r.supersedes])).toEqual([
+      ["failed", 7, undefined], ["failed", 7, receipts[0]!.jobId], ["succeeded", 0, receipts[1]!.jobId],
+    ]);
+    const events = await f.h.events.list(f.session.id);
+    expect(result.grade, result.error?.message).toBe(pass ? "verified_complete" : "verification_failed");
+    expect(events.filter(e => e.type === "verification.failed").map(e => e.payload.attempt)).toEqual(pass ? [1, 2] : [1, 2, 3]);
+    expect(await readFile(join(f.cwd, "checks"), "utf8")).toBe("1");
+    expect(events.filter(e => e.type === "verification.step_completed").map(e => e.payload.passed)).toEqual([pass]);
+    expect(events.filter(e => e.type === "verification.completed")).toHaveLength(pass ? 1 : 0);
+  } finally {
+    await f.close();
+  }
+});
