@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { newEventId, type AgentEvent, type ModelRequest, type SessionId, type ToolDefinition, type ToolExecutionContext, type ToolResult } from "@ar/contracts";
 import type { Harness } from "@ar/harness";
 import { fail, keys, object, string } from "./events.js";
-import { createSessionMetadataStore } from "./metadata.js";
+import { createSessionMetadataStore, type SessionMetadata } from "./metadata.js";
 import { sessionMetadataTool, type SessionHost } from "./session.js";
 import { controlsSchema, defaultControls, permissionPresets, type Goal, type SessionControls } from "./controls-state.js";
 
@@ -18,6 +18,11 @@ const signal = () => new AbortController().signal;
 // Retain legacy revision-number claims on restart. New round claims use a
 // separate namespace so they cannot collide with a legacy numeric receipt.
 const isGoalRequestId = (id: string) => /^goal-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-(?:round-)?[1-9]\d*$/u.test(id);
+
+const goalPromptIdsOf = (receipts: SessionMetadata["requests"]) =>
+  new Set(Object.entries(receipts).filter(([requestId]) => isGoalRequestId(requestId)).map(([, receipt]) => receipt.promptId));
+const dispatchableGoal = (state: SessionControls) =>
+  state.goal?.phase === "active" && !["draft", "review"].includes(state.plan.status) ? state.goal : undefined;
 
 /** Human controls live in the Web owner. Every mutation uses its private
  * Orchestrator; project effects still traverse the original frozen tool binding,
@@ -95,7 +100,7 @@ export function createControlsService(host: ControlsHost) {
         if (ancestor === undefined) { ancestorRestricted = true; break; }
         parent = ancestor.parentId;
       }
-      const goalPromptIds = new Set(Object.entries(receipts).filter(([requestId]) => isGoalRequestId(requestId)).map(([, receipt]) => receipt.promptId));
+      const goalPromptIds = goalPromptIdsOf(receipts);
       const goalPrompt = context.turnId === undefined ? undefined : (await host.harness.inbox.listAll(id as SessionId)).find(prompt => prompt.promotedTurnId === context.turnId && goalPromptIds.has(prompt.id));
       const staleGoal = goalPrompt !== undefined && (state.goal?.phase !== "active" || receipts[state.goal.pending?.requestId ?? ""]?.promptId !== goalPrompt.id);
       const restricted = ancestorRestricted || staleGoal || state.permission === "read-only" || ["draft", "review"].includes(state.plan.status);
@@ -253,10 +258,13 @@ export function createControlsService(host: ControlsHost) {
   /** Admission guard runs under the SAME owner lock as pause/edit/clear. */
   async function beforePrompt(id: string, requestId: string) {
     if (closed) fail("gateway/cancelled", "Session controls are closed");
-    if ((await read(id)).compaction?.pending) (await host.resolveHarness(id)).context.pipeline.requestCompaction(host.nativeSessionId(id));
-    if (!isGoalRequestId(requestId)) return;
-    const goal = (await read(id)).goal;
-    if (goal?.phase !== "active" || goal.pending?.requestId !== requestId) fail("goal/stale-dispatch", "Goal continuation was paused or changed before admission");
+    const state = await read(id);
+    // Plan mode can begin between the driver's reservation and this admission.
+    // Defer the same durable claim, without spending another round on resume.
+    if (isGoalRequestId(requestId) && dispatchableGoal(state)?.pending?.requestId !== requestId) {
+      fail("goal/stale-dispatch", "Goal continuation was paused or changed before admission");
+    }
+    if (state.compaction?.pending) (await host.resolveHarness(id)).context.pipeline.requestCompaction(host.nativeSessionId(id));
   }
   async function drive() {
     for (const externalId of activeGoals) {
@@ -265,8 +273,8 @@ export function createControlsService(host: ControlsHost) {
       const row = await host.harness.store.getSession(id as SessionId);
       if (row === undefined || row.status === "failed" || row.parentId !== undefined) { activeGoals.delete(id); continue; }
       const claim = await serial(id, async () => {
-        const state = await read(id), goal = state.goal;
-        if (goal?.phase !== "active" || ["draft", "review"].includes(state.plan.status)) return;
+        const goal = dispatchableGoal(await read(id));
+        if (goal === undefined) return;
         const turns = await host.harness.store.listTurns(id);
         if (turns.some(turn => ["waiting_for_user", "waiting_for_approval"].includes(turn.status))) return;
         const inbox = await host.harness.inbox.listAll(id);
@@ -346,9 +354,14 @@ export function createControlsService(host: ControlsHost) {
       if (!["turn.completed", "turn.failed", "turn.cancelled"].includes(event.type)) return;
       consumedCompactions.delete(event.sessionId);
       const action = serial(event.sessionId, async () => {
-        const state = await read(event.sessionId);
+        const details = await store.read(event.sessionId), state = details.controls ?? defaultControls();
         if (state.compaction?.running) await write(event.sessionId, data => { data.compaction!.running = false; });
         if (event.type !== "turn.completed" || state.plan.status !== "draft" && state.plan.status !== "review") return;
+        // A goal admitted before /plan on can still settle. Keep its answer in
+        // history, but never promote that turn to a human-reviewable plan.
+        const goalIds = goalPromptIdsOf(details.requests);
+        if (goalIds.size && event.turnId !== undefined && (await host.harness.inbox.listAll(event.sessionId))
+          .some(prompt => prompt.promotedTurnId === event.turnId && goalIds.has(prompt.id))) return;
         const messages = await host.harness.store.listMessages(event.sessionId);
         const content = messages.filter(message => message.turnId === event.turnId && message.role === "assistant" && message.contextCheckpoint === undefined && !message.toolCalls?.length).map(message => message.content).filter(Boolean).join("\n\n").slice(0, 32000);
         if (content) await write(event.sessionId, data => { data.plan = { status: "review", revision: data.plan.revision + 1, content }; });
