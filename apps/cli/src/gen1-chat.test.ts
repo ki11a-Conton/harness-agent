@@ -523,6 +523,34 @@ it("labels PowerShell quoting and falls back to data for multiline text or nonpe
   expect(chatResumeLines(session, { doctor: {} }).join("\n")).not.toContain("--resume");
 });
 
+it("distinguishes a capped answer from an identical normal one after restart without replaying either", async () => {
+  const cwd = await root(), dataDir = await root(), text = "Checks passed. 中文🙂\n";
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text(text), [
+    { type: "started", timestamp: 0 },
+    { type: "completed", timestamp: 0, result: { finishReason: "length", text, reasoningContent: "private capped reasoning" } },
+  ]]);
+  const first = await createDefaultDeps({ cwd, dataDir, provider });
+  let session: Session;
+  try {
+    first.chatHost = scriptedHost(["one", "two", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(0);
+    session = (await first.store.listSessions())[0]!;
+  } finally { await first.close?.(); }
+
+  const second = await createDefaultDeps({ cwd, dataDir, provider });
+  try {
+    const before = await second.store.listMessages(session!.id);
+    const host = scriptedHost(["/reply", "/quit"]); second.chatHost = host;
+    expect((await runCommand(["chat", cwd, "--continue"], second)).exitCode).toBe(0);
+    expect(host.output.filter(line => line.startsWith("agent"))).toEqual(["agent: " + text, "agent [incomplete]: " + text]);
+    expect(host.output).toContain("reply: no final answer for the latest turn");
+    expect(before.filter(message => message.role === "assistant").map(message => message.content)).toEqual([text, text]);
+    expect(JSON.stringify(before)).not.toContain("private capped reasoning");
+    expect(await second.store.listMessages(session!.id)).toEqual(before);
+    expect(provider.calls).toHaveLength(2);
+  } finally { await second.close?.(); }
+});
+
 it("labels an explicit provider error as incomplete after reopening", async () => {
   const cwd = await root(), dataDir = await root();
   const text = "Checks passed. 中文🙂\n";

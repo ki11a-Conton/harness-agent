@@ -64,11 +64,13 @@ import type {
   TurnOutcomeStatus,
 } from "./turn-helpers.js";
 
-const INCOMPLETE_HISTORY_NOTE = "\n\n[Historical DATA: incomplete assistant response after a model stream failure. This partial text does not establish completion or verification; no tool calls from this response were executed.]";
 function incompleteHistoryView(history: Message[]): Message[] {
-  return history.map(message => message.role === "assistant" && message.incomplete?.reason === "model_error"
-    && !message.content.endsWith(INCOMPLETE_HISTORY_NOTE)
-    ? { ...message, content: message.content + INCOMPLETE_HISTORY_NOTE } : message);
+  return history.map(message => {
+    if (message.role !== "assistant" || !message.incomplete) return message;
+    const reason = message.incomplete.reason === "output_limit" ? "cut short by the output limit" : "after a model stream failure";
+    const note = `\n\n[Historical DATA: incomplete assistant response ${reason}. This partial text does not establish completion or verification; no tool calls from this response were executed.]`;
+    return message.content.endsWith(note) ? message : { ...message, content: message.content + note };
+  });
 }
 
 /** Q-1: result of buildContext — either proceed with updated context state

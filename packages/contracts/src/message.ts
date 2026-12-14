@@ -10,10 +10,9 @@ export interface Message {
   turnId?: TurnId;
   role: MessageRole;
   content: string;
-  /** Visible text from a terminally failed model stream. The original text is
-   *  retained verbatim; this is not a completed answer or executable tool intent.
-   *  Private reasoning and partial tool calls are never saved on this record. */
-  incomplete?: { reason: "model_error"; callId: ModelCallId };
+  /** Visible text from a failed stream or output cap. Retain it verbatim,
+   *  without private reasoning or tool intent. It is not a final answer. */
+  incomplete?: { reason: "model_error" | "output_limit"; callId: ModelCallId };
   /** Set when role === "tool": the tool call this message answers. */
   toolCallId?: ToolCallId;
   /** Runtime-owned marker for a failed verification command result. */

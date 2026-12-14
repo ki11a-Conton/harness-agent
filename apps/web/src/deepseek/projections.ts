@@ -275,7 +275,8 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
         }
         const usage = usageOf(event.payload.usage);
         if (usage !== undefined) chunk(event.timestamp, { type: "usage", usage });
-        chunk(event.timestamp, { type: "finish", reason: finishReasonOf(incomplete ? "error" : event.payload.finishReason, event.payload.error) });
+        const reason = message.incomplete?.reason === "model_error" ? "error" : event.payload.finishReason;
+        chunk(event.timestamp, { type: "finish", reason: finishReasonOf(reason, event.payload.error) });
         const attempt = active;
         const settled = append("assistant/message", message.createdAt, {
           turn: attempt.turn, step: attempt.step, message: wireMessage, stream: attempt.stream,
@@ -384,7 +385,14 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
         }
         break;
       case "model.completed":
-        if (event.payload.purpose === "compaction" || event.payload.accountingOnly === true) break;
+        if (event.payload.purpose === "compaction") break;
+        if (event.payload.accountingOnly === true) {
+          if (event.payload.finishReason !== "length") break; // model.failed settles stream errors.
+          // No visible prefix: close the metered attempt, not a blank message.
+          const usage = usageOf(event.payload.usage);
+          if (usage !== undefined) chunk(event.timestamp, { type: "usage", usage });
+          finishAttempt(event.timestamp, { kind: "max-tokens" });
+        }
         for (const message of anchored) publishMessage(message, event, message.role === "assistant" && plan.modelMessages.has(message.id));
         appendHarnessEvent(append, event);
         break;
@@ -536,7 +544,9 @@ function planMessageAnchors(input: SessionProjectionInput): AnchorPlan {
       else anchor(index, event);
     }
     if (event.type === "model.completed" && event.payload.purpose !== "compaction" && event.payload.accountingOnly !== true) {
-      const index = find(message => message.role === "assistant" && message.incomplete === undefined && message.turnId === event.turnId
+      const index = find(message => message.role === "assistant" && message.turnId === event.turnId
+        && (message.incomplete === undefined || (message.incomplete.reason === "output_limit"
+          && event.payload.finishReason === "length" && message.incomplete.callId === event.payload.callId))
         && (typeof event.payload.text !== "string" || message.content === event.payload.text)
         && (typeof event.payload.toolCalls !== "number" || (message.toolCalls?.length ?? 0) === event.payload.toolCalls));
       if (index === undefined) barriers.add(event.sequence);
