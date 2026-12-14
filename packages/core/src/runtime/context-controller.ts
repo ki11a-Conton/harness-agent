@@ -44,7 +44,7 @@ import type { ContextPipeline, InstructionDiscoveryOptions } from "@ar/context";
 import { protectedFieldsMissing, checkpointView, historySummaryRequest, renderHistoryCheckpoint } from "@ar/context";
 import { AgentState } from "../state/agent-state.js";
 import { protectToolOutputText } from "./tool-output-security.js";
-import { historyCarryover } from "./history-carryover.js";
+import { historyCarryover, planCarryover } from "./history-carryover.js";
 import type { RecoveryPolicy } from "../recovery/recovery.js";
 import {
   activeUserMessages,
@@ -576,6 +576,19 @@ export class ContextController {
               await this.deps.emit(sessionId, "run.limit_reached", { limit: "maxTokens", used: beforeTokens, reason: "upstream-context-overflow" }, turnId);
               return { action: "finish", outcome: await this.deps.finishTurn(ctx, "failed", state, working,
                 errorInfo("RESOURCE_LIMIT", "Upstream context overflow cannot be reduced while preserving active user input; shorten the task or use a larger model context."), "context_limit", toolLedger) };
+            }
+            // Only use spare headroom after selecting the checkpoint, user
+            // messages and complete tool batches. Never enlarge a reduced
+            // view back to its pre-compaction size or trigger another summary.
+            if (history[0]?.contextCheckpoint && (working.pending.length || working.plan.length)) {
+              const used = pipeline.estimateMessageTokens(history);
+              const room = Math.min(targetHeadroom, compaction ? compaction.beforeTokens - 1 : Infinity) - used;
+              const note = planCarryover(history, turnId, working, Math.min(256, room),
+                messages => pipeline.estimateMessageTokens(messages), protect);
+              if (note) {
+                history = [history[0], note, ...history.slice(1)];
+                if (compaction) compaction.afterTokens = pipeline.estimateMessageTokens(history);
+              }
             }
           }
           if (built.compacted) {
