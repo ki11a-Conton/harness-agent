@@ -362,3 +362,75 @@ it("recovers distant failed edits from one authorized reread and rejects a stale
   expect(writes.count).toBe(1);
   expect(await readFile(f.path, "utf8")).toBe((content + "// later\n").replace("head", "title").replace(/return \d/g, "return 3"));
 });
+
+it("suggests a guarded replacement check on a miss without inferring presence, revealing text or bypassing read permission", async () => {
+  const first = { oldText: "exports.alpha = 1;", newText: "exports.alpha = 2;" };
+  const second = { oldText: "exports.beta = 1;", newText: "exports.beta = 2;" };
+  const responses = [];
+  for (const current of [first.newText, "// different content"]) {
+    const f = await fixture(current + "\n" + second.oldText + "\n");
+    const registry = new ToolRegistry();
+    registry.register(editFileTool); registry.register(readFileTool);
+    const tools = new ToolOrchestrator({ registry, workspaceRoot: f.root });
+    const invoke = (name: string, args: Record<string, unknown>, deny = false) => {
+      const id = newToolCallId(), ctx = f.context;
+      return tools.execute({ id, sessionId: ctx.sessionId, turnId: ctx.turnId, agentId: ctx.agentId,
+        call: { id, name, args: { path: "code.ts", ...args } } }, deny
+        ? { ...ctx, permissions: { rules: [{ action: "read", resource: "file", effect: "deny" }] } } : ctx);
+    };
+    const failure = await invoke("edit_file", { expectedSha256: f.expectedSha256, edits: [second, first] });
+    expect(failure.status).toBe("failed");
+    expect(failure.evidence).toBeUndefined();
+    expect(failure.output).toBeUndefined();
+    expect(failure.error?.message).toContain("edits[1]");
+    expect(failure.error?.message).toMatch(/read_file.*anchor.*newText/);
+    expect(failure.error?.message).not.toMatch(/alpha|beta|different|offset=|[a-f0-9]{64}/);
+    responses.push(failure.error!.message.replace(f.path, "code.ts"));
+    const check = { anchor: first.newText, versioned: true };
+    expect((await invoke("read_file", check, true)).status).toBe("denied");
+    expect(writes.count).toBe(0);
+    expect(await readFile(f.path, "utf8")).toBe(f.content);
+    const read = await invoke("read_file", check);
+    if (current !== first.newText) {
+      expect(read.status).toBe("failed");
+      expect(read.output).toBeUndefined();
+      continue;
+    }
+    const page = read.output as { sha256: string; anchorStartLine: number; content: string };
+    expect(page.content).toBe(first.newText + "\n" + second.oldText);
+    expect(page.anchorStartLine).toBe(1);
+    const guarded = { expectedSha256: page.sha256, edits: [second] };
+    writes.path = "";
+    await writeFile(f.path, f.content + "// external\n");
+    writes.path = f.path;
+    const stale = await invoke("edit_file", guarded);
+    expect(stale.error?.message).toContain("version changed");
+    expect(stale.error?.message).not.toContain("newText");
+    expect(writes.count).toBe(0);
+    const fresh = await invoke("read_file", check);
+    const retry = await invoke("edit_file", { ...guarded, expectedSha256: (fresh.output as typeof page).sha256 });
+    expect(retry.status).toBe("success");
+    expect(writes.count).toBe(1);
+    expect(await readFile(f.path, "utf8")).toBe(first.newText + "\n" + second.newText + "\n// external\n");
+  }
+  expect(responses[0]).toBe(responses[1]);
+});
+
+it("does not imply a replacement at another site satisfied a selected edit", async () => {
+  const f = await fixture("// active\nreturn current;\n// example\nreturn proposed;\n");
+  const edit = { oldText: "return previous;", newText: "return proposed;" };
+  const guard = { path: f.path, expectedSha256: f.expectedSha256 };
+  const single = await editFileTool.execute({ ...guard, ...edit }, f.context);
+  expect(single.status).toBe("failed");
+  expect(single.error?.message).toContain("matching text alone does not prove completion");
+  const check = await readFileTool.execute({ path: f.path, versioned: true, anchor: edit.newText }, f.context);
+  expect(check.output).toMatchObject({ anchorStartLine: 4, content: "// example\nreturn proposed;" });
+  for (const args of [{ ...edit, occurrence: 1 }, { ...edit, replaceAll: true }, { ...edit, newText: "" },
+    { edits: [{ ...edit, startLine: 2 }] }, { ...edit, expectedSha256: undefined }]) {
+    const result = await editFileTool.execute({ ...guard, ...args }, f.context);
+    expect(result.status).toBe("failed");
+    expect(result.error?.message).not.toContain("newText");
+  }
+  expect(writes.count).toBe(0);
+  expect(await readFile(f.path, "utf8")).toBe(f.content);
+});

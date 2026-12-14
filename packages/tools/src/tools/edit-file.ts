@@ -2,6 +2,7 @@ import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { errorInfo } from "@ar/contracts";
+import { validReadAnchor } from "../read-anchor.js";
 import { applyBatchReplace, applyLineRange, applyReplace, lineDiff, MAX_BATCH_EDITS, type TextEdit } from "../edit.js";
 import {
   assertFileVersion, decodeEditableUtf8, fileSha256, readRegularFileBytes, writeRegularFileUtf8,
@@ -169,6 +170,15 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
               ? "One block has matching context around a changed line."
               : "One block matches after ignoring leading and trailing spaces and tabs.";
             hint = `. No writes made. ${reason} Inspect this path using read_file with offset=${res.reread.offset}, limit=${res.reread.limit}, versioned=true before retrying.`;
+          } else if (res.missingAnchorIndex !== undefined && input.expectedSha256 && !input.replaceAll && input.occurrence === undefined) {
+            // Only consult the submitted edit here. Presence and location require
+            // a separate authorized read, even if the caller knows the version.
+            const entry = input.edits?.[res.missingAnchorIndex];
+            const replacement = entry?.newText ?? input.newText;
+            if (entry?.startLine === undefined && replacement && validReadAnchor(replacement)) {
+              hint = ". No writes made. For a whole-line replacement, try read_file with versioned=true and anchor set to the missing edit's newText."
+                + " Confirm the intended site; matching text alone does not prove completion. Recalculate remaining edits from the fresh read.";
+            }
           }
           return {
             status: "failed",

@@ -312,6 +312,7 @@ it.each([
   { mode: "window", args: { scan: "window", limit: 1 } },
   { mode: "ranges", args: { ranges: firstRange } },
   { mode: "versioned ranges", args: { versioned: true, ranges: firstRange } },
+  { mode: "versioned anchor", args: { versioned: true, anchor: "old" } },
 ])("discards a $mode read across a same-size overwrite and allows a fresh read", async ({ args }) => {
   const path = join(cwd, "target.txt");
   const before = "old\n" + "a".repeat(90000);
@@ -374,6 +375,7 @@ it.each([
   { mode: "page", args: { limit: 1 } },
   { mode: "versioned page", args: { versioned: true, limit: 1 } },
   { mode: "versioned ranges", args: { ranges: firstRange, versioned: true } },
+  { mode: "versioned anchor", args: { anchor: "old", versioned: true } },
 ])("does not keep following appends during a $mode scan", async ({ args }) => {
   const path = join(cwd, "target.txt");
   const block = "a\n".repeat(32768);
@@ -393,6 +395,7 @@ it.each([
   { mode: "full", args: { versioned: true } },
   { mode: "window", args: { scan: "window", offset: 40000 } },
   { mode: "ranges", args: { ranges: [{ startLine: 40000, endLine: 40000 }] } },
+  { mode: "versioned anchor", args: { versioned: true, anchor: "a" } },
 ])("distinguishes truncation during a $mode read from a stable EOF", async ({ args }) => {
   const path = join(cwd, "target.txt");
   await fs.writeFile(path, "a\n".repeat(40000));
@@ -420,5 +423,94 @@ it("honors cancellation while rechecking the path and closes the descriptor", as
   expect(result.status).toBe("cancelled");
   expect(result.output).toBeUndefined();
   expect(result.evidence).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it("reads one exact block with neighboring lines and the raw version, preserving BOM, whitespace and mixed EOLs", async () => {
+  const file = "\ufeffhead\r\nx\n\tline🙂\r\n汉字\nnext\r\nunrelated";
+  await fs.writeFile(join(cwd, "target.txt"), file);
+  const meter = measureReads();
+  const result = await invoke({ versioned: true, anchor: "\tline🙂\n汉字" });
+  expect(result.status).toBe("success");
+  expect(result.output).toEqual({
+    path: join(cwd, "target.txt"), bytes: Buffer.byteLength(file), sha256: createHash("sha256").update(file).digest("hex"),
+    anchorStartLine: 3, anchorEndLine: 4, startLine: 2, endLine: 5, content: "x\n\tline🙂\r\n汉字\nnext",
+  });
+  expect(meter.bytes()).toBe(Buffer.byteLength(file));
+  expect(meter.handles).toHaveLength(1);
+  expect(meter.handles[0]?.fd).toBe(-1);
+  const first = await invoke({ versioned: true, anchor: "head\r\n" });
+  expect(first.output).toMatchObject({ anchorStartLine: 1, anchorEndLine: 1, content: "\ufeffhead\r\nx" });
+  const last = await invoke({ versioned: true, anchor: "unrelated" });
+  expect(last.output).toMatchObject({ anchorStartLine: 6, endLine: 6, content: "next\r\nunrelated" });
+});
+
+it.each([
+  ["duplicate", "value\nx\nvalue\n", "value", /ambiguous/i],
+  ["overlapping", "x\nx\nx", "x\nx", /ambiguous/i],
+  ["partial", "// value\n", "value", /not found/i],
+  ["whitespace", " value \n", "value", /not found/i],
+  ["missing final LF", "x\nvalue", "value\n", /not found/i],
+  ["invalid UTF-8", Buffer.from([0xff, 10, 97]), "a", /utf-?8/i],
+  ["binary", "value\n\0", "value", /binary/i],
+  ["oversize", "value\n" + "a".repeat(256 * 1024), "value", /too_large/i],
+  ["too many lines", "value\n" + "\n".repeat(8192), "value", /8192/],
+] as const)("returns no excerpt or digest for %s", async (_name, content, anchor, why) => {
+  await fs.writeFile(join(cwd, "target.txt"), content);
+  const result = await invoke({ versioned: true, anchor });
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toMatch(why);
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+});
+
+it("never clips the anchor and drops oversize neighboring lines under the raw content budget", async () => {
+  await fs.writeFile(join(cwd, "target.txt"), "z".repeat(60000) + "\n🙂\r\n汉字\n" + "b".repeat(60000));
+  const args = { versioned: true, anchor: "🙂\n汉字" };
+  const exact = await invoke({ ...args, maxBytes: 12 });
+  expect(exact.output).toMatchObject({ content: "🙂\r\n汉字", startLine: 2, endLine: 3 });
+  const short = await invoke({ ...args, maxBytes: 11 });
+  expect(short.status).toBe("failed");
+  expect(short.error?.message).toContain("maxBytes");
+  expect(short.output).toBeUndefined();
+});
+
+it("skips invalid anchor requests, denied reads, ignored directories and escapes without opening files", async () => {
+  await fs.writeFile(join(cwd, "target.txt"), "value\n");
+  await fs.mkdir(join(cwd, "node_modules"));
+  await fs.writeFile(join(cwd, "node_modules", "x"), "value\n");
+  const meter = measureReads();
+  const args = { versioned: true, anchor: "value" };
+  for (const extra of [{ versioned: false }, { offset: 1 }, { limit: 1 }, { scan: "window" }, { ranges: firstRange },
+    { anchor: " ".repeat(3) }, { anchor: "v".repeat(4097) }, { anchor: "a\n".repeat(33) }]) {
+    expect((await invoke({ ...args, ...extra })).error?.code).toBe("TOOL_SCHEMA_ERROR");
+  }
+  expect((await invoke(args, { deny: true })).status).toBe("denied");
+  expect((await invoke({ ...args, path: "../escape" })).status).toBe("denied");
+  expect((await invoke({ ...args, path: "node_modules/x" })).status).toBe("failed");
+  expect(meter.handles).toHaveLength(0);
+});
+
+it.skipIf(process.platform === "win32")("refuses anchor search through selected file and directory aliases", async () => {
+  await fs.mkdir(join(cwd, "src"));
+  await fs.writeFile(join(cwd, "src", "target"), "value\n");
+  await fs.symlink(join(cwd, "src"), join(cwd, "alias"));
+  await fs.symlink(join(cwd, "src", "target"), join(cwd, "alias-file"));
+  const meter = measureReads();
+  for (const path of ["alias-file", "alias/target"]) {
+    expect((await invoke({ path, anchor: "value", versioned: true })).status).toBe("failed");
+  }
+  expect(meter.handles).toHaveLength(0);
+});
+
+it("cancels during the anchor scan without returning an excerpt or version", async () => {
+  const controller = new AbortController();
+  await fs.writeFile(join(cwd, "target.txt"), "value\n" + "x".repeat(90000));
+  const meter = measureReads(() => controller.abort());
+  const read = await invoke({ anchor: "value", versioned: true }, { signal: controller.signal });
+  expect(read.status).toBe("cancelled");
+  expect(read.output).toBeUndefined();
+  expect(read.evidence).toBeUndefined();
+  expect(meter.bytes()).toBeLessThanOrEqual(65536);
   expect(meter.handles[0]?.fd).toBe(-1);
 });

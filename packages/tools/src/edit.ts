@@ -50,6 +50,8 @@ export interface ApplyResult {
   ambiguous?: true;
   /** Diagnostic read window only; it never authorizes a replacement. */
   reread?: EditReadWindow;
+  /** Index into the submitted batch, or zero for a single missing anchor. */
+  missingAnchorIndex?: number;
   rereadRanges?: { editIndex: number; startLine: number; endLine: number }[];
   error?: string;
 }
@@ -278,7 +280,7 @@ export function applyReplace(
   }
   if (matched === 0) {
     return {
-      ok: false, content, count: 0, matched, error: "anchor not found",
+      ok: false, content, count: 0, matched, error: "anchor not found", missingAnchorIndex: 0,
       reread: createEditLocator(view.text)(anchor, includesBom)?.window,
     };
   }
@@ -323,7 +325,8 @@ function selectedLineOffsets(text: string, lines: Set<number>): Map<number, numb
 export function applyBatchReplace(content: string, edits: readonly TextEdit[]): ApplyResult {
   // Keep the original failure if a later edit cannot join the recovery request.
   let firstMiss: ApplyResult | undefined;
-  const fail = (error: string): ApplyResult => firstMiss ?? { ok: false, content, count: 0, matched: 0, error };
+  const fail = (error: string, missingAnchorIndex?: number): ApplyResult =>
+    firstMiss ?? { ok: false, content, count: 0, matched: 0, error, missingAnchorIndex };
   if (!Array.isArray(edits) || edits.length === 0 || edits.length > MAX_BATCH_EDITS) {
     return fail(`edits must contain 1..${MAX_BATCH_EDITS} replacements`);
   }
@@ -365,7 +368,7 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
     const first = view.text.indexOf(anchor, firstOffset);
     if (first < 0 || first > lastStart || (includesBom && first !== 0)) {
       const where = edit.startLine === undefined ? "" : ` on line ${edit.startLine}`;
-      const miss = fail(`edits[${editIndex}] anchor not found${where} in the original snapshot`);
+      const miss = fail(`edits[${editIndex}] anchor not found${where} in the original snapshot`, editIndex);
       locate ??= createEditLocator(view.text);
       const location = locate(anchor, includesBom, edit.startLine);
       if (!location || location.bytes > remaining) return miss;
