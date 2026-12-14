@@ -125,6 +125,10 @@ export function createSessionService(host: SessionHost) {
     signal.throwIfAborted();
     const requestIds: Record<string, string> = {};
     const inbox = await host.harness.inbox.listAll(id);
+    // A queued copy of the same text may predate another followup's start.
+    // A durable binding rules out that turn, regardless of receipt order.
+    const boundFollowupTurns = new Set(inbox.flatMap(item =>
+      item.kind === "followup" && item.promotedTurnId !== undefined ? [item.promotedTurnId] : []));
     let admissionBarrier: number | undefined;
     for (const [requestId, receipt] of Object.entries(details.requests)) {
       let prompt: AdmittedPrompt | undefined;
@@ -148,7 +152,8 @@ export function createSessionService(host: SessionHost) {
           // The actor appends turn.started before bindPromotion. Hold that
           // unbound suffix so a follow subscriber never sees a user message
           // whose rpcId changes after its durable owner binding lands.
-          const started = events.find(event => event.type === "turn.started" && event.payload.text === prompt!.text
+          const started = events.find(event => event.type === "turn.started" && event.turnId !== undefined
+            && !boundFollowupTurns.has(event.turnId) && event.payload.text === prompt!.text
             && event.timestamp >= prompt!.admittedAt && messages.some(message => message.role === "user"
               && message.turnId === event.turnId && message.askId === undefined && message.content === prompt!.text));
           if (started !== undefined) admissionBarrier = Math.min(admissionBarrier ?? Infinity, started.sequence);

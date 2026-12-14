@@ -199,6 +199,51 @@ it("holds an unbound queue promotion instead of changing an already followed pro
   controller.abort(); await stream.return?.();
 });
 
+it("reconnects to the running followup even when an identical prompt is still queued", async () => {
+  let releaseFirst!: () => void, releaseSecond!: () => void;
+  const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+  const provider = new ScriptedModelProvider([
+    (async function* () { await first; yield* ScriptedModelProvider.text("Initial response"); })(),
+    (async function* (): AsyncIterable<ModelEvent> {
+      yield { type: "text_delta", text: "In progress", timestamp: 0 };
+      await second;
+      yield { type: "completed", result: { finishReason: "stop", text: "In progress" }, timestamp: 0 };
+    })(),
+    ScriptedModelProvider.text("Final response"),
+  ]);
+  const stack = await setup(provider);
+  const address = { kind: "session", sessionId: stack.id };
+  const snapshot = async () => {
+    const stream = stack.service.stream("session/follow", { request: { address, assistantStream: true } }, stack.signal)[Symbol.asyncIterator]();
+    type RecordFrame = { event: { type: string; data: { source?: { rpcId?: string } } } };
+    try { return (await stream.next()).value as { records: RecordFrame[]; assistantStream: unknown }; }
+    finally { await stream.return?.(); }
+  };
+  const userIds = (page: Awaited<ReturnType<typeof snapshot>>) => page.records
+    .filter(record => record.event.type === "user/message").map(record => record.event.data.source?.rpcId);
+  try {
+    await stack.call("session/prompt", { ...send(stack.id, "initial"), content: [{ type: "text", text: "Start" }] });
+    await eventually(async () => provider.calls, calls => calls.length === 1);
+    await stack.call("session/prompt", send(stack.id, "second"));
+    await stack.call("session/prompt", send(stack.id, "third"));
+    releaseFirst();
+    await eventually(() => stack.harness.events.list(stack.id), events => events.some(event => event.type === "model.delta" && event.payload.text === "In progress"));
+    const live = await snapshot();
+    expect(userIds(live)).toEqual(["initial", "second"]);
+    expect(live.assistantStream).toMatchObject({ activeAttempt: { turn: 2, stream: [
+      { chunk: { type: "block-start" } }, { chunk: { type: "text-delta", text: "In progress" } },
+    ] } });
+    expect(await stack.call("session/codingStatus", { address })).toMatchObject({ status: "running" });
+    releaseSecond();
+    await eventually(() => stack.harness.store.listTurns(stack.id), turns => turns.length === 3 && turns.every(turn => turn.status === "completed"));
+    const done = await snapshot();
+    expect(userIds(done)).toEqual(["initial", "second", "third"]);
+    expect(done.records.slice(0, live.records.length)).toEqual(live.records);
+    expect(provider.calls).toHaveLength(3);
+  } finally { releaseFirst(); releaseSecond(); }
+});
+
 it("treats prototype-shaped request ids as durable own identities without poisoning metadata", async () => {
   const provider = new ScriptedModelProvider([ScriptedModelProvider.text("one"), ScriptedModelProvider.text("two")]);
   const stack = await setup(provider);
