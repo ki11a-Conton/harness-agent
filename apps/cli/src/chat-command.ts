@@ -1,6 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import type { Session } from "@ar/contracts";
 import type { AgentSummary } from "@ar/gateway";
+import { chatTurns } from "./chat-turns.js";
 import { runSessionTurn, type CommandDeps, type CommandResult } from "./commands.js";
 import { chatReply } from "./chat-reply.js";
 import { chatResumeLines } from "./chat-resume.js";
@@ -115,6 +116,15 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
     for (;;) {
       const text = await host.readMessage();
       if (text === undefined || text.trim() === "/quit" || text.trim() === "/exit") break;
+      if (/^\/turns\b/iu.test(text.trim())) {
+        if (text.trim() !== "/turns") host.write("usage: /turns");
+        else {
+          try { for (const line of await chatTurns(session, deps)) host.write(line); }
+          catch { host.write("turns unavailable: could not read session history"); }
+        }
+        continue;
+      }
+      if (text.trim() === "/help") host.write("/turns  List the last 10 turns with status and recorded outcome grade.");
       if (!text.trim()) continue;
       if (text.trim() === "/reply") {
         try { host.write(await chatReply(session, deps)); }

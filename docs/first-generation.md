@@ -31,6 +31,10 @@
 node /path/to/harness-agent-1.9.0/agent.mjs chat . --verify "npm test"
 ```
 
+当前源码版中，在 `agent chat` 的 `you>` 提示符下输入 `/turns`，可查看当前会话最近 10 轮的开始时间（UTC）、状态、已记录的完成等级、终止原因和回合 ID。按记录的开始时间倒序排列，同一毫秒按 ID 升序。等级来自回合最终记录，不是最近一次检查结果；`completed` 不代表验证通过，缺少记录时显示 `not recorded`。
+
+这个只读索引参考了 [Pi 的会话树](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md#tree-fork-and-clone)。它不显示消息正文，不把分叉时复制的历史算成新回合，也不会切换分支、调用模型或重跑工具。
+
 `chat` 默认使用 coding-v1 和 `~/.harness-agent` 持久目录；`--data-dir` 或 `HARNESS_DATA_DIR` 可覆盖。`/help`、`/status`、`/new`、`/quit` 管理会话；每次写入、执行及校验仍逐次审批，输入 `allow` 仅批准该操作，`deny` 或 EOF 拒绝。Ctrl-C 取消当前任务并保留会话。退出提示给出会话 ID，可重启后继续：
 
 ```sh
