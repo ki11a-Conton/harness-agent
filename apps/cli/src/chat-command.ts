@@ -88,7 +88,10 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
       if (resolve(previous.cwd) !== options.cwd) throw new Error(`session belongs to project ${JSON.stringify(previous.cwd)}; select that directory to resume`);
       session = await deps.rpc.request("session.resume", { sessionId: previous.id }) as Session;
       const history = await deps.store.listMessages(session.id);
-      for (const message of history.filter(message => message.role === "user" || message.role === "assistant" && message.content)) {
+      for (const message of history) {
+        // Compaction handoffs also have the assistant role, but are not replies.
+        if (message.contextCheckpoint !== undefined) continue;
+        if (message.role !== "user" && (message.role !== "assistant" || !message.content)) continue;
         const speaker = message.role === "user" ? "you" : message.incomplete ? "agent [incomplete]" : "agent";
         host.write(`${speaker}: ${message.content}`);
       }
