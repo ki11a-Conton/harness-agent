@@ -81,6 +81,48 @@ it("--continue opens only the most recently updated root in the requested projec
   } finally { await second.close?.(); }
 });
 
+it.each(["model", "extractive"] as const)("keeps %s checkpoints in model context but not in the resumed chat transcript", async source => {
+  const cwd = await root(), dataDir = await root();
+  await writeFile(join(cwd, "notes.txt"), "Prior observations about this small project.\n".repeat(200));
+  const requests: ModelRequest[] = [];
+  const answer = "Context checkpoint: this is a real reply.";
+  const provider = stableProvider(new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("read_file", { path: "notes.txt" }),
+    // Trigger a real compaction without depending on the default token budget.
+    [{ type: "error", timestamp: 0, error: { code: "CONTEXT_OVERFLOW", message: "context full", retryable: false, safeToRetry: false } }],
+    ScriptedModelProvider.text(source === "model" ? "Read the earlier notes." : ""),
+    ScriptedModelProvider.text(answer),
+    ScriptedModelProvider.text("Continued."),
+  ]), requests);
+  const first = await createDefaultDeps({ cwd, dataDir, provider });
+  let id: Session["id"];
+  try {
+    first.chatHost = scriptedHost(["read notes", "/quit"]);
+    expect((await runCommand(["chat", cwd], first)).exitCode).toBe(0);
+    id = (await first.store.listSessions())[0]!.id;
+  } finally { await first.close?.(); }
+
+  const second = await createDefaultDeps({ cwd, dataDir, provider });
+  try {
+    const before = await second.store.listMessages(id!);
+    const checkpoint = before.find(message => message.contextCheckpoint?.source === source);
+    expect(checkpoint?.role).toBe("assistant");
+    const calls = requests.length;
+    for (const selector of [["--continue"], ["--resume", id!]]) {
+      const host = scriptedHost(["/reply", "/quit"]); second.chatHost = host;
+      expect((await runCommand(["chat", cwd, ...selector], second)).exitCode).toBe(0);
+      expect(host.output.filter(line => line.startsWith("you:") || line.startsWith("agent"))).toEqual(["you: read notes", "agent: " + answer]);
+      expect(host.output).toContain("reply:\n" + answer);
+      expect(requests).toHaveLength(calls);
+      expect(await second.store.listMessages(id!)).toEqual(before);
+    }
+    second.chatHost = scriptedHost(["continue", "/quit"]);
+    expect((await runCommand(["chat", cwd, "--continue"], second)).exitCode).toBe(0);
+    expect(requests).toHaveLength(calls + 1);
+    expect(requests.at(-1)!.messages).toContainEqual(checkpoint);
+  } finally { await second.close?.(); }
+});
+
 it("--continue includes an empty /new but never guesses across projects, ties or unusable roots", async () => {
   const cwd = await root(), otherCwd = await root(), dataDir = await root();
   const provider = new ScriptedModelProvider([]);
