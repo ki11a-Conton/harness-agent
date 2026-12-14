@@ -18,6 +18,7 @@ import { READONLY_TOOL_NAMES } from "../tool-names.js";
 import { workerAgentDefinition } from "../worker-agent.js";
 import { createDelegationTools } from "../delegation-tools.js";
 import { DefaultChildWorkspaceManager } from "../workspace-manager.js";
+import { FOCUS_POLICY, singleTestTarget } from "../verification-focus.js";
 import type { HarnessConfig, HarnessFeatureFlags } from "../config.js";
 
 /** Mutable refs the composition root binds AFTER the runtime exists
@@ -51,6 +52,8 @@ export function composeTools(
   const memoryEnabled = features.memory || config.memory?.enabled === true;
   const productionTools = createProductionTools({
     networkMode: () => "deny",
+    verificationTarget: config.agentPromptPolicy?.version === FOCUS_POLICY
+      ? singleTestTarget(config.task?.verification) : undefined,
     localJsDefinition: config.localJsDefinition,
     availableTools: () => registry.names(),
     workspaceRoot: () => cwd,

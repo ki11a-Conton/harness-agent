@@ -25,6 +25,8 @@ export function getSharedRepoMapResolver(): RepoMapResolver {
 export interface ProductionToolDeps {
   /** Off unless requested by the host. Does not add a new default tool. */
   localJsDefinition?: boolean;
+  /** A single literal relative test path. Never advertised or searched for. */
+  verificationTarget?: string;
   /** repo_map resolver; defaults to a shared process-local instance so the
    *  cache is reused by every production host in this process. */
   repoMapResolver?: RepoMapResolver;
@@ -36,6 +38,24 @@ export interface ProductionToolDeps {
   /** Host wiring facts (plan.md P0-7 output additions). */
   workspaceRoot?: () => string;
   harnessProfile?: () => string;
+}
+
+/** Only annotate evidence the ordinary search already returned. Do not
+ * reorder hits, rescue a missing/omitted path, or copy command bytes. */
+function focusedSearch(deps: ProductionToolDeps): typeof searchFilesTool {
+  const target = deps.verificationTarget;
+  if (!target) return searchFilesTool;
+  return { ...searchFilesTool, async execute(input, context) {
+    const result = await searchFilesTool.execute(input, context);
+    const output = result.output;
+    if (result.status !== "success" || !input.includeSummary || input.mode === "similar"
+        || deps.workspaceRoot?.() !== context.cwd || !output || Array.isArray(output)
+        || !output.summary.complete || output.hits.length > 128) return result;
+    const index = output.hits.indexOf(target);
+    if (index < 0 || Buffer.byteLength(JSON.stringify(output)) > 16_384) return result;
+    const summary = { ...output.summary, verificationTargetIndex: index };
+    return { ...result, output: { ...output, summary } };
+  } };
 }
 
 /** Canonical production tool profile (plan.md P0-5): the exact order the
@@ -77,7 +97,7 @@ export function createProductionTools(deps: ProductionToolDeps): ToolDefinition[
     readFileTool,
     writeFileTool,
     editFileTool,
-    searchFilesTool,
+    focusedSearch(deps),
     grepSearchTool,
     repoTreeTool,
     deps.localJsDefinition === true ? symbolSearchWithDefinition : symbolSearchTool,

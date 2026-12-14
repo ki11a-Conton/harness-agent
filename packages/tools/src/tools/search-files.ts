@@ -15,6 +15,8 @@ export interface SearchFilesInput {
 }
 
 export interface FileSearchSummary {
+  /** Optional host hint: position in hits, not execution or a verdict. */
+  verificationTargetIndex?: number;
   complete: boolean;
   limitReached: boolean;
   unreadableDirectories?: number;

@@ -1,3 +1,4 @@
+import { FOCUS_GUIDANCE, FOCUS_POLICY } from "./verification-focus.js";
 import { buildCodingSystemPrompt, buildCodingV2SystemPrompt, CODING_PROMPT_VERSION, CODING_PROMPT_V2 } from "@ar/agents";
 import { createProductionTools } from "@ar/tools";
 import { PRODUCTION_TOOL_NAMES, READONLY_TOOL_NAMES } from "./tool-names.js";
@@ -32,6 +33,10 @@ export function createCodingPromptPolicy(version: "coding-v1" | "coding-v2" = "c
 /** Shared CLI/Web opt-in. Legacy is the unchanged baseline; quality promotion
  * requires a real paired evaluation, independently of engineering acceptance. */
 export function resolveAgentPromptPolicy(value?: string): AgentPromptPolicy | undefined {
+  if (value === FOCUS_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    return Object.freeze({ ...base, version: FOCUS_POLICY, primary: base.primary + "\n\n" + FOCUS_GUIDANCE });
+  }
   if (value === undefined || value === "legacy") return undefined;
   if (value === CODING_PROMPT_VERSION) return createCodingPromptPolicy();
   if (value === CODING_PROMPT_V2) return createCodingPromptPolicy(CODING_PROMPT_V2);
