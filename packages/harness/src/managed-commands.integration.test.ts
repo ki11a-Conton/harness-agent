@@ -1,4 +1,5 @@
 import { mkdtemp, realpath, readFile, writeFile, rm, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type ServerResponse } from "node:http";
@@ -27,6 +28,7 @@ async function heldCommand() {
   });
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hold`;
   return {
+    loopback: true,
     code: `const fs=require('node:fs');fs.appendFileSync('starts','1');fs.writeFileSync('started','1');fs.writeFileSync('process-pid',String(process.pid));require('node:http').get(${JSON.stringify(url)},response=>{response.resume();response.on('end',()=>{fs.writeFileSync('complete','1');console.log('CHECK_OK')})}).on('error',error=>{console.error(error);process.exitCode=1});`,
     release: () => {
       released = true;
@@ -55,11 +57,12 @@ async function create(
   enabled: boolean,
   mode: "finish" | "premature" | "cancel" = "finish",
   overrides: Record<string, unknown> = {},
-  duration = 900,
   controlled?: {
     code: string;
+    loopback?: boolean;
     observe?: (token: number) => void;
     ready?: (deadlineAt: number) => Promise<void>;
+    afterRead?: (request: ModelRequest, jobId: string) => Promise<void>;
     pollWaitMs?: (token: number) => number;
   },
 ) {
@@ -74,9 +77,7 @@ async function create(
   await writeFile(join(cwd, "source"), "RELATED");
   const code =
     controlled?.code ??
-    "const fs=require('node:fs');fs.appendFileSync('starts','1');fs.writeFileSync('started','1');setTimeout(()=>{fs.writeFileSync('complete','1');console.log('CHECK_OK')}," +
-      duration +
-      ")";
+    "const fs=require('node:fs');fs.appendFileSync('starts','1');fs.writeFileSync('started','1');setTimeout(()=>{fs.writeFileSync('complete','1');console.log('CHECK_OK')},0)";
   const provider: ModelProvider = {
     id: "managed-host-offline",
     listModels: async () => [
@@ -109,6 +110,7 @@ async function create(
           await controlled.ready(
             turn.startedAt + (h.config.limits?.maxDurationMs ?? 10000),
           );
+        if (step === 3 && controlled?.afterRead) await controlled.afterRead(request, jobId);
         controlled?.observe?.(pollToken);
         if (step === 1)
           yield* ScriptedModelProvider.toolCall(
@@ -149,7 +151,7 @@ async function create(
       memory: false,
     },
     limits: { maxDurationMs: 10000, maxToolCalls: 15 },
-    ...(controlled
+    ...(controlled?.loopback
       ? {
           sandboxPolicy: {
             filesystem: {
@@ -201,7 +203,7 @@ async function create(
 it("default-off leaves the old tool list, prompt and blocking execution unchanged", async () => {
   // Isolate blocking exec from state fsync latency within the same 10 s
   // budget. The next case exercises the persistent command journal.
-  const f = await create(false, "finish", { dataDir: undefined }, 0);
+  const f = await create(false, "finish", { dataDir: undefined });
   try {
     expect(f.h.managedCommands).toBeUndefined();
     expect(f.h.registry.has("exec_start")).toBe(false);
@@ -242,14 +244,60 @@ it("default-off leaves the old tool list, prompt and blocking execution unchange
   }
 });
 it("real production runtime performs start -> read -> poll -> original command verification", async () => {
-  const f = await create(true);
+  // Keep the real on-disk command journal and checkpoints. Use the SQLite
+  // runtime store so JSONL event fsyncs don't consume the 5s job / 10s turn.
+  // The child must span the source read; a fixed sleep doesn't prove overlap.
+  let childReady = false, sourceSeen = false, journalActive = false;
+  const f = await create(true, "finish", { dataStore: "sqlite" }, {
+    code: `
+      const fs = require("node:fs");
+      fs.appendFileSync("starts", "1");
+      fs.writeFileSync("started", "1");
+      const timer = setInterval(() => {
+        if (!fs.existsSync("read-ack")) return;
+        clearInterval(timer);
+        fs.writeFileSync("complete", "1");
+        console.log("CHECK_OK");
+      }, 10);
+    `,
+    ready: async (deadlineAt) => {
+      while (!existsSync(join(f.cwd, "started"))) {
+        if (Date.now() >= deadlineAt) throw new Error("Managed child never started");
+        await delay(10);
+      }
+      childReady = true;
+    },
+    afterRead: async (request, jobId) => {
+      const lastTool = request.messages.filter((m) => m.role === "tool").at(-1);
+      sourceSeen = lastTool?.content.includes("RELATED") === true;
+      if (!childReady || !sourceSeen) throw new Error("Missing source read after child startup");
+      const journal = JSON.parse(
+        await readFile(join(f.cwd, "state/managed-commands-v1.json"), "utf8"),
+      );
+      journalActive = journal.length === 1 && journal[0].id === jobId && journal[0].state === "running";
+      if (!journalActive) throw new Error("Missing active command journal entry for the source read");
+      if (existsSync(join(f.cwd, "complete"))) throw new Error("Child completed before read acknowledgement");
+      await writeFile(join(f.cwd, "read-ack"), "1");
+    },
+  });
   try {
     expect(f.h.agents[0]!.tools.allow).toContain("exec_poll");
     expect(f.h.agents[0]!.systemPrompt).toContain("not completion");
     const result = await f.run();
-    expect(result.status).toBe("completed");
+    expect(result.status, JSON.stringify({
+      code: result.error?.code, terminationReason: result.terminationReason,
+      elapsedMs: Date.now() - f.turn.startedAt, toolCalls: result.toolCalls,
+      childReady, sourceSeen, journalActive,
+      readAcknowledged: existsSync(join(f.cwd, "read-ack")),
+      complete: existsSync(join(f.cwd, "complete")),
+    })).toBe("completed");
+    expect(result.grade).toBe("verified_complete");
     expect(await readFile(join(f.cwd, "starts"), "utf8")).toBe("1");
     const events = await f.h.events.list(f.session.id);
+    const successfulTools = events
+      .filter((e) => e.type === "tool.completed" && e.payload.status === "success")
+      .map((e) => e.payload.tool);
+    expect(successfulTools.slice(0, 3)).toEqual(["exec_start", "read_file", "exec_poll"]);
     expect(
       events.some(
         (e) =>
@@ -283,7 +331,6 @@ it("a premature model completion cannot verify an active command and the finite 
         limits: { maxDurationMs: 10000, maxToolCalls: 15 },
         maxIterationsPerTurn: 4,
       },
-      900,
       controlled,
     );
     const result = await f.run();
@@ -323,7 +370,7 @@ it("owner cancellation after a returned start cleans up before the turn acknowle
     }
   };
   try {
-    f = await create(true, "cancel", {}, 900, {
+    f = await create(true, "cancel", {}, {
       ...controlled,
       ready: async (deadlineAt) => {
         await controlled.waitUntilConnected(deadlineAt);
@@ -381,7 +428,6 @@ it("quiet long command polls advance real observation tokens without triggering 
         // disk durability. The other cases retain the real persistent journal.
         dataDir: undefined,
       },
-      900,
       {
         ...controlled,
         // First prove the actual child is connected and quiet, then collect
