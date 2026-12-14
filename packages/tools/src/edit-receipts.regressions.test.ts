@@ -204,3 +204,49 @@ it("counts a changed batch entry separately from an identical plain-text entry",
   expect(f.writes()).toBe(1);
   expect(await fs.readFile(f.path, "utf8")).toBe("keep\nend");
 });
+
+it.each([
+  {
+    name: "same-line and adjacent matches",
+    body: "tag tag\ntag\nkeep\nlast tag",
+    replacement: "X",
+    expected: "X X\nX\nkeep\nlast X",
+    replacements: 4,
+    diff: ["- tag tag", "- tag", "- last tag", "+ X X", "+ X", "+ last X"],
+  },
+  {
+    name: "line insertion with a BOM and local terminators",
+    body: "\ufefftag\r\nkeep🙂\nmore\r\ntag\n",
+    replacement: "one\ntwo",
+    expected: "\ufeffone\r\ntwo\r\nkeep🙂\nmore\r\none\ntwo\n",
+    replacements: 2,
+    diff: ["- \ufefftag\r", "- tag", "+ \ufeffone\r", "+ two\r", "+ one", "+ two"],
+  },
+  {
+    name: "multiline anchors consuming their own CRLF or LF",
+    body: "tag\r\nkeep\nmore\ntag\nend",
+    anchor: "tag\n",
+    replacement: "",
+    expected: "keep\nmore\nend",
+    replacements: 2,
+    diff: ["- tag\r", "- tag"],
+  },
+])("guarded replaceAll reports only changed lines for $name", async ({ body, anchor, replacement, replacements, diff, expected }) => {
+  const f = await fixture(body);
+  const result = await f.edit({ profile: "strict", replaceAll: true, oldText: anchor ?? "tag", newText: replacement });
+  expect(result.status).toBe("success");
+  expect(f.writes()).toBe(1);
+  expect(await fs.readFile(f.path)).toEqual(Buffer.from(expected));
+  expect(result.output).toMatchObject({ sha256: digest(expected), replacements, diff });
+});
+
+it("shares the replaceAll preview budget across distant changes without counting untouched lines", async () => {
+  const lines = Array.from({ length: 9 }, (_, i) => "old " + i);
+  const body = lines.join("\nsame\nsame\n");
+  const f = await fixture(body);
+  const result = await f.edit({ oldText: "old", newText: "new", replaceAll: true });
+  expect(result.output?.diff).toEqual([
+    ...lines.slice(0, 6).map(line => "- " + line), "…9 line(s) removed",
+    ...lines.slice(0, 6).map(line => "+ " + line.replace("old", "new")), "…9 line(s) added",
+  ]);
+});

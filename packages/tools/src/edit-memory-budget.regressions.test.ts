@@ -51,16 +51,19 @@ async function checkDenseEdit(eol: string) {
 it("edits eight million short lines and returns a bounded receipt inside a 64MiB Node heap", () => checkDenseEdit("\n"));
 it("edits four million CRLF lines and returns a bounded receipt inside a 64MiB Node heap", () => checkDenseEdit("\r\n"));
 
-it.each(["line range", "last occurrence", "replace all"] as const)("edits a dense generated file by %s inside a 64 MiB Node heap", async mode => {
+it.each(["line range", "last occurrence", "replace all", "spaced replace all"] as const)("edits a dense generated file by %s inside a 64 MiB Node heap", async mode => {
   const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "ar-edit-offsets-")));
   const target = join(root, "generated.txt");
-  const count = 8_000_000;
+  const spaced = mode === "spaced replace all";
+  const all = mode === "replace all" || spaced;
+  const count = spaced ? 2_000_000 : 8_000_000;
   const range = mode === "line range";
-  const body = range ? "MARKER=1;\n" + "\n".repeat(12_000_000) : "a".repeat(count);
-  const expected = range ? body.replace("MARKER=1;", "MARKER=2;") : mode === "replace all" ? "b".repeat(count) : "a".repeat(count - 1) + "b";
+  const body = range ? "MARKER=1;\n" + "\n".repeat(12_000_000) : (spaced ? "a\n_\n" : "a").repeat(count);
+  const expected = range ? body.replace("MARKER=1;", "MARKER=2;")
+    : all ? (spaced ? "b\n_\n" : "b").repeat(count) : "a".repeat(count - 1) + "b";
   const edit = range
     ? { lineStart: 1, lineEnd: 1, replacement: "MARKER=2;" }
-    : { oldText: "a", newText: "b", ...(mode === "replace all" ? { replaceAll: true } : { occurrence: count }) };
+    : { oldText: "a", newText: "b", ...(all ? { replaceAll: true } : { occurrence: count }) };
   try {
     await fs.writeFile(target, body);
     const program = `
@@ -92,7 +95,12 @@ it.each(["line range", "last occurrence", "replace all"] as const)("edits a dens
     const child = await execute(process.execPath,
       ["--max-old-space-size=64", "--input-type=module", "-e", program, target, root, JSON.stringify(edit)],
       { timeout: 20000, maxBuffer: 64 * 1024 });
-    expect(JSON.parse(child.stdout)).toMatchObject(range ? { replacedLines: 1 } : { replacements: mode === "replace all" ? count : 1 });
+    const receipt = JSON.parse(child.stdout);
+    expect(receipt).toMatchObject(range ? { replacedLines: 1 } : { replacements: all ? count : 1 });
+    if (spaced) expect(receipt.diff).toEqual([
+      ...Array(6).fill("- a"), "…2000000 line(s) removed",
+      ...Array(6).fill("+ b"), "…2000000 line(s) added",
+    ]);
     expect(child.stderr).toBe("");
     expect(Buffer.compare(await fs.readFile(target), Buffer.from(expected))).toBe(0);
   } finally {
