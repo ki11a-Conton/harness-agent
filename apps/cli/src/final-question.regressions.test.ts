@@ -120,3 +120,75 @@ it("actual CLI restart continues a question after a committed write and retains 
     expect(await second.store.listTurns(session.id)).toHaveLength(1); expect(await readFile(join(cwd, "app.txt"), "utf8")).toBe("actual edited file\n");
   } finally { await second.close?.(); }
 });
+
+it("keeps a corrected terminal answer on the original turn instead of starting another task", async () => {
+  const cwd = await root(), dataDir = await root(), requests: ModelRequest[] = [];
+  const input = new PassThrough(), output = new PassThrough();
+  const host = createTerminalChatHost({ input, output, error: output });
+  const deps = await createDefaultDeps({ cwd, dataDir, provider: provider([ask(), ScriptedModelProvider.text("done")], requests) });
+  deps.chatHost = host;
+  try {
+    input.end(`implement target\n${"x".repeat(64_001)}\nblue\n/quit\n`);
+    expect((await runCommand(["chat", cwd], deps)).exitCode).toBe(0);
+    const session = (await deps.store.listSessions())[0]!;
+    const turns = await deps.store.listTurns(session.id);
+    expect(turns.map(turn => turn.status)).toEqual(["completed"]);
+    expect((await deps.store.listMessages(session.id)).filter(message => message.role === "user")
+      .map(message => message.content)).toEqual(["implement target", "[user reply to your question]\nblue"]);
+    expect(await deps.askUserStore!.listPending(session.id)).toEqual([]);
+    expect(requests).toHaveLength(2);
+    expect(output.read().toString().match(/answer> /g)).toHaveLength(2);
+  } finally { host.close(); await deps.close?.(); }
+});
+
+it("keeps the same question at EOF after invalid input and retries an invalid answer on restart", async () => {
+  const cwd = await root(), dataDir = await root(), requests: ModelRequest[] = [];
+  const run = async (lines: string, sessionId?: Session["id"]) => {
+    const input = new PassThrough(), output = new PassThrough();
+    const host = createTerminalChatHost({ input, output, error: output });
+    const deps = await createDefaultDeps({ cwd, dataDir,
+      provider: provider([sessionId ? ScriptedModelProvider.text("done") : ask()], requests) });
+    deps.chatHost = host;
+    try {
+      input.end(lines);
+      const result = await runCommand(["chat", cwd, ...(sessionId ? ["--resume", sessionId] : [])], deps);
+      const session = (await deps.store.listSessions())[0]!;
+      return { result, session, log: output.read().toString(), turns: await deps.store.listTurns(session.id),
+        pending: await deps.askUserStore!.listPending(session.id), replies: (await deps.store.listMessages(session.id)).filter(m => m.askId) };
+    } finally { host.close(); await deps.close?.(); }
+  };
+  const first = await run("implement target\nbad\0answer\n");
+  expect(first.result.exitCode).toBe(1);
+  expect(first.log).toContain("status: waiting_for_user");
+  expect(first.pending).toHaveLength(1);
+  expect(first.replies).toHaveLength(0);
+  expect(requests).toHaveLength(1);
+  const second = await run("bad\0answer\n  green  \n/quit\n", first.session.id);
+  expect(second.result.exitCode).toBe(0);
+  expect(second.turns).toMatchObject([{ id: first.turns[0]!.id, status: "completed" }]);
+  expect(second.replies).toMatchObject([{ askId: first.pending[0]!.id, content: "[user reply to your question]\n  green  " }]);
+  expect(second.pending).toHaveLength(0);
+  expect(requests).toHaveLength(2);
+});
+
+it("still enforces the original line limit at session.answer without terminal checks", async () => {
+  const cwd = await root(), dataDir = await root();
+  const deps = await createDefaultDeps({ cwd, dataDir, provider: provider([ask()], []) });
+  try {
+    const result = await runCommand(["run", cwd, "implement target"], deps);
+    expect(result.lines).toContain("status: waiting_for_user");
+    const session = (await deps.store.listSessions())[0]!;
+    const pending = (await deps.askUserStore!.listPending(session.id))[0]!;
+    const answer = (text: string) => deps.rpc.request("session.answer", {
+      sessionId: session.id, turnId: pending.turnId, askId: pending.id, text,
+    });
+    const exact = "/docs/" + "x".repeat(63_994);
+    for (const invalid of ["   ", "bad\0answer", exact + " "]) {
+      await expect(answer(invalid)).rejects.toMatchObject({
+        info: { code: "INTERNAL_ERROR", message: "question answer must contain 1–64000 text characters" },
+      });
+    }
+    await expect(answer(exact)).resolves.toMatchObject({ resumed: true });
+    expect((await deps.askUserStore!.get(pending.id))!.answerText).toBe(exact);
+  } finally { await deps.close?.(); }
+});

@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
+import { questionAnswerProblem } from "@ar/gateway";
 import type { CommandDeps } from "./commands.js";
 
 /** A single input owner routes lines to either the composer or one approval.
@@ -64,8 +65,9 @@ export function createTerminalChatHost(options: { input?: Readable; output?: Wri
             error.write("answer> ");
             const value = await read(signal);
             if (value === undefined || signal.aborted) return undefined;
-            if (value.trim()) return value;
-            error.write("Enter an answer, or press Ctrl-C to cancel this task.\n");
+            const problem = questionAnswerProblem(value);
+            if (problem === undefined) return value;
+            error.write(`${problem} (no NUL). Try again, or press Ctrl-C to cancel this task.\n`);
           }
         },
       };
