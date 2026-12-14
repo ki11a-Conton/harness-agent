@@ -155,7 +155,10 @@ function replayCheckpointBudget(checkpoint: CheckpointData, budget: RunBudget, e
   for (const event of replay.filter(event => event.type === "model.completed")) {
     const usage = event.payload.usage as import("@ar/contracts").UsageSnapshot | undefined;
     restored.estimatedCostUsd += usage?.estimatedCostUsd ?? 0;
-    if (event.payload.purpose !== "compaction" && typeof event.payload.text === "string") restored.outputChars += event.payload.text.length;
+    if (event.payload.purpose === "compaction") continue;
+    const chars = event.payload.outputChars;
+    if (event.payload.accountingOnly === true && typeof chars === "number" && Number.isSafeInteger(chars) && chars >= 0) restored.outputChars += chars;
+    else if (typeof event.payload.text === "string") restored.outputChars += event.payload.text.length;
   }
   restored.retries += replay.filter(event => event.type === "model.retry").length;
   return restored;
@@ -201,7 +204,7 @@ type RuntimePolicySnapshotV2 = Omit<EffectiveRuntimePolicySnapshot, "version"> &
 import type { ExecutedToolCall } from "./tool-call-controller.js";
 import { ContextController } from "./context-controller.js";
 import type { ContextUpdate } from "./context-controller.js";
-import { ModelCallController, finalizeUsage } from "./model-call-controller.js";
+import { ModelCallController, finalizeUsage, modelOutputChars } from "./model-call-controller.js";
 import { VerificationController } from "./verification-controller.js";
 import { RecoveryController } from "./recovery-controller.js";
 
@@ -1630,11 +1633,7 @@ export class AgentRuntime {
             // (tool output is metered separately by toolOutputBudget). A breach
             // stops the turn before more tokens are generated.
             if (modelResult.assistantText !== undefined) {
-              // A provider may supply the answer only in its completed result.
-              // Count that canonical text without double-counting a repeated
-              // stream, or refunding an already-visible longer prefix.
-              const outputChars = Math.max(modelResult.assistantText.length, modelResult.final?.text?.length ?? 0);
-              const outputBreach = budget.onOutput(outputChars);
+              const outputBreach = budget.onOutput(modelOutputChars(modelResult));
               if (outputBreach !== undefined) {
                 await this.emit(sessionId, "run.limit_reached", { ...outputBreach }, turnId);
                 return { error: errorInfo("RESOURCE_LIMIT", `maxOutputChars (${outputBreach.allowed}) exceeded after ${outputBreach.used}`), terminationReason: "agent_limit" };

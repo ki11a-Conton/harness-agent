@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentDefinition, AgentEvent, CheckpointData, CheckpointStore, ModelEvent, RunLimits, TaskSpec, VerificationResult } from "@ar/contracts";
-import { buildCheckpoint, newAgentId, newCheckpointId, newEventId, newToolCallId, newWorkingState } from "@ar/contracts";
+import { buildCheckpoint, errorInfo, newAgentId, newCheckpointId, newEventId, newToolCallId, newWorkingState } from "@ar/contracts";
 import { ContextPipeline } from "@ar/context";
 import { ScriptedModelProvider } from "@ar/model";
 import { AgentRuntime, type AgentRuntimeDeps } from "./runtime.js";
@@ -40,6 +40,63 @@ async function start(h: ReturnType<typeof setup>, a: AgentDefinition) {
 }
 
 describe("long-running completion accounting and checkpoint recovery", () => {
+  it.each(["", "visible prefix "])("a terminal provider error keeps only streamed text %j without retrying or exposing private output", async visible => {
+    const a = agent(), reports: unknown[] = [];
+    const call = { id: newToolCallId(), name: "write_file", args: { path: "ignored", content: "PRIVATE-args" } };
+    const h = setup(a, [[
+      { type: "reasoning_delta", text: "PRIVATE-reasoning", timestamp: 0 },
+      ...(visible ? [{ type: "text_delta" as const, text: visible, timestamp: 0 }] : []),
+      { type: "tool_call_delta", toolCall: call, timestamp: 0 },
+      { type: "completed", timestamp: 0, result: { finishReason: "error", text: "PRIVATE-not-streamed",
+        reasoningContent: "PRIVATE-final", toolCalls: [call], error: errorInfo("MODEL_ERROR", "stream failed",
+          { provider: { kind: "server_error" }, retryable: true, safeToRetry: true }) } },
+    ], text("unexpected retry")], { reportModelUsage: (_session, usage) => reports.push(usage) });
+    const { session, turn } = await start(h, a);
+    expect(await h.runtime.runTurn(session.id, turn.id, new AbortController().signal))
+      .toMatchObject({ status: "failed", terminationReason: "model_error", error: { message: "stream failed" } });
+    expect(h.provider.calls).toHaveLength(1);
+    expect(h.orchestrator.calls).toHaveLength(0);
+    expect(reports).toEqual([{ source: "unknown" }]);
+    const messages = await h.store.listMessages(session.id);
+    expect(JSON.stringify([messages, h.events.events])).not.toContain("PRIVATE");
+    const replies = messages.filter(message => message.role === "assistant" || message.role === "tool");
+    expect(replies).toEqual(visible ? [expect.objectContaining({ role: "assistant", content: visible,
+      incomplete: { reason: "model_error", callId: expect.any(String) } })] : []);
+    const failed = h.events.events.filter(event => event.type === "model.failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.payload.messageId).toBe(replies[0]?.id);
+    expect(failed[0]!.payload.text).toBe(visible || undefined);
+  });
+
+  it("keeps a terminal error prefix when cancellation arrives during usage accounting", async () => {
+    const a = agent(), abort = new AbortController();
+    const h = setup(a, [[
+      { type: "text_delta", text: "before cancellation", timestamp: 0 },
+      { type: "completed", timestamp: 0, result: { finishReason: "error", reasoningContent: "discard" } },
+    ]], { reportModelUsage: () => abort.abort() });
+    const { session, turn } = await start(h, a);
+    expect(await h.runtime.runTurn(session.id, turn.id, abort.signal))
+      .toMatchObject({ status: "cancelled", terminationReason: "cancelled" });
+    const messages = (await h.store.listMessages(session.id)).filter(message => message.role === "assistant");
+    expect(messages).toMatchObject([{ content: "before cancellation", incomplete: { reason: "model_error" } }]);
+    expect(messages[0]!.reasoningContent).toBeUndefined();
+    expect(h.events.events.filter(event => event.type === "model.failed").map(event => event.payload.messageId)).toEqual([messages[0]!.id]);
+  });
+
+  it("preserves provider cost-limit precedence and charges an interrupted response once", async () => {
+    const a = agent({ maxEstimatedCostUsd: 0.1 }), reports: unknown[] = [];
+    const h = setup(a, [[
+      { type: "text_delta", text: "prefix", timestamp: 0 },
+      { type: "completed", timestamp: 0, result: { finishReason: "error", usage: { inputTokens: 9, outputTokens: 4, estimatedCostUsd: 0.2 } } },
+    ]], { reportModelUsage: (_session, usage) => reports.push(usage) });
+    const { session, turn } = await start(h, a);
+    expect(await h.runtime.runTurn(session.id, turn.id, new AbortController().signal))
+      .toMatchObject({ status: "failed", terminationReason: "agent_limit", error: { code: "RESOURCE_LIMIT" } });
+    expect(reports).toEqual([{ inputTokens: 9, outputTokens: 4, estimatedCostUsd: 0.2, source: "measured" }]);
+    expect(h.events.events.filter(event => event.type === "model.completed").map(event => event.payload.usage)).toEqual(reports);
+    expect(h.events.events.filter(event => event.type === "model.failed").map(event => event.payload.text)).toEqual(["prefix"]);
+  });
+
   it("meters failed verification attempts and stops before spending another call", async () => {
     const a = agent({ maxEstimatedCostUsd: 1 });
     const reports: number[] = []; let checks = 0;

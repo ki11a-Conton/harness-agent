@@ -57,6 +57,16 @@ async function setup(limits: RunLimits = {}, scripts = [ScriptedModelProvider.te
 }
 
 describe("public recovery preserves durable task consumption across its fresh turn", () => {
+  it("charges a failed provider result without needing an answer body in its accounting event", async () => {
+    const h = await setup({ maxOutputChars: 5 });
+    await h.checkpoint();
+    await h.event("model.completed", { callId: newEventId(), finishReason: "error", final: false, toolCalls: 0,
+      accountingOnly: true, outputChars: 6, usage: { source: "unknown" } });
+    expect((await h.resume()).outcome.error?.code).toBe("RESOURCE_LIMIT");
+    expect(h.provider.calls).toHaveLength(0);
+    expect(h.events.events.find(event => event.type === "run.limit_reached")?.payload.limit).toBe("maxOutputChars");
+  });
+
   it.each(["cost", "output"] as const)("stops before provider or memory when post-checkpoint %s already breached its cap", async kind => {
     const h = await setup(kind === "cost" ? { maxEstimatedCostUsd: 1 } : { maxOutputChars: 5 });
     h.budget.onModelUsage(1, 1, kind === "cost" ? 0.4 : 0);

@@ -23,3 +23,11 @@ it("keeps old failure journals and private compaction failures out of assistant 
   expect(mapper.map(failure({ purpose: "compaction", messageId: "summary", text: "PRIVATE_SUMMARY",
     incomplete: { reason: "model_error", callId: "summary" } }), "thread")).toBeNull();
 });
+
+it("does not project provider error accounting as a second answer or reinterpret older completions", () => {
+  const metered: AgentEvent = { ...failure({ finishReason: "error", final: false, accountingOnly: true,
+    usage: { inputTokens: 9, outputTokens: 4 } }), type: "model.completed" };
+  expect(mapper.map(metered, "thread")).toBeNull();
+  expect(mapper.map({ ...metered, payload: { finishReason: "error", final: false, text: "legacy" } }, "thread"))
+    .toMatchObject({ type: "item/completed", item: { kind: "agent_message", text: "legacy" } });
+});

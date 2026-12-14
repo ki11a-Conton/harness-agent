@@ -52,6 +52,7 @@ export class ProtocolEventMapper {
           },
         };
       case "model.completed":
+        if (event.payload.accountingOnly === true) return null;
         return {
           ...base,
           type: "item/completed",

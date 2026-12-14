@@ -78,19 +78,28 @@ async function browser(storage = new Map([
       }));
     },
   };
-  const app = runInNewContext(raw.replace(/void init\(\);\s*$/, "({ ready: init(), switchSession, sendMessage, refresh: () => loadHistoryForView(state.view) });"), globals) as {
-    ready: Promise<void>; switchSession(from: string): Promise<void>; sendMessage(): Promise<void>; refresh(): Promise<void>;
+  const app = runInNewContext(raw.replace(/void init\(\);\s*$/, "({ ready: init(), switchSession, sendMessage, refresh: () => loadHistoryForView(state.view), event: event => dispatch({ type: 'event', event }, state.view) });"), globals) as {
+    ready: Promise<void>; switchSession(from: string): Promise<void>; sendMessage(): Promise<void>; refresh(): Promise<void>; event(event: unknown): void;
   };
   await app.ready;
   const input = node("input");
   function type(value: string) { input.value = value; input.listeners.get("input")!(); }
   function send(message = prompt) { type(message); return app.sendMessage(); }
   return { storage, posts, node, input, type, send, submit: app.sendMessage, navigate: app.switchSession, refresh: app.refresh, copied, receiptQueries,
-    drafts: () => JSON.parse(storage.get("harness.web.drafts")!) };
+    event: app.event, drafts: () => JSON.parse(storage.get("harness.web.drafts")!) };
 }
 
 it("keeps the public and legacy Web entries identical", async () => {
   expect(await readFile(new URL("../public/app.js", import.meta.url), "utf8")).toBe(raw);
+});
+
+it("does not announce a finished reply for a provider error accounting event", async () => {
+  const web = await browser();
+  web.event({ type: "model.started" });
+  web.event({ type: "model.completed", payload: { accountingOnly: true, finishReason: "error" } });
+  expect(web.node("agent-status").textContent).toBe("正在思考…");
+  web.event({ type: "model.completed", payload: { finishReason: "stop" } });
+  expect(web.node("agent-status").textContent).toBe("模型响应已完成");
 });
 
 it("restores an interrupted send only in its owning session without replay", async () => {

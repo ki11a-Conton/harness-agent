@@ -63,13 +63,15 @@ it("runs two chat turns on one actual runtime session and resumes that same id a
   } finally { await second.close?.(); }
 });
 
-it("marks only the interrupted reply when resuming identical visible answers", async () => {
+it.each(["disconnect", "provider error"])("marks only the interrupted reply after %s when resuming identical visible answers", async failure => {
   const cwd = await root(), dataDir = await root();
   const text = "Checks passed. 中文🙂\n";
+  const error = { code: "MODEL_ERROR" as const, message: "stream interrupted", retryable: false, safeToRetry: false };
   const provider = new ScriptedModelProvider([ScriptedModelProvider.text(text), [
     { type: "started", timestamp: 0 },
     { type: "text_delta", text, timestamp: 0 },
-    { type: "error", timestamp: 0, error: { code: "MODEL_ERROR", message: "stream interrupted", retryable: false, safeToRetry: false } },
+    failure === "disconnect" ? { type: "error", timestamp: 0, error }
+      : { type: "completed", timestamp: 0, result: { finishReason: "error", text, error } },
   ]]);
   const first = await createDefaultDeps({ cwd, dataDir, provider });
   let session: Session;
