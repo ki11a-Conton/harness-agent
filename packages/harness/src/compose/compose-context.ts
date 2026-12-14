@@ -12,6 +12,7 @@ import { FileSkillLoader } from "@ar/skills";
 import type { SkillDiscovery, SkillSecurityDenialRecord } from "@ar/core";
 import { CommandDiscoveryService } from "../command-discovery-service.js";
 import { DEFAULT_CONTEXT_BUDGET, type HarnessConfig, type HarnessFeatureFlags } from "../config.js";
+import type { WorkspaceContextDeps } from "../workspace-context.js";
 import { PathScopedContextPipeline } from "../path-scoped-instructions.js";
 import { EffectiveInstructionContextPipeline } from "../effective-instruction-context.js";
 
@@ -46,7 +47,8 @@ export async function composeContext(
   // P6-3: context selection telemetry — the pipeline reports facts, the
   // harness routes them into the event stream (never content, only
   // source/priority/tokens/reason).
-  const pipelineDeps: import("@ar/context").ContextPipelineDeps = {
+  const pipelineDeps: WorkspaceContextDeps = {
+    readCycleFeedback: config.agentPromptPolicy?.readCycleFeedback,
     historyCompaction: true,
     ...(config.contextSummary !== undefined ? { summarize: createCodingSummaryAdapter(config.contextSummary) } : {}),
     onTelemetry: (event) => {

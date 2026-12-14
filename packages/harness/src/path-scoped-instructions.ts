@@ -2,8 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { resolve } from "node:path";
 import type { AgentEvent, EventStore } from "@ar/contracts";
 import { PathScopedInstructionDiscovery } from "@ar/context";
-import type { ContextPipelineBuildOptions, ContextPipelineDeps, ContextPipelineResult } from "@ar/context";
-import { WorkspaceContextPipeline } from "./workspace-context.js";
+import type { ContextPipelineBuildOptions, ContextPipelineResult } from "@ar/context";
+import { WorkspaceContextPipeline, type WorkspaceContextDeps } from "./workspace-context.js";
 
 export interface PathScopedInstructionsConfig {
   strategy: "path_scoped_instructions_v1";
@@ -52,7 +52,7 @@ export class PathScopedContextPipeline extends WorkspaceContextPipeline {
   private readonly targets: AsyncLocalStorage<readonly string[]>;
   private readonly initialTargets: readonly string[];
 
-  constructor(private readonly scope: { workspaceRoot: string; config: PathScopedInstructionsConfig; events: EventStore }, deps: ContextPipelineDeps = {}) {
+  constructor(private readonly scope: { workspaceRoot: string; config: PathScopedInstructionsConfig; events: EventStore }, deps: WorkspaceContextDeps = {}) {
     const targets = new AsyncLocalStorage<readonly string[]>();
     const discovery = new PathScopedInstructionDiscovery({ workspaceRoot: scope.workspaceRoot, targets: () => targets.getStore() ?? [],
       maxDocuments: scope.config.maxDocuments, maxBytesPerFile: scope.config.maxBytesPerFile });
