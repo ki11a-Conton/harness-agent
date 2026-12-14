@@ -43,7 +43,7 @@ it("answers a CLI model question and continues the same actual turn exactly once
   } finally { await deps.close?.(); }
 });
 
-it("keeps an unanswered EOF question durable and answers it after CLI restart without a new task", async () => {
+it.each(["--resume", "--continue"])("answers a durable EOF question after CLI restart via %s without a new task", async selector => {
   const cwd = await root(), dataDir = await root(), firstRequests: ModelRequest[] = [];
   const first = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider: provider([ask()], firstRequests) });
   let session: Session;
@@ -57,7 +57,7 @@ it("keeps an unanswered EOF question durable and answers it after CLI restart wi
   const second = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1", provider: provider([ScriptedModelProvider.text("resumed implementation")], requests) });
   try {
     second.chatHost = terminal(["/quit"], questions, ["blue"]);
-    const result = await runCommand(["chat", cwd, "--resume", session!.id], second);
+    const result = await runCommand(["chat", cwd, selector, ...(selector === "--resume" ? [session!.id] : [])], second);
     expect(result.exitCode, result.lines.join("\n")).toBe(0); expect(questions).toHaveLength(1);
     expect(await second.store.listTurns(session!.id)).toHaveLength(1);
     expect((await second.store.listTurns(session!.id))[0]!.status).toBe("completed");

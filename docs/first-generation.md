@@ -37,6 +37,17 @@ node /path/to/harness-agent-1.9.0/agent.mjs chat . --verify "npm test"
 node /path/to/harness-agent-1.9.0/agent.mjs chat /path/to/project --resume session_ID --verify "npm test"
 ```
 
+当前源码版还可以像 [Pi 的 `--continue`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md#continue-or-switch-sessions) 一样，直接继续指定项目最近的会话，不必先查 ID。省略项目目录时使用当前目录：
+
+```sh
+node /path/to/harness-agent/apps/cli/dist/main.js chat . --continue --verify "npm test"
+```
+
+- 只在本次 `chat` 的数据目录中查找。保存的绝对项目路径须与本次目录经 `path.resolve` 后完全一致。只选顶级会话，分叉和委派的子会话需手动指定 `--resume <sessionId>`。
+- 按会话记录的 `updatedAt` 取最新一条，不按创建顺序或最后一次打开的时间。新建后未发消息的空会话（包括 `/new`）也参与选择。回合失败不等于会话已失效。
+- 找不到会话、最新时间并列、最新会话不再活跃或配置不兼容时，命令报错退出，不回退到旧会话，也不另开会话。`--continue` 与 `--resume` 不能同时使用；两者都省略才会新建。
+- 和 `--resume` 一样，恢复时展示历史，有未答问题则继续等你回答。打开会话本身不发送新任务。
+
 `/changes` 回看当前会话最近一个已结算回合的本地回执，重启后也可用。它只列出日志中成功的 `write_file` / `edit_file` 以及已记录的验证结论，不扫描文件、不运行工具、不请求模型。这不是 Git diff，不包含 shell、其他进程或个人另外做的改动。交互上参考 [Aider 的 /diff](https://aider.chat/docs/usage/commands.html) 和 [OpenCode 的本轮审阅范围](https://opencode.ai/docs/cli/config)。
 
 查看 chat 默认目录中的已保存会话时，为通用 `sessions` 命令指定相同目录：
@@ -47,7 +58,7 @@ node /path/to/harness-agent-1.9.0/agent.mjs --data-dir ~/.harness-agent sessions
 
 Windows PowerShell 可以用 `$env:OPENAI_API_KEY`、`$env:OPENAI_BASE_URL`、`$env:OPENAI_MODEL` 设置模型配置，再运行同一个 `agent.mjs`。路径有空格时加引号；验证命令使用项目在 Windows 上实际支持的命令。包也提供 `agent.cmd` 和 `agent.ps1`。
 
-恢复必须使用同一项目、模型、提示词和验收配置；不能用新策略悄悄继续旧会话。恢复旧 legacy `run` / Web 会话时，显式设置 `HARNESS_AGENT_PROMPT=legacy`。
+恢复时保持同一项目、模型和提示词策略。验收命令按本次启动配置，不自动沿用上次的 `--verify`；后续任务仍需同一检查时，请再次传入该参数。恢复旧 legacy `run` / Web 会话时，显式设置 `HARNESS_AGENT_PROMPT=legacy`。
 
 Web 从项目目录启动，显式选择持久目录与验收：
 

@@ -96,7 +96,8 @@ export interface CommandResult {
 export const USAGE = `usage: agent <command> [args]
 
 commands:
-  chat [cwd] [--resume <sessionId>] [--verify <command>]  persistent multi-turn coding session
+  chat [cwd] [--continue | --resume <sessionId>] [--verify <command>]  persistent multi-turn coding session
+                                    --continue resumes this project's latest top-level session by update time
   run <cwd> <text> [--verify <command>]  run with live approval; optionally require a real verification command
   resume <sessionId>                print session state
   cancel <sessionId> <turnId>       cancel a running turn
