@@ -117,11 +117,23 @@ export async function buildRelevantCodeMap(input: { root: string; query: string;
   }
   const output: RelevantCodeMap = { query: input.query, ...(input.path === undefined ? {} : { scope: input.path }), indexer: index.indexer, semantic: false, fingerprint: index.fingerprint,
     filesIndexed: index.files.length, complete: index.complete && !truncated, truncated, files, edges };
+  // Exact declarations form a prefix in each file. For cross-file queries,
+  // budget their locations together, not eight helper excerpts at a time.
+  const anchors = new Set(files.filter(file => file.symbols.some(s => exactSymbols.has(s.name))).map(file => file.path));
+  const crossFile = exactSymbols.size > 1 && anchors.size > 1;
   while (Buffer.byteLength(JSON.stringify(output)) > maxTokens * 4) {
     output.truncated = true;
     output.complete = false;
-    if (output.edges.length) { output.edges.pop(); continue; }
+    const edge = output.edges.findLastIndex(e => !crossFile || !anchors.has(e.from) || !anchors.has(e.to));
+    if (edge >= 0) { output.edges.splice(edge, 1); continue; }
     const last = output.files.at(-1);
+    if (crossFile && last && anchors.has(last.path)) {
+      // Keep links between named files ahead of incidental symbols, but
+      // drop those links before either endpoint can leave the result.
+      const extra = output.files.findLast(file => file.symbols.length && !exactSymbols.has(file.symbols.at(-1)!.name));
+      if (extra) { extra.symbols.pop(); continue; }
+      if (output.edges.length) { output.edges.pop(); continue; }
+    }
     if (!last) {
       if (output.query.length) { output.query = Array.from(output.query).slice(0, Math.floor(Array.from(output.query).length / 2)).join(""); continue; }
       throw new RangeError("maxCodeTokens is too small to retain the requested scope metadata");

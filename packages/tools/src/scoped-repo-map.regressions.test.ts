@@ -203,3 +203,45 @@ it.skipIf(process.platform === "win32")("keeps literal POSIX backslashes distinc
     [paths[1], "literalRate"], [paths[0], "nestedRate"],
   ]);
 });
+
+it("fits named declarations and their candidate link before neighboring helpers", async () => {
+  const noise = Array.from({ length: 12 }, (_, i) =>
+    `export const helper${i} = "${"示例".repeat(40)}";`).join("\n");
+  const root = await fixture({
+    "src/源.ts": noise + "\nexport function readTotal() { return 1; }\n",
+    "src/view.ts": "import { readTotal } from './源';\n" + noise + "\nexport function showTotal() { return readTotal(); }\n",
+    "other/copy.ts": "export function readTotal() { return 99; }\n",
+  });
+  const query = "Trace `readTotal` and `showTotal`";
+  const full = await buildRelevantCodeMap({ root, path: "src", query, maxTokens: 4000 });
+  const anchors = full.files.map(file => ({ ...file, symbols: file.symbols.slice(0, 1) }));
+  expect(anchors.flatMap(f => f.symbols.map(s => s.name)).sort()).toEqual(["readTotal", "showTotal"]);
+  const link = { from: "src/view.ts", to: "src/源.ts", weight: 2 };
+  expect(full.edges).toContainEqual(link);
+  // Only the two named anchors and optionally their edge fit at these boundaries.
+  for (const edges of [[], [link]]) {
+    const expected = { ...full, files: anchors, edges, truncated: true, complete: false };
+    const maxCodeTokens = Math.ceil(Buffer.byteLength(JSON.stringify(expected)) / 4);
+    const result = await createRepoMapTool().execute({ query, queryPath: "src", maxCodeTokens }, context(root));
+    expect(result.output?.relevantCode).toEqual(expected);
+    expect(Buffer.byteLength(JSON.stringify(result.output!.relevantCode))).toBeLessThanOrEqual(4 * maxCodeTokens);
+  }
+});
+
+it("never leaves dangling links when even the named declarations do not fit", async () => {
+  const root = await fixture({
+    "a.ts": "export const firstCount = 1;\n",
+    "b.ts": "export const secondCount = firstCount;\n",
+    "c.ts": "export const other = secondCount;\n",
+  });
+  for (const maxTokens of [128, 160, 190, 210, 240, 300]) {
+    const map = await buildRelevantCodeMap({ root, query: "firstCount secondCount", maxTokens });
+    const paths = map.files.map(file => file.path);
+    for (const edge of map.edges) {
+      expect(paths).toContain(edge.from);
+      expect(paths).toContain(edge.to);
+    }
+    expect(Buffer.byteLength(JSON.stringify(map))).toBeLessThanOrEqual(4 * maxTokens);
+    if (map.truncated) expect(map.complete).toBe(false);
+  }
+});
