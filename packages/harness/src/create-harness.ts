@@ -8,6 +8,7 @@ import { composeStores } from "./compose/compose-stores.js";
 import { composeTools, registerToolLookup } from "./compose/compose-tools.js";
 import { composeMcp } from "./compose/compose-mcp.js";
 import { composeContext } from "./compose/compose-context.js";
+import { TOOL_OUTPUT_INLINE_BYTES } from "./verification-feedback.js";
 import { composeVerification } from "./compose/compose-verification.js";
 import { composeScheduler, composeDelegators } from "./compose/compose-delegation.js";
 import { introspectHarness, type IntrospectionInput } from "./compose/compose-observability.js";
@@ -506,7 +507,7 @@ export async function createHarness(config: HarnessConfig): Promise<Harness> {
     ...(config.task !== undefined ? { verificationPlanner } : {}),
     ...(checkpointStore !== undefined ? { checkpointStore } : {}),
     ...(artifactStore !== undefined ? { artifactStore } : {}),
-    ...(dataDir !== undefined ? { toolOutputBudget: { maxInlineBytes: 64 * 1024, artifactDir: dataDir } } : {}),
+    ...(dataDir !== undefined ? { toolOutputBudget: { maxInlineBytes: TOOL_OUTPUT_INLINE_BYTES, artifactDir: dataDir } } : {}),
     inbox,
     ...(askUserStore !== undefined ? { askUserStore } : {}),
     skills: features.skills ? discoverSkills : undefined,
