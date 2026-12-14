@@ -1,11 +1,12 @@
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolExecutionContext } from "@ar/contracts";
 import { newAgentId, newSessionId, newToolCallId, newTurnId } from "@ar/contracts";
 import * as sourceReader from "./indexed-source-reader.js";
 import { grepFiles, repoTree, symbolSearch, walkFiles } from "./navigate.js";
+import { GrepContext } from "./grep-context.js";
 import { readFileTool } from "./tools/read-file.js";
 import { grepSearchTool, repoTreeTool } from "./tools/navigation-tools.js";
 import { ToolRegistry } from "./registry.js";
@@ -273,10 +274,10 @@ describe("grep_search with neighboring source lines", () => {
     expect(output.context[0]!.text.length).toBeLessThan(1000);
   });
 
-  it("does not open a file when permission, sandbox, or cancellation prevents context search", async () => {
+  it.each([undefined, 1])("does not open a file on denied or cancelled context search, maxResultsPerFile=%s", async maxResultsPerFile => {
     await write("settings.txt");
     await fs.writeFile(join(outside, "settings.txt"), "needle outside workspace");
-    const args = { pattern: "needle", contextLines: 2, path: "settings.txt" };
+    const args = { pattern: "needle", contextLines: 2, path: "settings.txt", maxResultsPerFile };
     const files = vi.spyOn(sourceReader, "readIndexedSource");
     const denied = await run("grep_search", args, { ...context(), permissions: { rules: [], defaultEffect: "deny" } });
     const blocked = await run("grep_search", { ...args, path: join(outside, "settings.txt") });
@@ -696,5 +697,69 @@ describe("grep_search matching-line counts", () => {
     controller.abort();
     expect((await run("grep_search", args, { ...context(), signal: controller.signal })).status).toBe("cancelled");
     expect(reads).not.toHaveBeenCalled();
+  });
+});
+
+describe("grep_search context under per-file sampling", () => {
+  it.each([true, false])("preserves nearest evidence for later sampled files without extra reads, literal=%s", async literal => {
+    const names = ["a", "b", "c", "d"];
+    const padding = "// " + "z".repeat(720) + "\r\n";
+    for (const name of names) {
+      await write("config/" + name + ".cjs", padding.repeat(9)
+        + "exports.name = '" + name + "';\r\nexports.enabled = false;\r\nexports.rate = 40;\r\n" + padding.repeat(9));
+    }
+    await write("config/excluded.md", "exports.enabled = false;\nnot eligible\n");
+    await write("other/out.cjs", "exports.enabled = false;\nnot selected\n");
+    const files = vi.spyOn(sourceReader, "readIndexedSource");
+    const args = { pattern: "exports.enabled", path: "config", literal, maxResultsPerFile: 1, contextLines: 10, fileGlob: "*.cjs" };
+    const result = await run("grep_search", args);
+    expect(result.status).toBe("success");
+    expect(files).toHaveBeenCalledTimes(4);
+    const { hits, context: neighbors, summary } = result.output as {
+      hits: { file: string; line: number }[]; context: { file: string; line: number; text: string }[]; summary: object;
+    };
+    expect(hits).toHaveLength(4);
+    expect(summary).toMatchObject({ complete: true, scannedFiles: 4, contextTruncated: true });
+    expect(Buffer.byteLength(JSON.stringify(result.output))).toBeLessThanOrEqual(32 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(neighbors))).toBeLessThanOrEqual(8 * 1024 + 1);
+    expect([...new Set(neighbors.map(row => row.file))]).toEqual(hits.map(row => row.file));
+    for (const hit of hits) {
+      const rows = neighbors.filter(row => row.file === hit.file);
+      const lines = rows.map(row => row.line);
+      expect(lines).toEqual([...new Set(lines)].sort((a, b) => a - b));
+      expect(lines).not.toContain(hit.line);
+      expect(rows.find(row => row.line === hit.line - 1)?.text).toBe("exports.name = '" + basename(hit.file, ".cjs") + "';");
+      expect(rows.find(row => row.line === hit.line + 1)?.text).toBe("exports.rate = 40;");
+    }
+    // The sampling option does not change the match scan or the hits.
+    const regular = await run("grep_search", { ...args, maxResultsPerFile: undefined });
+    expect(regular.output).toMatchObject({ hits });
+    expect((regular.output as { context: { file: string }[] }).context.every(row => row.file === hits[0]!.file)).toBe(true);
+  });
+
+  it("does not evict readable neighbors for a JSON-escaped row that still cannot fit", () => {
+    const sample = new GrepContext(1, true);
+    for (let i = 0; i < 6; i++) {
+      sample.collect(i + ".txt", ["a".repeat(700), "needle", "b".repeat(200)], [{ line: 2 }]);
+    }
+    const previous = sample.lines;
+    expect(previous).toHaveLength(12);
+    expect(sample.truncated).toBe(false);
+    sample.collect("last.txt", ["\u0001".repeat(760), "needle", "still fits"], [{ line: 2 }]);
+    expect(sample.lines).toEqual([...previous, { file: "last.txt", line: 3, text: "still fits" }]);
+    expect(sample.truncated).toBe(true);
+  });
+
+  it("preserves source ordering, merged neighbors and clipping flags when the sampled windows fit", async () => {
+    for (const name of ["one", "two"]) {
+      await write(name + ".txt", "header\nneedle one\n" + "🙂".repeat(230) + "\nneedle two\nfooter\n");
+    }
+    const args = { pattern: "needle", literal: true, contextLines: 3 };
+    const original = await run("grep_search", args);
+    const sampled = await run("grep_search", { ...args, maxResultsPerFile: 2 });
+    expect(sampled.output).toEqual(original.output);
+    const { context: lines } = sampled.output as { context: { line: number; text: string; truncated?: true }[] };
+    expect(lines.map(row => row.line)).toEqual([1, 3, 5, 1, 3, 5]);
+    expect(lines[1]).toMatchObject({ truncated: true, text: "🙂".repeat(192) });
   });
 });

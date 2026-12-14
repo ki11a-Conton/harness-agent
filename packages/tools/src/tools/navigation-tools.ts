@@ -46,7 +46,7 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
     maxResults: z.number().int().positive().max(5000).optional(),
     maxResultsPerFile: z.number().int().positive().max(5000).optional().describe("Limit matching lines per file. Set 1 to sample across files."),
     includeSummary: z.boolean().optional().describe("Set true to check scan coverage before claiming no matches."),
-    contextLines: z.number().int().min(1).max(10).optional().describe("Lines on each side of a hit. Check summary.contextTruncated for omissions."),
+    contextLines: z.number().int().min(1).max(10).optional().describe("Lines on each side of a hit. With maxResultsPerFile, share limited context across sampled files, nearest lines first. Check summary.contextTruncated for omissions."),
   }).refine(input => (input.outputMode ?? "content") === "content" || (input.contextLines === undefined && input.maxResultsPerFile === undefined),
     { message: "contextLines and maxResultsPerFile require outputMode=content." }),
   risk: "readonly",
@@ -64,7 +64,7 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
   async execute(input: GrepFilesToolInput, context: ToolExecutionContext): Promise<ToolResult<GrepSearchOutput>> {
     try {
       const summary = createGrepScanSummary();
-      const window = input.contextLines === undefined ? undefined : new GrepContext(input.contextLines);
+      const window = input.contextLines === undefined ? undefined : new GrepContext(input.contextLines, input.maxResultsPerFile !== undefined);
       const detailed = input.includeSummary || window !== undefined || input.maxResultsPerFile !== undefined;
       const search = {
         pattern: input.pattern,
