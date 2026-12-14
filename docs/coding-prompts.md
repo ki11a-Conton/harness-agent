@@ -50,6 +50,10 @@ readonly worker 只调查并交接路径/证据/不确定性；write worker 在�
 
 新文本经项目同一估算器计费；主角色约 1,101、readonly 590、write worker 1,113 个估算 token，均小于当前 system 预留 1,500。实际 provider 的 tokenizer 和加入项目/技能/champion 后的完整请求可能不同，实测 receipt 保存精确字节和 SHA256。
 
+## 可选的验收测试定位
+
+新会话设置 `HARNESS_AGENT_PROMPT=coding-v2-focus`，在 CLI 的 `--verify` 中指定一个测试，例如 `node --test current/format.test.cjs`。若普通 `search_files` 的完整结果已列出该文件，`includeSummary=true` 时摘要可标出其在 `hits` 中的下标。它不会额外读文件、运行检查或替代审批。恢复会话时保留原策略和检查参数。见[支持范围与对照实测](../tasks/CODING-VERIFICATION-FOCUS-20261214.md)。
+
 ## 验收与效果边界
 
 ```bash
