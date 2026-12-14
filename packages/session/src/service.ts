@@ -49,6 +49,12 @@ export class SessionService {
     this.onForkHistory = deps.onForkHistory;
   }
 
+  /** A bare service only writes a row. Runtime clients must use their own
+   * creator in that case so the effective agent snapshot is still persisted. */
+  get hasHostCreator(): boolean {
+    return this.createSession !== undefined;
+  }
+
   async create(input: CreateSessionInput): Promise<Session> {
     if (this.createSession !== undefined) return this.createSession(input);
     const session: Session = {
