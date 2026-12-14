@@ -75,10 +75,26 @@ test("missing read acknowledgement expires at the original 5000ms process budget
   assert.equal(gate.snapshot().pendingConnections, 0);
 });
 
-test("a real delayed source read overlaps and the identical repair command reuses its release", { timeout: 15000 }, async () => {
+test("a real delayed source read overlaps and the identical repair command reuses its release", { timeout: 15000 }, async ({ signal }) => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "paired-read-real-")));
   const gate = await createCheckReadBarrier({ sourcePath: join(cwd, "source.cjs") });
+  const journal = async () => JSON.parse(await readFile(join(cwd, ".state", "managed-commands-v1.json"), "utf8"));
   let h, session, turn, stage = "start", jobId, pollToken = 0, state, failedId;
+  let firstDeadline, firstRelease;
+  // The turn includes setup and two jobs. Only exec_start knows when the
+  // first 5s job budget began; neither polling nor reading may reset it.
+  async function waitForMilestone(file) {
+    while (true) {
+      signal.throwIfAborted();
+      const marker = await readFile(join(cwd, file), "utf8").catch(error => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      if (marker) return;
+      assert(Date.now() < firstDeadline, `first job expired waiting for ${file}`);
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  }
   const call = (name, args) => ScriptedModelProvider.toolCall(name, args);
   const provider = {
     id: "paired-read-gate", listModels: async () => [{ id: "offline", capabilities: { contextWindowTokens: 128000 } }],
@@ -88,27 +104,33 @@ test("a real delayed source read overlaps and the identical repair command reuse
       if (data?.jobId) { jobId = data.jobId; pollToken = data.pollToken; state = data.state; }
       if (stage === "start") { stage = "ready"; yield* call("exec_start", { command: process.execPath, args: ["check.cjs"], yieldMs: 50 }); return; }
       if (stage === "ready") {
+        assert.equal(data?.state, "running");
+        firstDeadline ??= data.deadlineAt;
+        assert(Number.isSafeInteger(firstDeadline));
+        assert.equal(data.deadlineAt, firstDeadline);
         if (!request.messages.some(message => message.role === "tool" && message.content.includes("STARTED"))) {
           yield* call("exec_poll", { jobId, pollToken, waitMs: 50 }); return;
         }
         // Wait for the native 2s work milestone, without adding a longer time
         // window. An ungated finite fixture has already exited at this point.
-        while (await readFile(join(cwd, "native-work.jsonl"), "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error; }) === "") {
-          assert(Date.now() < turn.startedAt + 5000, "original command budget exhausted");
-          await new Promise(resolve => setTimeout(resolve, 5));
-        }
+        await waitForMilestone("native-work.jsonl");
+        const active = await journal();
+        assert.equal(active.length, 1);
+        assert.equal(active[0].id, jobId);
+        assert.equal(active[0].state, "running");
+        assert.equal(active[0].deadlineAt, firstDeadline);
         gate.watchForSuccessfulRead(h.events, { sessionId: session.id, turnId: turn.id });
         stage = "observe"; yield* call("read_file", { path: "source.cjs" }); return;
       }
       if (stage === "observe") {
         // Hold the next model response until the native process records its
         // exit. The read journal alone must advance the gate.
-        while (await readFile(join(cwd, "exits.jsonl"), "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error; }) === "") {
-          assert(Date.now() < turn.startedAt + 5000, "no exit without another model response");
-          await new Promise(resolve => setTimeout(resolve, 5));
-        }
+        await waitForMilestone("exits.jsonl");
         assert.equal(gate.isReleased(), true);
+        firstRelease ??= gate.snapshot().releaseProof;
         if (state === "running") { yield* call("exec_poll", { jobId, pollToken, waitMs: 1000 }); return; }
+        assert.equal(state, "failed");
+        assert.equal(data.exitCode, 1);
         failedId = jobId; stage = "retry";
         yield* call("edit_file", { path: "source.cjs", oldText: "module.exports=0;", newText: "module.exports=1;" }); return;
       }
@@ -117,6 +139,9 @@ test("a real delayed source read overlaps and the identical repair command reuse
         yield* call("exec_start", { command: process.execPath, args: ["check.cjs"], yieldMs: 50, supersedes: failedId }); return;
       }
       if (stage === "recheck" && state === "running") { yield* call("exec_poll", { jobId, pollToken, waitMs: 1000 }); return; }
+      assert.equal(data?.supersedes, failedId);
+      assert.equal(data.state, "succeeded");
+      assert.equal(data.exitCode, 0);
       yield* ScriptedModelProvider.text("Use the actual verification result.");
     } }),
   };
@@ -124,11 +149,29 @@ test("a real delayed source read overlaps and the identical repair command reuse
     await writeFile(join(cwd, "source.cjs"), "module.exports=0;\n");
     await writeFile(join(cwd, "check.cjs"), CHECK_FIXTURE_SOURCE);
     await writeFile(join(cwd, CHECK_BARRIER_URL_FILE), gate.url);
-    h = await createHarness({ cwd, dataDir: join(cwd, ".state"), profile: "test", modelProvider: provider, model: { providerId: provider.id, modelId: "offline" }, featureFlags: { skills: false, memory: false, mcp: false, delegation: false }, limits: { maxDurationMs: 15000, maxToolCalls: 30 }, maxIterationsPerTurn: 30, managedCommands: { enabled: true, maxJobMs: 5000 }, sandboxPolicy: { filesystem: { mode: "workspace-write", allowedPaths: [cwd] }, network: { mode: "allowlist", hosts: ["127.0.0.1"] }, process: { timeoutMs: 5000, maxOutputBytes: 65536 } }, task: { id: "paired-gate", goal: "repair the actual source", completionPolicy: { requiresVerification: true }, verification: [{ kind: "command", command: process.execPath, args: ["-e", "require('node:assert/strict').equal(require('./source.cjs'),1);require('node:assert/strict').equal(JSON.parse(require('node:fs').readFileSync('exits.jsonl','utf8').trim().split('\\n').at(-1)).code,0)"] }] } });
+    // Keep the live on-disk command journal and durable checkpoints, without
+    // a separate JSONL file flush per event in this timed preflight. The
+    // independent 48-arm paired protocol still runs with its original store.
+    h = await createHarness({
+      cwd, dataDir: join(cwd, ".state"), dataStore: "sqlite", profile: "test",
+      modelProvider: provider, model: { providerId: provider.id, modelId: "offline" },
+      featureFlags: { skills: false, memory: false, mcp: false, delegation: false },
+      limits: { maxDurationMs: 15000, maxToolCalls: 30 }, maxIterationsPerTurn: 30,
+      managedCommands: { enabled: true, maxJobMs: 5000 },
+      sandboxPolicy: {
+        filesystem: { mode: "workspace-write", allowedPaths: [cwd] },
+        network: { mode: "allowlist", hosts: ["127.0.0.1"] },
+        process: { timeoutMs: 5000, maxOutputBytes: 65536 },
+      },
+      task: { id: "paired-gate", goal: "repair the actual source", completionPolicy: { requiresVerification: true }, verification: [{ kind: "command", command: process.execPath, args: ["-e", "require('node:assert/strict').equal(require('./source.cjs'),1);require('node:assert/strict').equal(JSON.parse(require('node:fs').readFileSync('exits.jsonl','utf8').trim().split('\\n').at(-1)).code,0)"] }] },
+    });
     session = await h.runtime.createSession({ agent: h.agents[0], cwd });
     turn = await h.runtime.startTurn(session.id, "failure-repair");
-    const outcome = await h.runtime.runTurn(session.id, turn.id, new AbortController().signal);
-    assert.equal(outcome.status, "completed");
+    const outcome = await h.runtime.runTurn(session.id, turn.id, signal);
+    assert.equal(outcome.status, "completed", JSON.stringify({
+      stage, state, elapsedMs: Date.now() - turn.startedAt, code: outcome.error?.code,
+      released: gate.isReleased(), reason: outcome.terminationReason,
+    }));
     assert.equal(outcome.grade, "verified_complete");
     const starts = await jsonLines(cwd, "starts.jsonl"), exits = await jsonLines(cwd, "exits.jsonl");
     assert.equal(starts.length, 2);
@@ -136,8 +179,10 @@ test("a real delayed source read overlaps and the identical repair command reuse
     const proof = observeReadOverlap({ events: await h.events.list(session.id), starts, exits, sourcePath: join(cwd, "source.cjs") });
     assert.equal(proof.overlapObserved, true);
     assert(proof.reads.some(read => starts[0].at < read.at && read.at < exits[0].at));
-    assert.equal(gate.snapshot().releaseProof.kind, "correlated-successful-read");
-    assert.equal(gate.snapshot().releaseProof.toolCallId, proof.reads[0].toolCallId);
+    assert.equal(firstRelease.kind, "correlated-successful-read");
+    assert.equal(firstRelease.toolCallId, proof.reads[0].toolCallId);
+    assert.equal(gate.snapshot().releaseProof, firstRelease);
+    assert.deepEqual(await journal(), []);
   } finally { await h?.close(); await gate.close(); await rm(cwd, { recursive: true, force: true }); }
 });
 
