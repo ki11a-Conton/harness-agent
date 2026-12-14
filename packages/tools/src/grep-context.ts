@@ -12,39 +12,86 @@ export interface GrepContextLine {
   truncated?: true;
 }
 
+interface Candidate {
+  row: GrepContextLine;
+  bytes: number;
+  fileOrder: number;
+  rank: number;
+}
+
 /** Build ordered, nonoverlapping context from the same text as the matches. */
 export class GrepContext {
-  readonly lines: GrepContextLine[] = [];
+  private readonly kept: Candidate[] = [];
+  private nextFile = 0;
   truncated = false;
   private remainingBytes = CONTEXT_BYTES;
   private exhausted = false;
 
-  constructor(private readonly radius: number) {}
+  constructor(private readonly radius: number, private readonly sampleAcrossFiles = false) {}
+
+  get lines(): GrepContextLine[] {
+    // Ranking only decides what survives overflow, never the presentation order.
+    return [...this.kept].sort((a, b) => a.fileOrder - b.fileOrder || a.row.line - b.row.line).map(c => c.row);
+  }
 
   collect(file: string, source: readonly string[], matches: readonly { line: number }[]): void {
     if (this.exhausted || matches.length === 0) return;
-    const hitLines = new Set(matches.map(match => match.line));
+    const fileOrder = this.nextFile++;
+    let rank = 0;
+    for (const neighbor of this.neighbors(source.length, matches)) {
+      const raw = source[neighbor - 1]!;
+      const prefix = utf8Prefix(raw, CONTEXT_LINE_BYTES);
+      // utf8Prefix already detaches clipped text. Detach a whole neighbor
+      // as well so retaining it cannot keep its source file alive.
+      const text = prefix.length === raw.length ? Buffer.from(raw, "utf8").toString("utf8") : prefix;
+      const row: GrepContextLine = { file, line: neighbor, text, ...(text.length < raw.length ? { truncated: true } : {}) };
+      const bytes = Buffer.byteLength(JSON.stringify(row), "utf8") + 1;
+      if (row.truncated) this.truncated = true;
+      if (!this.sampleAcrossFiles && bytes > this.remainingBytes) {
+        // Preserve the original source-order prefix for ordinary searches.
+        this.truncated = true;
+        this.exhausted = true;
+        return;
+      }
+      this.retain({ row, bytes, fileOrder, rank: this.sampleAcrossFiles ? rank++ : 0 });
+    }
+  }
+
+  // Take a first neighbor per sampled file before a second, etc. Equal ranks
+  // keep traversal order. Never evict rows unless the incoming one will fit.
+  private retain(candidate: Candidate): void {
+    let available = this.remainingBytes, end = this.kept.length;
+    if (candidate.bytes > available) this.truncated = true;
+    while (candidate.bytes > available && end > 0 && this.kept[end - 1]!.rank > candidate.rank) {
+      available += this.kept[--end]!.bytes;
+    }
+    if (candidate.bytes > available) return;
+    this.kept.length = end;
+    while (end > 0 && this.kept[end - 1]!.rank > candidate.rank) end--;
+    this.kept.splice(end, 0, candidate);
+    this.remainingBytes = available - candidate.bytes;
+  }
+
+  private *neighbors(size: number, matches: readonly { line: number }[]): Generator<number> {
+    const seen = new Set(matches.map(match => match.line));
+    if (this.sampleAcrossFiles) {
+      for (let distance = 1; distance <= this.radius; distance++) {
+        for (const { line } of matches) {
+          for (const neighbor of [line - distance, line + distance]) {
+            if (neighbor < 1 || neighbor > size || seen.has(neighbor)) continue;
+            seen.add(neighbor);
+            yield neighbor;
+          }
+        }
+      }
+      return;
+    }
     let visitedThrough = 0;
     for (const { line } of matches) {
       const start = Math.max(1, line - this.radius, visitedThrough + 1);
-      const end = Math.min(source.length, line + this.radius);
+      const end = Math.min(size, line + this.radius);
       for (let neighbor = start; neighbor <= end; neighbor++) {
-        if (hitLines.has(neighbor)) continue;
-        const raw = source[neighbor - 1]!;
-        const prefix = utf8Prefix(raw, CONTEXT_LINE_BYTES);
-        // utf8Prefix already detaches clipped text. Detach a whole neighbor
-        // as well so retaining it cannot keep its source file alive.
-        const text = prefix.length === raw.length ? Buffer.from(raw, "utf8").toString("utf8") : prefix;
-        const row: GrepContextLine = { file, line: neighbor, text, ...(text.length < raw.length ? { truncated: true } : {}) };
-        const bytes = Buffer.byteLength(JSON.stringify(row), "utf8") + 1;
-        if (bytes > this.remainingBytes) {
-          this.truncated = true;
-          this.exhausted = true;
-          return;
-        }
-        this.remainingBytes -= bytes;
-        if (row.truncated) this.truncated = true;
-        this.lines.push(row);
+        if (!seen.has(neighbor)) yield neighbor;
       }
       visitedThrough = end;
     }
