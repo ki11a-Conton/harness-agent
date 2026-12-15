@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { newAgentId, newEventId, newSessionId, newTurnId, type AgentEvent, type Session, type Turn } from "@ar/contracts";
+import { chatChanges } from "./chat-changes.js";
 import { chatUsage } from "./chat-usage.js";
 
 const session: Session = { id: newSessionId(), agentId: newAgentId(), cwd: ".", status: "active",
@@ -55,4 +56,41 @@ it("keeps missing/invalid counts and conflicting duplicate completions out of th
   expect(lines).toContain("cache read tokens (input subset): not reported (0/6 correlated attempts measured)");
   expect(lines).toContain("cache write tokens (input subset): not reported (0/6 correlated attempts measured)");
   expect(await chatUsage(session, deps([], [pending]))).toEqual(["usage: no settled turn in this session"]);
+});
+
+it.each([
+  ["clock rollback", 10, "failed"],
+  ["equal timestamps", 2, "cancelled"],
+] as const)("keeps /usage and /changes on the last settled turn across %s", async (_, previousStart, status) => {
+  const previous = { ...earlier, startedAt: previousStart };
+  const latest = { ...turn, status };
+  const running: Turn = { ...turn, id: newTurnId(), startedAt: 12, status: "running" };
+  const events = [
+    event("turn.started", {}, previous.id),
+    event("model.completed", { callId: "old", usage: { source: "measured", inputTokens: 20 } }, previous.id),
+    event("verification.completed", { passed: true }, previous.id),
+    event("turn.started", {}, latest.id),
+    completed("current", { source: "measured", inputTokens: 200 }),
+    event(status === "cancelled" ? "turn.cancelled" : "turn.failed",
+      { status, terminationReason: status === "cancelled" ? "cancelled" : "model_error" }, latest.id),
+    // An older terminal outbox may be published later. Neither it nor an
+    // unfinished turn can move the receipt off the latest settled turn.
+    event("turn.completed", { status: "completed" }, previous.id),
+    event("turn.started", {}, pending.id),
+    event("turn.started", {}, running.id),
+    { ...event("turn.started", {}, previous.id), sessionId: newSessionId() },
+  ].map((record, sequence) => ({ ...record, sequence }));
+  const history = deps(events, [latest, previous, pending, running].sort((a, b) => a.startedAt - b.startedAt));
+  const usage = await chatUsage(session, history);
+  const changes = await chatChanges(session, history);
+  expect.soft(usage[0]).toBe(`usage: ${latest.id} (${status})`);
+  expect.soft(usage).toContain("input tokens (includes cache): 200 (1/1 correlated attempts measured)");
+  expect.soft(changes[0]).toBe(`changes: ${latest.id} (${status})`);
+  expect.soft(changes).toContain("verification: not recorded");
+});
+
+it("does not prefer an old recorded start to a later settled turn missing a start event", async () => {
+  const history = deps([event("turn.started", {}, earlier.id)]);
+  expect((await chatUsage(session, history))[0]).toBe(`usage: ${turn.id} (failed)`);
+  expect((await chatChanges(session, history))[0]).toBe(`changes: ${turn.id} (failed)`);
 });
