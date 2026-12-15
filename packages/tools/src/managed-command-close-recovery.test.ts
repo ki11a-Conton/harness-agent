@@ -23,12 +23,14 @@ async function fixture() {
   let refuseDrain = false;
   const saved = async (): Promise<ManagedCommandRecord[]> => JSON.parse(await readFile(journal, "utf8"));
   const create = (recovered?: ManagedCommandRecord[]) => {
+    const lastSaved = new Map<string, ManagedCommandRecord["state"]>();
     const manager = new ManagedCommands({
       maxJobMs: 5000,
       resolveAuthority: async (ctx) => ({ signal: ctx.signal, deadlineAt: Date.now() + 10000 }),
       save: async (records) => {
         if (refuseDrain && records.length === 0) throw new Error("final-journal-write-failed");
         await writeFile(journal, JSON.stringify(records));
+        for (const record of records) lastSaved.set(record.id, record.state);
       },
       ...(recovered ? { recovered } : {}),
     });
@@ -49,7 +51,7 @@ async function fixture() {
       }
       throw new Error("actual command did not settle");
     };
-    return { manager, call, start, settled };
+    return { manager, call, start, settled, lastSaved };
   };
   return { cwd, journal, context, saved, create, failFinalWrite: () => { refuseDrain = true; } };
 }
@@ -57,12 +59,22 @@ async function fixture() {
 it.each(["succeeded", "failed", "explicit-cancel", "host-cancel"])("a clean %s shutdown does not manufacture an unknown recovery barrier", async (mode) => {
   const f = await fixture(), before = f.create();
   const service = mode.endsWith("cancel");
-  const code = "const fs=require('node:fs');fs.appendFileSync('starts','1');fs.writeFileSync('ready','1');" +
-    (service ? "setTimeout(()=>fs.writeFileSync('late','bad'),1500)" : mode === "failed" ? "process.exitCode=7" : "console.log('ACTUAL_OK')");
+  // A fixed timer could write 'late' before a busy host even requested
+  // cancellation. Only release this write after the host acknowledges it.
+  const code = "const fs=require('node:fs');fs.appendFileSync('starts','1');" +
+    (service ? "fs.writeFileSync('pid',String(process.pid));fs.writeFileSync('ready','1');" +
+      "setInterval(()=>{if(fs.existsSync('release')){fs.writeFileSync('late','bad');process.exit(0)}},10);" +
+      "setTimeout(()=>process.exit(2),30000)"
+      : mode === "failed" ? "process.exitCode=7" : "console.log('ACTUAL_OK')");
   const initial = await before.start(code);
   expect(initial.status, JSON.stringify(initial)).toBe("success");
   const jobId = initial.output.jobId;
-  if (service) await expect.poll(async () => readFile(join(f.cwd, "ready"), "utf8").catch(() => null), { timeout: 5000 }).toBe("1");
+  let pid: number | undefined;
+  if (service) {
+    await expect.poll(async () => readFile(join(f.cwd, "ready"), "utf8").catch(() => null), { timeout: 5000 }).toBe("1");
+    pid = Number(await readFile(join(f.cwd, "pid"), "utf8"));
+    expect(process.kill(pid, 0)).toBe(true);
+  }
   if (mode === "explicit-cancel") {
     const cancelled = await before.call("exec_cancel", { jobId });
     expect(cancelled.output?.state).toBe("cancelled");
@@ -72,6 +84,11 @@ it.each(["succeeded", "failed", "explicit-cancel", "host-cancel"])("a clean %s s
     expect(result.output?.exitCode).toBe(mode === "failed" ? 7 : 0);
   }
   await before.manager.close();
+  if (pid !== undefined) {
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    expect(before.lastSaved.get(jobId)).toBe("cancelled");
+    await writeFile(join(f.cwd, "release"), "closed");
+  }
   expect(await f.saved()).toEqual([]);
   const after = f.create(await f.saved());
   expect((await after.call("write_file", { path: "after-close", content: "ordinary edit" })).status).toBe("success");
@@ -80,10 +97,7 @@ it.each(["succeeded", "failed", "explicit-cancel", "host-cancel"])("a clean %s s
   expect((await after.settled(next.output.jobId)).output?.state).toBe("succeeded");
   expect(await readFile(join(f.cwd, "starts"), "utf8")).toBe("1");
   expect(await readFile(join(f.cwd, "second"), "utf8")).toBe("real fresh work");
-  if (service) {
-    await new Promise((done) => setTimeout(done, 1600));
-    await expect(readFile(join(f.cwd, "late"))).rejects.toMatchObject({ code: "ENOENT" });
-  }
+  if (service) await expect(readFile(join(f.cwd, "late"))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it("refuses to acknowledge a clean close if the final journal write fails", async () => {
