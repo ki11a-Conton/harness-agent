@@ -444,6 +444,41 @@ it("host close waits for the real original-turn continuation's metadata acknowle
   } finally { release(); spy.mockRestore(); }
 });
 
+it("correlates approval prompts with the current browser tool node after provider id reuse", async () => {
+  const id = newToolCallId();
+  const step = (name: string, args: Record<string, unknown>): ModelEvent[] => [
+    { type: "completed", timestamp: 0, result: { finishReason: "tool_calls", toolCalls: [{ id, name, args }] } },
+  ];
+  const provider = new ScriptedModelProvider([
+    step("list_files", { path: "." }),
+    step("write_file", { path: "confirm.txt", content: "pending" }),
+    ScriptedModelProvider.text("Done"),
+  ]);
+  const stack = await setup(provider);
+  await stack.call("session/prompt", send(stack.id));
+  await eventually(() => stack.harness.events.list(stack.id), events => events.some(event => event.type === "approval.created"));
+  const controller = new AbortController();
+  const stream = stack.service.stream("$events", {}, controller.signal)[Symbol.asyncIterator]();
+  try {
+    const ready = (await stream.next()).value as { clientId: string };
+    const frame = (await stream.next()).value as { event: string; eventId: string; request: { callId: string } };
+    expect(frame.event).toBe("approval/request");
+    const { asOfSeq } = await stack.call("session/projections", { sessionId: stack.id }) as { asOfSeq: number };
+    const page = await stack.call("session/page", { address: { kind: "session", sessionId: stack.id }, throughSeq: asOfSeq }) as
+      { records: Array<{ event: { type: string; data: unknown } }> };
+    expect(frame.request.callId).not.toBe(id);
+    expect(page.records.filter(row => row.event.type === "tool/call").map(row => row.event.data)).toMatchObject([
+      { callId: id, name: "list_files" }, { callId: frame.request.callId, name: "write_file" },
+    ]);
+    await expect(readFile(join(stack.directory, "confirm.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    await stack.service.call("$events/result", { clientId: ready.clientId, eventId: frame.eventId,
+      outcome: { kind: "result", value: "allowed-once" } }, stack.signal);
+    await eventually(() => stack.harness.store.listTurns(stack.id), turns => turns[0]?.status === "completed");
+    expect(await readFile(join(stack.directory, "confirm.txt"), "utf8")).toBe("pending");
+    expect(stack.harness.approvalStore.listDecisions(stack.id)).toMatchObject([{ value: "allow", scope: "one_call" }]);
+  } finally { controller.abort(); await stream.return?.(); }
+});
+
 it("event listener delegation and rejection do not approve an actual pending owner", async () => {
   const provider = new ScriptedModelProvider([ScriptedModelProvider.toolCall("write_file", { path: "approval.txt", content: "actual approved bytes" }), ScriptedModelProvider.text("written")]);
   const stack = await setup(provider);

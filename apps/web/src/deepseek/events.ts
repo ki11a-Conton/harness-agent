@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isAskReason, type AgentEvent, type ApprovalId, type AskId, type AskUserRequest, type SessionId, type TurnId } from "@ar/contracts";
 import type { Harness } from "@ar/harness";
+import { webToolMessages } from "./tool-wire-ids.js";
 
 export interface RemoteEventHost {
   harness: Harness;
@@ -255,9 +256,16 @@ export function createEventsService(host: RemoteEventHost) {
               const request = host.harness.approvalStore.listPending(item.sessionId).find(value => value.id === item.id)!;
               const events = await host.harness.events.list(item.sessionId);
               const source = events.find(event => event.type === "approval.created" && event.payload.approvalId === item.id);
+              // Match the pending chat node's presentation key. The native
+              // approval id and waterfall ownership are never rewritten.
+              let callId = source?.payload.toolCallId;
+              if (typeof callId === "string" && source?.turnId !== undefined && source.payload.hostOnly !== true) {
+                const owner = webToolMessages(await host.harness.store.listMessages(item.sessionId)).latest.get(callId);
+                if (owner?.turnId === source.turnId) callId = owner.id;
+              }
               yield { type: "waterfall", event: "approval/request", eventId, agentId: item.sessionId,
                 request: { toolName: typeof source?.payload.tool === "string" ? source.payload.tool : request.action,
-                  ...(typeof source?.payload.toolCallId === "string" ? { callId: source.payload.toolCallId } : {}),
+                  ...(typeof callId === "string" ? { callId } : {}),
                   reason: `${request.reason}\n${request.target}` } };
             }
           }

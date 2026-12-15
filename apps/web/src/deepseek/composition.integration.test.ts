@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
-import type { AgentEvent, ApprovalRequest, ModelProvider, SessionId, TurnId } from "@ar/contracts";
+import { newToolCallId, type AgentEvent, type ApprovalRequest, type ModelProvider, type SessionId, type TurnId } from "@ar/contracts";
 import { createDeepseekComposition } from "./composition.js";
 import { projectSessionHistory, type SessionHistoryRecord } from "./projections.js";
 import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
@@ -80,6 +80,46 @@ async function runUntilApproval(owner: Harness, actor: Awaited<ReturnType<Harnes
   await Promise.race([ready, running.then(outcome => { throw new Error(`Turn settled before requesting approval: ${outcome.status}`); })]);
   return { running };
 }
+
+it("retains the first read result when a provider reuses its tool id on the next turn", async () => {
+  const id = newToolCallId();
+  const read = (path: string) => [{ type: "completed" as const, timestamp: 0, result: { finishReason: "tool_calls" as const,
+    toolCalls: [{ id, name: "read_file", args: { path } }] } }];
+  const provider = new ScriptedModelProvider([
+    read("identity.txt"), ScriptedModelProvider.text("Read it"),
+    read("missing.txt"), ScriptedModelProvider.text("File not found"),
+  ]);
+  const stack = await fixture(provider);
+  const { sessions, harness } = stack.composition;
+  const sessionId = await stack.createSession();
+  const actor = await harness.sessions.load(sessionId);
+  const send = async (text: string) => {
+    const turn = await actor.createTurn({ sessionId, text });
+    expect((await actor.runTurn(turn.id)).status).toBe("completed");
+  };
+  await send("Read identity.txt");
+  const controller = new AbortController();
+  const address = { kind: "session", sessionId };
+  const follow = sessions.stream("session/follow", { request: { address } }, controller.signal)[Symbol.asyncIterator]();
+  try {
+    const first = (await follow.next()).value as { records: SessionHistoryRecord[] };
+    const atSeq = first.records.find(record => record.event.type === "turn/end")!.event.seq;
+    await send("Read missing.txt");
+    // The subscriber must get the next turn, not session/history-conflict.
+    expect((await follow.next()).value).toMatchObject({ type: "event", event: { type: "turn/start" } });
+    const { asOfSeq } = await sessions.call("session/projections", { request: { sessionId } }, signal()) as { asOfSeq: number };
+    const { records } = await sessions.call("session/page", { request: { address, throughSeq: asOfSeq } }, signal()) as { records: SessionHistoryRecord[] };
+    expect(records.slice(0, first.records.length)).toEqual(first.records);
+    expect(await chatTools(records)).toEqual([
+      { args: { path: "identity.txt" }, isError: false },
+      { args: { path: "missing.txt" }, isError: true },
+    ]);
+    const { sessionId: branch } = await sessions.call("session/fork", { request: { sessionId, atSeq } }, signal()) as { sessionId: SessionId };
+    expect((await harness.store.listMessages(branch)).map(message => message.content)).toEqual(["Read identity.txt", "", "PRIMARY", "Read it"]);
+    expect((await harness.store.listMessages(sessionId)).filter(message => message.role === "tool").map(message => message.toolCallId)).toEqual([id, id]);
+    expect(provider.calls).toHaveLength(4);
+  } finally { controller.abort(); await follow.return?.(); }
+});
 
 it("the production workspace owner carries the earlier fork boundary into its native session", async () => {
   let calls = 0;
@@ -410,28 +450,34 @@ it("review PR13: an idle replaced stable draft owner must not replay the full ph
   expect(fullPhysicalReads).toBeLessThanOrEqual(1);
 });
 
-// Run the shipped conversation assembler and assistant renderer, stopping at
-// the view-node boundary. Counting assistant/message records alone misses
-// collisions in the client's per-step render keys.
-async function chatReplies(records: SessionHistoryRecord[]): Promise<string[]> {
+// Run the shipped assembler and renderer to the view-node boundary.
+// Counting wire records alone misses collisions in the client's render keys.
+async function chatNodes(records: SessionHistoryRecord[], tools: boolean) {
   async function region(name: string, from: string, to: string) {
     const source = await readFile(new URL(`../../public/deepseek/harness-brand/plugins/dsh-client-ui-${name}/client.js`, import.meta.url), "utf8");
-    const start = source.indexOf("//#region lib/types/client/" + from);
+    const start = source.indexOf("//#region " + (from.startsWith("../") ? "" : "lib/types/client/") + from);
     const end = source.indexOf("//#region lib/types/client/" + to, start);
     if (start < 0 || end <= start) throw new Error("Missing client region: " + from);
     return source.slice(start, end);
   }
   const assembler = await region("conversation", "contract/conversation.js", "conversation/definition-registry.js");
   const renderer = await region("chat", "conversation-nodes/common.js", "contract/chat-nodes.js");
-  return vm.runInNewContext(assembler + renderer + `
+  const toolRegions = tools ? await region("chat", "../../util/values/lib/index.js", "chat/render-entry.js")
+    + await region("chat", "../../core/session/lib/types/surface.js", "conversation-nodes/command.js")
+    + await region("chat", "conversation-nodes/tool.js", "conversation-nodes/turn-error.js") : "";
+  return vm.runInNewContext(assembler + toolRegions + renderer + `
     const engine = new ConversationNodeAssembler(
-      { entries: () => [assistantDefinition], fallbackEntry: () => undefined },
+      { entries: () => [tools ? toolDefinition : assistantDefinition], fallbackEntry: () => undefined },
       { entries: () => [{ target: "chat", create: () => ({ replace: ({ nodes }) => nodes }) }] });
     engine.replaceWindow(records, false);
     engine.activateTarget("chat");
-    engine.snapshot("chat").filter(node => node.visibility === "visible").map(node => node.data.blocks[0].text);
-  `, { records });
+    engine.snapshot("chat").filter(node => node.visibility === "visible").map(node => tools
+      ? { args: JSON.parse(node.data.root.call.argsRaw), isError: node.data.root.isError }
+      : node.data.blocks[0].text);
+  `, { records, tools });
 }
+const chatReplies = (records: SessionHistoryRecord[]): Promise<string[]> => chatNodes(records, false);
+const chatTools = (records: SessionHistoryRecord[]) => chatNodes(records, true);
 
 it("the shipped chat keeps every copied assistant reply when forking after multiple turns", async () => {
   let calls = 0;

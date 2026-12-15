@@ -2,6 +2,7 @@ import { modelUsageForBrowser as usageOf } from "./browser-usage.js";
 import { EVENT_ABI_VERSION, toolNameOf } from "@ar/contracts";
 import type { AgentEvent, Message, MessageId, Session, TurnId } from "@ar/contracts";
 import { createActivityProjection } from "./activity-projections.js";
+import { webToolMessages } from "./tool-wire-ids.js";
 
 /** Browser DTOs follow dsh-api-session-controller@0.2.1-alpha.1/types,
  * dsh-session/types (format 4), and dsh-llm. These are wire values, not a
@@ -132,6 +133,9 @@ interface Attempt {
   textStarted: boolean;
 }
 interface AnchorPlan {
+  readonly messages: readonly Message[];
+  readonly toolEvents: ReadonlyMap<AgentEvent, AgentEvent>;
+  readonly toolOutcomes: ReadonlyMap<string, readonly AgentEvent[]>;
   readonly at: Map<number, number[]>;
   readonly barriers: Set<number>;
   readonly modelMessages: Set<string>;
@@ -143,9 +147,10 @@ interface AnchorPlan {
  * so a later append cannot renumber events a browser already followed. */
 export function projectSessionHistory(input: SessionProjectionInput): PageProjection {
   validateSources(input);
-  const { session, events, messages } = input;
+  const { session, events } = input;
   const initialModel = session.modelSelection?.initialModel ?? session.model;
   const plan = planMessageAnchors(input);
+  const { messages, toolOutcomes } = plan;
   const outputLimitedTurns = new Set(input.events.filter(event => event.type === "model.completed" && event.payload.finishReason === "length").map(event => event.turnId));
   const activity = createActivityProjection(session, messages, input.children, input.agentPreset);
   const records: SessionHistoryRecord[] = [];
@@ -155,10 +160,6 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
   const emittedCalls = new Set<string>();
   const turnNumbers = new Map<string, number>();
   const stepNumbers = new Map<string, number>();
-  const toolOutcomes = new Map<string, AgentEvent>();
-  for (const event of events) {
-    if (isToolOutcome(event) && typeof event.payload.toolCallId === "string") toolOutcomes.set(event.payload.toolCallId, event);
-  }
   let sourceCursor = -1;
   let revision = 0;
   let active: Attempt | undefined;
@@ -239,7 +240,7 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
     if (message.contextCheckpoint !== undefined) return;
     if (publishedMessages.has(message.id)) return;
     const content = contentOf(message);
-    const outcome = message.toolCallId === undefined ? undefined : toolOutcomes.get(message.toolCallId);
+    const outcome = message.toolCallId === undefined ? undefined : toolOutcomes.get(message.toolCallId)?.at(-1);
     const isError = outcome !== undefined && (outcome.type === "tool.failed"
       || (typeof outcome.payload.status === "string" && outcome.payload.status !== "success"));
     const wireMessage: JsonValue = {
@@ -406,7 +407,7 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
         break;
       case "tool.requested": {
         for (const message of anchored) publishMessage(message, event);
-        const callId = stringOf(event.payload.toolCallId);
+        const callId = stringOf((plan.toolEvents.get(event) ?? event).payload.toolCallId);
         const name = toolNameOf(event.payload);
         if (callId !== undefined && name !== undefined && !emittedCalls.has(callId)) {
           const args = event.payload.args ?? messages.flatMap(message => message.toolCalls ?? []).find(call => call.id === callId)?.args;
@@ -467,7 +468,7 @@ export function projectSessionHistory(input: SessionProjectionInput): PageProjec
         if (event.type === "ask.turn_waiting") closeStep(event.timestamp);
       }
     }
-    for (const derived of activity.consume(event)) {
+    for (const derived of activity.consume(plan.toolEvents.get(event) ?? event)) {
       assertJsonValue(derived.data, `activity projection from ${event.id}`);
       append(derived.type, event.timestamp, derived.data);
     }
@@ -519,7 +520,11 @@ export function pageSessionHistory(projection: PageProjection, request: SessionP
 }
 
 function planMessageAnchors(input: SessionProjectionInput): AnchorPlan {
-  const { events, messages } = input;
+  const { events } = input;
+  const { messages } = webToolMessages(input.messages);
+  const aliases = new Map<TurnId | undefined, Map<string, string>>();
+  const closedTurns = new Set<TurnId>();
+  const toolEvents = new Map<AgentEvent, AgentEvent>();
   const at = new Map<number, number[]>();
   const anchors = new Map<number, number>();
   const barriers = new Set<number>();
@@ -532,7 +537,20 @@ function planMessageAnchors(input: SessionProjectionInput): AnchorPlan {
     return index < 0 ? undefined : index;
   }
   const outcomeEvents = new Map<string, AgentEvent[]>();
-  for (const event of events) {
+  for (const source of events) {
+    // Host operations have their own presentation fences, never a model
+    // tool message. A late diagnostic for a closed turn is also kept in
+    // the journal but cannot re-anchor a committed result or settle a retry.
+    if (source.payload.hostOnly === true) continue;
+    if (source.turnId !== undefined) {
+      if (isToolOutcome(source) && closedTurns.has(source.turnId)) continue;
+      if (source.type === "turn.completed" || source.type === "turn.failed" || source.type === "turn.cancelled") closedTurns.add(source.turnId);
+    }
+    const raw = source.type === "tool.requested" || source.type === "tool.started" || isToolOutcome(source)
+      ? source.payload.toolCallId : undefined;
+    const key = typeof raw === "string" ? aliases.get(source.turnId)?.get(raw) : undefined;
+    const event = key === undefined ? source : { ...source, payload: { ...source.payload, toolCallId: key } };
+    if (event !== source) toolEvents.set(source, event);
     if (isToolOutcome(event) && typeof event.payload.toolCallId === "string") {
       const list = outcomeEvents.get(event.payload.toolCallId) ?? [];
       list.push(event); outcomeEvents.set(event.payload.toolCallId, list);
@@ -549,8 +567,20 @@ function planMessageAnchors(input: SessionProjectionInput): AnchorPlan {
           && event.payload.finishReason === "length" && message.incomplete.callId === event.payload.callId))
         && (typeof event.payload.text !== "string" || message.content === event.payload.text)
         && (typeof event.payload.toolCalls !== "number" || (message.toolCalls?.length ?? 0) === event.payload.toolCalls));
-      if (index === undefined) barriers.add(event.sequence);
-      else { anchor(index, event); modelMessages.add(messages[index]!.id); }
+      // A newer tool outcome beyond a missing assistant belongs to a batch
+      // we cannot identify yet. Never let it move an already visible result.
+      if (index === undefined) { barriers.add(event.sequence); break; }
+      anchor(index, event);
+      modelMessages.add(messages[index]!.id);
+      // Activate aliases only at the owning model fence. Retries and the
+      // orchestrator/Core terminal pair stay together until the next batch.
+      for (const [i, call] of (messages[index]!.toolCalls ?? []).entries()) {
+        const original = input.messages[index]!.toolCalls![i]!.id;
+        if (call.id === original) continue;
+        const turn = aliases.get(event.turnId) ?? new Map<string, string>();
+        turn.set(original, call.id);
+        aliases.set(event.turnId, turn);
+      }
     }
     if (event.type === "model.failed" && event.payload.purpose !== "compaction") {
       const incomplete = event.payload.incomplete;
@@ -579,7 +609,9 @@ function planMessageAnchors(input: SessionProjectionInput): AnchorPlan {
     if (index !== undefined) anchor(index, outcomes.at(-1)!);
     else if (messages.some(message => message.toolCalls?.some(call => call.id === callId))) barriers.add(outcomes[0]!.sequence);
   }
-  for (const event of events) {
+  for (const source of events) {
+    if (source.payload.hostOnly === true) continue;
+    const event = toolEvents.get(source) ?? source;
     const callId = stringOf(event.payload.toolCallId);
     if (callId !== undefined && (event.type === "tool.requested" || event.type === "tool.started")) {
       anchor(find(message => message.role === "assistant" && message.toolCalls?.some(call => call.id === callId) === true), event);
@@ -607,7 +639,7 @@ function planMessageAnchors(input: SessionProjectionInput): AnchorPlan {
     group.push(index); at.set(sequence, group);
   }
   for (const group of at.values()) group.sort((a, b) => a - b);
-  return { at, barriers, modelMessages };
+  return { at, barriers, modelMessages, messages, toolEvents, toolOutcomes: outcomeEvents };
 }
 
 function validateSources(input: SessionProjectionInput): void {
