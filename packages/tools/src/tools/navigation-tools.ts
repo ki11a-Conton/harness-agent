@@ -20,6 +20,7 @@ export interface GrepFilesToolInput {
   pattern: string;
   path?: string;
   fileGlob?: string | null;
+  fileContains?: string;
   caseSensitive?: boolean;
   /** Fixed-string search, useful for source text containing regex syntax. */
   literal?: boolean;
@@ -36,18 +37,19 @@ type GrepSearchOutput = GrepHit[] | GrepCountOutput | { summary: GrepScanSummary
 export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput> = {
   name: "grep_search",
   description:
-    "Search a workspace file or directory by regex or literal=true. Skips .git/node_modules/dist/build. Default hits are {file,line,column,text}. Long lines have truncated=true, textStartColumn and exclusive matchEndColumn. Columns are 1-based UTF-16. Use includeSummary=true or maxResultsPerFile for {summary,hits}. Check filesLimitedByPerFileCap. contextLines adds deduplicated context within 32 KiB. outputMode=files returns {summary,files}. outputMode=count scans the selection even with maxResults and ranks counts by matching lines per file, highest first. Each line counts once. In {summary,counts}, summary.matchingFiles and matchingLines are lower bounds if scanComplete=false. complete also requires all rows to fit. Changed files are omitted and counted in summary.changedFiles. Legacy arrays are positive evidence only. Check SCAN_INCOMPLETE and use targeted reads or approved exec for files over 512 KiB.",
+    "Search a workspace path by regex or literal=true. Skips .git/node_modules/dist/build. Hits: {file,line,column,text}. Clipped lines add truncated=true, textStartColumn and exclusive matchEndColumn (1-based UTF-16). Content with includeSummary=true, maxResultsPerFile, contextLines or fileContains returns {summary,hits}. Check filesLimitedByPerFileCap. Count ranks matching lines per file, scanning past maxResults. summary.matchingFiles and matchingLines are lower bounds unless scanComplete; complete also requires all rows. Changed files omitted: summary.changedFiles. Arrays are positive evidence only. Check SCAN_INCOMPLETE; use targeted reads or approved exec over 512 KiB.",
   inputSchema: z.object({
     pattern: z.string().min(1).max(8192),
     path: z.string().optional(),
-    fileGlob: z.string().nullish().describe("Filter by basename (*.ts at any depth) or by path (src/**/*.ts relative to the selected directory, or to the parent of a selected file). Supports *, ** and ?."),
+    fileGlob: z.string().nullish().describe("Basename (*.ts at any depth) or path (src/**/*.ts relative to selected directory or selected file’s parent). Supports *, ** and ?."),
+    fileContains: z.string().min(1).max(256).optional().describe("Require this literal anywhere in the same file. Uses caseSensitive. Only pattern produces hits/counts."),
     caseSensitive: z.boolean().optional(),
-    outputMode: z.enum(["content", "files", "count"]).optional().describe("Default content. files returns paths, count returns {file,matchingLines} rows. Both cap output at maxResults files and 32 KiB. contextLines and maxResultsPerFile require content."),
+    outputMode: z.enum(["content", "files", "count"]).optional().describe("Default content. files: {summary,files}; count: {summary,counts} with {file,matchingLines}. Both cap at maxResults files and 32 KiB; no contextLines or maxResultsPerFile."),
     literal: z.boolean().optional().describe("Match a fixed string including regex metacharacters."),
     maxResults: z.number().int().positive().max(5000).optional(),
     maxResultsPerFile: z.number().int().positive().max(5000).optional().describe("Limit matching lines per file. Set 1 to sample across files."),
     includeSummary: z.boolean().optional().describe("Set true to check scan coverage before claiming no matches."),
-    contextLines: z.number().int().min(1).max(10).optional().describe("Lines on each side of a hit. With maxResultsPerFile, share limited context across sampled files, nearest lines first. Check summary.contextTruncated for omissions."),
+    contextLines: z.number().int().min(1).max(10).optional().describe("Deduplicated lines each side (32 KiB total). With maxResultsPerFile, share across files nearest-first. Check summary.contextTruncated."),
   }).refine(input => (input.outputMode ?? "content") === "content" || (input.contextLines === undefined && input.maxResultsPerFile === undefined),
     { message: "contextLines and maxResultsPerFile require outputMode=content." }),
   risk: "readonly",
@@ -66,7 +68,8 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
     try {
       const summary = createGrepScanSummary();
       const window = input.contextLines === undefined ? undefined : new GrepContext(input.contextLines, input.maxResultsPerFile !== undefined);
-      const detailed = input.includeSummary || window !== undefined || input.maxResultsPerFile !== undefined;
+      const filterNote = input.fileContains === undefined ? "" : " (fileContains filter)";
+      const detailed = input.includeSummary || window !== undefined || input.maxResultsPerFile !== undefined || input.fileContains !== undefined;
       const search = {
         pattern: input.pattern,
         root: context.cwd,
@@ -74,6 +77,7 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
         caseSensitive: input.caseSensitive ?? false,
         literal: input.literal ?? false,
         fileGlob: input.fileGlob ?? null,
+        fileContains: input.fileContains,
         maxHits: input.maxResults ?? 200,
         ...(input.maxResultsPerFile !== undefined ? { maxHitsPerFile: input.maxResultsPerFile } : {}),
         signal: context.signal,
@@ -84,12 +88,12 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
         const output = await grepFiles({ ...search, outputMode: "count" });
         const { matchingLines, matchingFiles } = output.summary;
         return { status: "success", output, metadata: { ...output.summary },
-          evidence: [{ type: "file", description: "grep_search: observed " + matchingLines + " matching line(s) in " + matchingFiles + " file(s)", source: input.pattern, timestamp: Date.now() }] };
+          evidence: [{ type: "file", description: "grep_search: observed " + matchingLines + " matching line(s) in " + matchingFiles + " file(s)" + filterNote, source: input.pattern, timestamp: Date.now() }] };
       }
       if (input.outputMode === "files") {
         const files = await grepFiles({ ...search, outputMode: "files" });
         return { status: "success", output: { summary, files }, metadata: { ...summary },
-          evidence: [{ type: "file", description: "grep_search: " + files.length + " matching file(s)", source: input.pattern, timestamp: Date.now() }] };
+          evidence: [{ type: "file", description: "grep_search: " + files.length + " matching file(s)" + filterNote, source: input.pattern, timestamp: Date.now() }] };
       }
       const hits = await grepFiles(search);
       // The legacy array cannot carry model-visible completeness diagnostics.
@@ -103,7 +107,7 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
         status: "success",
         output: detailed ? { summary, hits, ...(window !== undefined ? { context: window.lines } : {}) } : hits,
         metadata: { ...summary },
-        evidence: [{ type: "file", description: `grep_search: ${hits.length} hit(s) for ${input.pattern}`, source: input.pattern, timestamp: Date.now() }],
+        evidence: [{ type: "file", description: `grep_search: ${hits.length} hit(s) for ${input.pattern}${filterNote}`, source: input.pattern, timestamp: Date.now() }],
       };
     } catch (err) {
       if (context.signal.aborted) return { status: "cancelled" };

@@ -95,6 +95,8 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 - `summary.matchingFiles` 和 `summary.matchingLines` 覆盖已扫描的文本文件。只有 `summary.scanComplete=true` 才能把它们当作所选范围内的总数。源文件在读取期间变化、不可读、超过 512 KiB 等情况会使统计不完整。二进制文件单独计入 `skippedBinaryFiles`。
 - `maxResults` 只限制展示的文件数，默认 200。清单受 32 KiB 输出上限约束。即使 `scanComplete=true`，展示不下全部匹配文件时 `summary.complete` 也会为 `false`。要降低扫描成本，可缩小 `path` 或 `fileGlob`。`contextLines` 和 `maxResultsPerFile` 仅适用于正文模式。
 
+只在同时包含另一段文字的文件里搜索，可以指定 `fileContains`。例如 `{"path":"src","pattern":"createSession","literal":true,"fileContains":"@ar/harness","outputMode":"count"}` 只对包含 `@ar/harness` 的文件统计 `createSession` 命中行。两处文字不必在同一行。条件是 1–256 个 UTF-16 码元的固定字符串，和主查询共用 `caseSensitive`。正文模式自动返回 `{summary,hits}`。`summary.filesMissingLiteral` 只统计缺少这段文字的已扫描文本文件，并不表示它们都命中了主查询。筛选结果不能证明语义关联，编辑前仍应带版本读取并核实。[源码对照和验证](../tasks/CODING-GREP-SAME-FILE-20261215.md)
+
 要按文件取样并查看首个匹配行，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"maxResults":6,"maxResultsPerFile":1}`。这会返回最多 6 个文件的首个匹配行，同时给出 `summary`。随后把 `path` 缩到目标文件并去掉单文件上限，即可查看那里的其他匹配。每文件取样可能需要读取更多文件。
 
 搜索超长行时，`truncated: true` 表示返回的是摘录。`column` 是匹配起点，`matchEndColumn` 是匹配终点（不含），`textStartColumn` 是摘录起点。三者都按原行从 1 开始的 UTF-16 列计算。若 `matchEndColumn <= textStartColumn + text.length`，可用 `text.slice(column - textStartColumn, matchEndColumn - textStartColumn)` 取出完整命中。更长的匹配可按返回的文件和行号重读。[设计与源码对照](research/grep-match-excerpts.md)
