@@ -42,6 +42,10 @@ CLI/Web 显式启用新策略时，共享启动器返回 `agentPromptChallenger`
 
 `claude-code-fork-main/README.md` 自述是 leaked source，本地没有找到开源许可证。本轮只核对该 README，没有读取或移植其实现/提示词；上表中有许可证的来源已足够支持本轮改进。
 
+## 可选的空测试提示
+
+新会话设置 `HARNESS_AGENT_PROMPT=coding-v2-coverage`。如果手动执行的 `node --test` 退出码为 0，但报告显示没有测试或全部跳过，主 Agent 会收到结构化计数，提醒它核实用户要求的行为。计数来自不可信的命令输出，不会触发额外命令或改变验收评级。见[识别范围和 CLI 对照](../tasks/CODING-EMPTY-SUITE-20261215.md)。
+
 ## 可选的交付前重复检查提示
 
 新会话可尝试 `HARNESS_AGENT_PROMPT=coding-v2-handoff`。若失败复现与配置的最终检查是同一条受支持命令，且模型刚按读取版本完成编辑，提示可避免只为交付而重复运行同一测试。不会跳过配置的验收，也不代替审批。见[触发条件与 CLI 对照](../tasks/CODING-FINAL-CHECK-20261214.md)。
