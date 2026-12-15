@@ -6,7 +6,7 @@ import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contr
 import { fileSha256, FileOperationCancelled, matchesFileSnapshot, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
 import { MAX_READ_PAGE_BYTES, readFileChanged, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
 import { readRangesFromHandle, type LineRange, type RangedRead } from "../read-ranges.js";
-import { MAX_READ_ANCHOR, readAnchorFromHandle, validReadAnchor, type AnchorExcerpt } from "../read-anchor.js";
+import { MAX_READ_ANCHOR, readAnchorFromHandle, validReadAnchor, type AmbiguousAnchor, type AnchorExcerpt } from "../read-anchor.js";
 import { resolveSearchScope } from "../navigate.js";
 import type { FileHandle } from "node:fs/promises";
 
@@ -124,11 +124,11 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           if (!stat.isFile()) throw new Error(stat.isDirectory() ? directoryHint(input.path) : "read_file requires a regular file");
           const paged = input.scan === "window" || input.offset !== undefined || input.limit !== undefined || input.maxBytes !== undefined;
           const expectedBytes = Number(stat.size);
-          let output: ReadFileOutput;
+          let output: ReadFileOutput | AmbiguousAnchor;
           if (input.anchor !== undefined) {
             const excerpt = await readAnchorFromHandle(handle, expectedBytes, context.signal, input.anchor, input.maxBytes);
             if ((await resolveSearchScope(context.cwd, input.path))?.type !== "file") throw readFileChanged();
-            output = { path: target, ...excerpt };
+            output = "ambiguous" in excerpt ? excerpt : { path: target, ...excerpt };
           } else if (input.ranges !== undefined) {
             const excerpts = await readRangesFromHandle(handle, input.ranges, { ...input, expectedBytes, signal: context.signal });
             output = { path: target, ...excerpts };
@@ -147,6 +147,12 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           throwIfFileCancelled(context.signal);
           if (!await matchesFileSnapshot(target, stat)) throw readFileChanged();
           throwIfFileCancelled(context.signal);
+          if (typeof output !== "string" && "ambiguous" in output) {
+            if (!output.ranges) throw new Error("Anchor is ambiguous. Include additional complete lines or inspect candidates with grep_search.");
+            throw new Error("Anchor is ambiguous. To compare candidates, request read_file on the same path without anchor, "
+              + `versioned=true, ranges=${JSON.stringify(output.ranges)}. `
+              + "Recheck the current context and version before choosing a unique target.");
+          }
           return {
             status: "success",
             output,

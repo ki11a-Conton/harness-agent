@@ -514,3 +514,64 @@ it("cancels during the anchor scan without returning an excerpt or version", asy
   expect(meter.bytes()).toBeLessThanOrEqual(65536);
   expect(meter.handles[0]?.fd).toBe(-1);
 });
+
+function candidateRanges(message?: string) {
+  const match = /ranges=(\[.+?\])/u.exec(message ?? "");
+  return match ? JSON.parse(match[1]!) as { startLine: number; endLine: number }[] : undefined;
+}
+
+it("offers a complete numeric reread only; the second read still needs permission and its own snapshot", async () => {
+  const file = "\ufeffα\r\nβ\nsecret-one\nother\nsecret-two\r\nα\nβ";
+  const path = join(cwd, "target.txt");
+  await fs.writeFile(path, file);
+  const meter = measureReads();
+  const args = { versioned: true, anchor: "α\nβ" };
+  const denied = await invoke(args, { deny: true });
+  expect(denied.status).toBe("denied");
+  expect(candidateRanges(denied.error?.message)).toBeUndefined();
+  expect(meter.handles).toHaveLength(0);
+  const result = await invoke(args);
+  expect(result.status).toBe("failed");
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+  expect(result.error?.message).not.toMatch(/secret|α|β|[0-9a-f]{64}|target\.txt/u);
+  const ranges = candidateRanges(result.error?.message);
+  expect(ranges).toEqual([{ startLine: 1, endLine: 3 }, { startLine: 5, endLine: 7 }]);
+  expect(meter.bytes()).toBe(Buffer.byteLength(file));
+  expect((await invoke({ versioned: true, ranges }, { deny: true })).status).toBe("denied");
+  expect(meter.handles).toHaveLength(1);
+  const current = file.replace("secret-two", "revised");
+  await fs.writeFile(path, current);
+  const read = await invoke({ versioned: true, ranges });
+  expect(read.output).toMatchObject({ sha256: createHash("sha256").update(current).digest("hex"),
+    ranges: [{ content: "\ufeffα\r\nβ\nsecret-one" }, { content: "revised\r\nα\nβ" }] });
+});
+
+it("does not suggest a partial candidate set, overlapping anchors or a read beyond the byte budget", async () => {
+  const locate = async (file: string, anchor: string, maxBytes?: number) => {
+    await fs.writeFile(join(cwd, "target.txt"), file);
+    const result = await invoke({ versioned: true, anchor, maxBytes });
+    expect(result.status).toBe("failed");
+    expect(result.error?.message).toMatch(/ambiguous/i);
+    expect(result.output).toBeUndefined();
+    return candidateRanges(result.error?.message);
+  };
+  expect(await locate("a\nx\nb\n-\n".repeat(8), "x")).toHaveLength(8);
+  expect(await locate("a\nx\nb\n-\n".repeat(9), "x")).toBeUndefined();
+  expect(await locate("x\nx\nx", "x\nx")).toBeUndefined();
+  expect(await locate("x\r\n🙂\nx", "x", 9)).toEqual([{ startLine: 1, endLine: 3 }]);
+  expect(await locate("x\r\n🙂\nx", "x", 8)).toBeUndefined();
+  expect(await locate("x\n" + "a".repeat(8192) + "\nx", "x")).toBeUndefined();
+});
+
+it("checks file identity again before disclosing candidate positions", async () => {
+  const path = join(cwd, "target.txt");
+  await fs.writeFile(path, "old\n---\nold\n");
+  await fs.utimes(path, 1000000000, 1000000000);
+  const meter = measureReads(async () => { await fs.writeFile(path, "new\n---\nnew\n"); });
+  const result = await invoke({ versioned: true, anchor: "old" });
+  expect(result.error?.message).toContain("READ_FILE_CHANGED");
+  expect(candidateRanges(result.error?.message)).toBeUndefined();
+  expect(result.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});

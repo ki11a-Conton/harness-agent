@@ -121,3 +121,55 @@ it.each([
     expect((await h.events.list(session.id)).some(event => event.type === "verification.completed")).toBe(true);
   } finally { await h.close(); await rm(cwd, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); }
 }, 30000);
+
+it("an ambiguous read identifies candidates but a moved target still needs a fresh version", async () => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "anchor-candidates-")));
+  const path = "shipping.cjs";
+  const anchor = "  return amount + 3;";
+  const member = "exports.member = amount => {\n" + anchor + "\n};";
+  const guest = member.replace("member", "guest");
+  const initial = guest + "\n\n" + member;
+  const moved = "// concurrent update\n" + member + "\n\n" + guest;
+  const fixed = member.replace(" + 3", "");
+  await writeFile(join(cwd, path), initial);
+  await writeFile(join(cwd, "check.cjs"), "const s = require('./shipping.cjs'); require('node:assert/strict').deepEqual([s.member(10),s.guest(10)], [10,13]);");
+  let step = 0;
+  const provider: ModelProvider = {
+    id: "candidate-replay", listModels: async () => [{ id: "offline", capabilities: { contextWindowTokens: 128000 } }],
+    createClient: () => ({ async *generate(request) {
+      const last = request.messages.filter(m => m.role === "tool").at(-1)?.content ?? "";
+      step++;
+      if (step === 1 || step === 4) {
+        if (step === 4) {
+          expect(last).toMatch(/file version changed/u);
+          expect(await readFile(join(cwd, path), "utf8")).toBe(moved);
+        }
+        yield* ScriptedModelProvider.toolCall("read_file", { path, versioned: true, anchor });
+      } else if (step === 2 || step === 5) {
+        expect(last).toMatch(/^\[failed\] .*Anchor is ambiguous/u);
+        expect(last).not.toMatch(/member|guest|sha256|exports/u);
+        const ranges = JSON.parse(/ranges=(\[.+?\])/u.exec(last.replaceAll('\\"', '"'))![1]!);
+        yield* ScriptedModelProvider.toolCall("read_file", { path, versioned: true, ranges });
+      } else if (step === 3 || step === 6) {
+        const { ranges, sha256 } = JSON.parse(last);
+        expect(ranges.map((r: { content: string }) => r.content)).toEqual(step === 3 ? [guest, member] : [member, guest]);
+        if (step === 3) await writeFile(join(cwd, path), moved);
+        yield* ScriptedModelProvider.toolCall("edit_file", { path, expectedSha256: sha256, oldText: member, newText: fixed });
+      } else {
+        expect(step).toBe(7);
+        yield* ScriptedModelProvider.text("Updated the member fee; verification pending.");
+      }
+    } }),
+  };
+  const h = await createHarness({ cwd, profile: "test", modelProvider: provider, model: { providerId: provider.id, modelId: "offline" },
+    task: { id: "fees", goal: "Remove the member fee", verification: [{ kind: "command", command: process.execPath, args: ["check.cjs"] }] },
+  });
+  try {
+    const session = await h.runtime.createSession({ cwd, agent: h.agents[0]! });
+    const turn = await h.runtime.startTurn(session.id, "Remove only the member fee.");
+    const result = await h.runtime.runTurn(session.id, turn.id, new AbortController().signal);
+    expect(result.grade).toBe("verified_complete");
+    expect(step).toBe(7);
+    expect(await readFile(join(cwd, path), "utf8")).toBe(moved.replace(member, fixed));
+  } finally { await h.close(); await rm(cwd, { recursive: true, force: true, maxRetries: 8 }); }
+}, 30000);
