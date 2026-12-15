@@ -1,9 +1,11 @@
 import { ContextPipeline } from "@ar/context";
+import { diagnosticRangeBlock, RANGES_GUIDANCE } from "./diagnostic-ranges.js";
 import type { ContextPipelineBuildOptions, ContextPipelineDeps, ContextPipelineResult } from "@ar/context";
 import { PROGRESS_PREFIX, READ_CYCLE_FEEDBACK, startsReadCycle } from "./read-cycle-feedback.js";
 
 export interface WorkspaceContextDeps extends ContextPipelineDeps {
   readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
+  diagnosticRanges?: boolean;
 }
 
 /** Environment comes from the current session, never the provider endpoint or
@@ -23,23 +25,34 @@ export function withWorkspaceContext(systemPrompt: string, cwd: string): string 
  * No shared cwd cache: simultaneous sessions can use different directories. */
 export class WorkspaceContextPipeline extends ContextPipeline {
   private readonly progressEnabled: boolean;
+  private readonly rangesEnabled: boolean;
 
   constructor(deps: WorkspaceContextDeps = {}) {
     super(deps);
+    this.rangesEnabled = deps.diagnosticRanges === true;
     this.progressEnabled = deps.readCycleFeedback === READ_CYCLE_FEEDBACK;
   }
 
   override async build(opts: ContextPipelineBuildOptions): Promise<ContextPipelineResult> {
     let systemPrompt = withWorkspaceContext(opts.systemPrompt, opts.cwd);
-    // Both the current launch and the frozen primary policy must opt in.
-    if (this.progressEnabled && opts.systemPrompt.startsWith(PROGRESS_PREFIX) && startsReadCycle(opts.messages)) {
+    const fits = (candidate: string, extra = 0) => {
       // Don't spend the task/output reserves on optional advice. Full
       // discovery, pricing and compaction still happen in the normal build.
-      const candidate = systemPrompt + "\n\n" + READ_CYCLE_FEEDBACK;
       const { system, task, output } = opts.budget.reserved;
       const known = this.estimateTextTokens(candidate) + this.estimateMessageTokens(opts.messages ?? [])
         + opts.priorBlocks.reduce((sum, b) => sum + b.tokens, 0);
-      if (known + system + task + output <= opts.budget.maxTokens) systemPrompt = candidate;
+      return known + extra + system + task + output <= opts.budget.maxTokens;
+    };
+    // Both the current launch and the frozen primary policy must opt in.
+    if (this.progressEnabled && opts.systemPrompt.startsWith(PROGRESS_PREFIX) && startsReadCycle(opts.messages)) {
+      const candidate = systemPrompt + "\n\n" + READ_CYCLE_FEEDBACK;
+      if (fits(candidate)) systemPrompt = candidate;
+    }
+    if (this.rangesEnabled && opts.systemPrompt.includes(RANGES_GUIDANCE)) {
+      const hint = diagnosticRangeBlock(opts.messages, text => this.estimateTextTokens(text));
+      if (hint && fits(systemPrompt, hint.tokens)) {
+        return super.build({ ...opts, systemPrompt, priorBlocks: [...opts.priorBlocks, hint] });
+      }
     }
     return super.build({ ...opts, systemPrompt });
   }
