@@ -169,6 +169,99 @@ describe("official DeepSeek Harness history projection", () => {
     expect(projection.projections.values.turnBoundary).toMatchObject({ openTurnStartSeq: null, lastTurn: 1 });
   });
 
+  it("isolates a second step's reused tool id even across a split journal/message read", () => {
+    const f = fixture();
+    const id = newToolCallId();
+    const request = (path: string) => {
+      const call = { id, name: "read_file", args: { path } };
+      f.event("model.started", { stepId: path });
+      f.message("assistant", "", { toolCalls: [call] });
+      f.event("model.completed", { text: "", toolCalls: 1, finishReason: "tool_calls" });
+      f.event("tool.requested", { toolCallId: id, name: call.name, args: call.args, stepId: path });
+    };
+    request("first");
+    f.event("tool.completed", { toolCallId: id, status: "success" });
+    f.message("tool", "first result", { toolCallId: id });
+    const previous = f.project();
+    const stale = [...f.messages];
+    request("second");
+    const beforeOutcome = f.project();
+    f.event("tool.failed", { toolCallId: id });
+    const split = projectSessionHistory({ session: f.session, events: f.events, messages: stale });
+    expect(split.records.slice(0, previous.records.length)).toEqual(previous.records);
+    expect(f.project().records).toEqual(beforeOutcome.records);
+    f.message("tool", "missing file", { toolCallId: id });
+    f.event("turn.completed");
+    const result = f.project();
+    expect(result.records.slice(0, beforeOutcome.records.length)).toEqual(beforeOutcome.records);
+    const calls = result.records.filter(row => row.event.type === "tool/call").map(row => recordData(row.event).callId);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toBe(id);
+    expect(calls[1]).not.toBe(id);
+    for (const [index, row] of result.records.filter(row => row.event.type === "assistant/message").entries()) {
+      expect(wireMessage(row.event).content).toMatchObject([{ type: "tool-call", id: calls[index] }]);
+    }
+    const results = result.records.filter(row => row.event.type === "tool/result").map(row => wireMessage(row.event));
+    expect(results).toMatchObject([
+      { toolCallId: id, source: { callId: id } },
+      { toolCallId: calls[1], source: { callId: calls[1] }, isError: true },
+    ]);
+    expect(results[0]!.isError).toBeUndefined();
+    const client = officialClient();
+    for (const row of result.records) client.assertEvent(row.event);
+  });
+
+  it("does not bind a late outcome or private host action to a reused id in the active turn", () => {
+    const f = fixture(), id = newToolCallId();
+    const call = { id, name: "read_file", args: { path: "source" } };
+    const nextTurn = newTurnId();
+    for (const turnId of [f.turnId, nextTurn]) {
+      const first = f.events.length;
+      f.message("user", "read", { turnId }); f.event("turn.started", { text: "read" });
+      f.event("model.started");
+      f.message("assistant", "", { turnId, toolCalls: [call] });
+      f.event("model.completed", { text: "", toolCalls: 1, finishReason: "tool_calls" });
+      f.event("tool.requested", { toolCallId: id, name: call.name, args: call.args });
+      if (turnId === f.turnId) {
+        f.event("tool.completed", { toolCallId: id, status: "success" });
+        f.message("tool", "first result", { toolCallId: id });
+        f.event("turn.completed");
+      }
+      for (let i = first; i < f.events.length; i++) f.events[i] = { ...f.events[i]!, turnId };
+    }
+    const before = f.project();
+    f.event("tool.failed", { toolCallId: id });
+    f.event("tool.completed", { toolCallId: id, hostOnly: true, tool: "web_workspace_read" }, false);
+    const after = f.project();
+    expect(after.records.slice(0, before.records.length)).toEqual(before.records);
+    expect(after.records.at(-1)!.event.type).toBe("harness/tool.failed");
+    expect(after.sourceCursor).toBe(f.events.at(-1)!.sequence);
+    expect(after.records.filter(row => row.event.type === "tool/result")).toHaveLength(1);
+  });
+
+  it("does not recycle an inherited tool key when a provider later sends that same literal id", () => {
+    const f = fixture(), id = newToolCallId();
+    for (const path of ["a", "b"]) {
+      f.message("assistant", "", { turnId: undefined, toolCalls: [{ id, name: "read_file", args: { path } }] });
+      f.message("tool", path, { turnId: undefined, toolCallId: id });
+      f.event("session.forked", { historical: true }, false);
+    }
+    const seed = f.project();
+    const keys = (page: PageProjection) => page.records.filter(row => row.event.type === "tool/call").map(row => recordData(row.event).callId);
+    expect(new Set(keys(seed)).size).toBe(2);
+    const reused = keys(seed)[1] as typeof id;
+    f.message("user", "next"); f.event("turn.started", { text: "next" }); f.event("model.started");
+    f.message("assistant", "", { toolCalls: [{ id: reused, name: "read_file", args: { path: "c" } }] });
+    f.event("model.completed", { text: "", toolCalls: 1, finishReason: "tool_calls" });
+    f.event("tool.requested", { toolCallId: reused, name: "read_file" });
+    f.event("tool.completed", { toolCallId: reused, status: "success" });
+    f.message("tool", "c", { toolCallId: reused });
+    const page = f.project();
+    expect(page.records.slice(0, seed.records.length)).toEqual(seed.records);
+    expect(new Set(keys(page)).size).toBe(3);
+    expect(page.records.filter(row => row.event.type === "tool/result").map(row => wireMessage(row.event).toolCallId)).toEqual(keys(page));
+  });
+
   it("holds the tool outcome append gap and preserves every published prefix when the result arrives", () => {
     const f = fixture();
     const prompt = f.message("user", "run");
