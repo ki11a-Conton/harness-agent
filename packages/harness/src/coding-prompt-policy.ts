@@ -1,3 +1,4 @@
+import { RANGES_GUIDANCE, RANGES_POLICY } from "./diagnostic-ranges.js";
 import { FOCUS_GUIDANCE, FOCUS_POLICY } from "./verification-focus.js";
 import { buildCodingSystemPrompt, buildCodingV2SystemPrompt, CODING_PROMPT_VERSION, CODING_PROMPT_V2 } from "@ar/agents";
 import { createProductionTools } from "@ar/tools";
@@ -16,15 +17,17 @@ export interface AgentPromptPolicy {
   readonly readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
 }
 
-const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY] as const;
+const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, RANGES_POLICY] as const;
 export type CodingPromptVersion = typeof versions[number];
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
-  if (version === FOCUS_POLICY || version === HANDOFF_POLICY) {
+  if (version === FOCUS_POLICY || version === HANDOFF_POLICY || version === RANGES_POLICY) {
     const base = createCodingPromptPolicy(CODING_PROMPT_V2);
-    return version === FOCUS_POLICY
-      ? Object.freeze({ ...base, version, primary: base.primary + "\n\n" + FOCUS_GUIDANCE })
-      : Object.freeze({ ...base, version, primary: HANDOFF_PREFIX + base.primary, handoffAdvice: HANDOFF_ADVICE });
+    if (version === HANDOFF_POLICY) {
+      return Object.freeze({ ...base, version, primary: HANDOFF_PREFIX + base.primary, handoffAdvice: HANDOFF_ADVICE });
+    }
+    const guidance = version === FOCUS_POLICY ? FOCUS_GUIDANCE : RANGES_GUIDANCE;
+    return Object.freeze({ ...base, version, primary: base.primary + "\n\n" + guidance });
   }
   if (version === CODING_PROMPT_V2 || version === PROGRESS_POLICY) {
     const tools = createProductionTools({ networkMode: "deny", availableTools: () => [] });

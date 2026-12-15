@@ -30,7 +30,7 @@ it("policy selector defaults to unchanged legacy and rejects unsupported/empty v
 
 it("keeps the SDK and environment selectors in sync for every opt-in coding variant", () => {
   const baseline = createCodingPromptPolicy("coding-v2");
-  for (const version of ["coding-v2-progress", "coding-v2-focus", "coding-v2-handoff"] as const) {
+  for (const version of ["coding-v2-progress", "coding-v2-focus", "coding-v2-handoff", "coding-v2-ranges"] as const) {
     const policy = createCodingPromptPolicy(version);
     expect(resolveAgentPromptPolicy(version)).toEqual(policy);
     expect(policy.version).toBe(version);

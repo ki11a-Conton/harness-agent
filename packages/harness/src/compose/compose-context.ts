@@ -15,6 +15,7 @@ import { DEFAULT_CONTEXT_BUDGET, type HarnessConfig, type HarnessFeatureFlags } 
 import type { WorkspaceContextDeps } from "../workspace-context.js";
 import { PathScopedContextPipeline } from "../path-scoped-instructions.js";
 import { EffectiveInstructionContextPipeline } from "../effective-instruction-context.js";
+import { RANGES_POLICY } from "../diagnostic-ranges.js";
 import { handoffSuite, HandoffContextPipeline } from "../final-check-followthrough.js";
 
 export interface ComposedContext {
@@ -50,6 +51,7 @@ export async function composeContext(
   // source/priority/tokens/reason).
   const pipelineDeps: WorkspaceContextDeps = {
     readCycleFeedback: config.agentPromptPolicy?.readCycleFeedback,
+    diagnosticRanges: config.agentPromptPolicy?.version === RANGES_POLICY,
     historyCompaction: true,
     ...(config.contextSummary !== undefined ? { summarize: createCodingSummaryAdapter(config.contextSummary) } : {}),
     onTelemetry: (event) => {

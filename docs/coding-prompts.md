@@ -58,6 +58,10 @@ readonly worker 只调查并交接路径/证据/不确定性；write worker 在�
 
 新会话设置 `HARNESS_AGENT_PROMPT=coding-v2-focus`，在 CLI 的 `--verify` 中指定一个测试，例如 `node --test current/format.test.cjs`。若普通 `search_files` 的完整结果已列出该文件，`includeSummary=true` 时摘要可标出其在 `hits` 中的下标。它不会额外读文件、运行检查或替代审批。恢复会话时保留原策略和检查参数。见[支持范围与对照实测](../tasks/CODING-VERIFICATION-FOCUS-20261214.md)。
 
+## 可选的多处编译错误定位
+
+设置 `HARNESS_AGENT_PROMPT=coding-v2-ranges`，让主 Agent 在宿主验收失败后看到同一个 TypeScript 文件中多处报错的行号范围。它可以申请一次版本化读取来核对这些位置。行号只是不可信的线索，不自动读写文件，不增加验收次数。见[支持范围和离线对照](../tasks/CODING-DIAGNOSTIC-RANGES-20261215.md)。
+
 ## 验收与效果边界
 
 ```bash
