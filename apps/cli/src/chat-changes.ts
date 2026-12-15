@@ -1,16 +1,16 @@
 import { isAbsolute, relative, sep } from "node:path";
-import { toolNameOf, type EventStore, type Session, type SessionStore } from "@ar/contracts";
+import { toolNameOf, type Session } from "@ar/contracts";
+import { latestReceipt, type ReceiptDeps } from "./chat-receipt.js";
 
 const MAX_ROWS = 30;
 const scope = "Only recorded write_file/edit_file successes; not a Git diff. Shell and external changes are not included.";
 
 /** Read the existing durable journal. No working-tree reads, tool execution,
  * model calls or model-generated diff claims belong in this command. */
-export async function chatChanges(session: Session, deps: { store: Pick<SessionStore, "listTurns">; events: Pick<EventStore, "list"> }): Promise<string[]> {
-  const turn = (await deps.store.listTurns(session.id)).findLast(row => row.sessionId === session.id
-    && (row.status === "completed" || row.status === "failed" || row.status === "cancelled"));
-  if (turn === undefined) return ["changes: no settled turn in this session"];
-  const events = (await deps.events.list(session.id)).filter(event => event.sessionId === session.id && event.turnId === turn.id);
+export async function chatChanges(session: Session, deps: ReceiptDeps): Promise<string[]> {
+  const receipt = await latestReceipt(session.id, deps);
+  if (!receipt) return ["changes: no settled turn in this session"];
+  const { turn, events } = receipt;
   const paths = new Map<string, number>();
   for (const event of events) {
     const tool = toolNameOf(event.payload);

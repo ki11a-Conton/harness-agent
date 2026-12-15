@@ -1,4 +1,5 @@
-import type { EventStore, Session, SessionStore } from "@ar/contracts";
+import type { Session } from "@ar/contracts";
+import { latestReceipt, type ReceiptDeps } from "./chat-receipt.js";
 
 type Counters = ReadonlyArray<number | undefined>;
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -18,15 +19,14 @@ function measured(value: unknown): Counters {
 }
 
 /** Project the latest settled turn's durable usage; never call a provider. */
-export async function chatUsage(session: Session, deps: { store: Pick<SessionStore, "listTurns">; events: Pick<EventStore, "list"> }): Promise<string[]> {
-  const turn = (await deps.store.listTurns(session.id)).findLast(row => row.sessionId === session.id
-    && (row.status === "completed" || row.status === "failed" || row.status === "cancelled"));
-  if (!turn) return ["usage: no settled turn in this session"];
+export async function chatUsage(session: Session, deps: ReceiptDeps): Promise<string[]> {
+  const receipt = await latestReceipt(session.id, deps);
+  if (!receipt) return ["usage: no settled turn in this session"];
+  const { turn, events } = receipt;
   const calls = new Map<string, { completion?: Counters; conflict?: boolean }>();
   let unlinked = 0;
-  for (const event of await deps.events.list(session.id)) {
-    if (event.sessionId !== session.id || event.turnId !== turn.id
-      || (event.type !== "model.started" && event.type !== "model.completed" && event.type !== "model.failed")) continue;
+  for (const event of events) {
+    if (event.type !== "model.started" && event.type !== "model.completed" && event.type !== "model.failed") continue;
     const callId = event.payload.callId;
     if (typeof callId !== "string" || callId.length === 0) {
       if (event.type !== "model.failed") unlinked++;
