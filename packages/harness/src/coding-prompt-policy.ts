@@ -4,6 +4,7 @@ import { buildCodingSystemPrompt, buildCodingV2SystemPrompt, CODING_PROMPT_VERSI
 import { createProductionTools } from "@ar/tools";
 import { PROGRESS_POLICY, PROGRESS_PREFIX, READ_CYCLE_FEEDBACK } from "./read-cycle-feedback.js";
 import { PRODUCTION_TOOL_NAMES, READONLY_TOOL_NAMES } from "./tool-names.js";
+import { COVERAGE_GUIDANCE, COVERAGE_POLICY } from "./empty-suite.js";
 import { HANDOFF_ADVICE, HANDOFF_POLICY, HANDOFF_PREFIX } from "./final-check-followthrough.js";
 
 /** Persist actual compiled text, not just an identifier: the existing config
@@ -17,7 +18,7 @@ export interface AgentPromptPolicy {
   readonly readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
 }
 
-const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, RANGES_POLICY] as const;
+const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, RANGES_POLICY, COVERAGE_POLICY] as const;
 export type CodingPromptVersion = typeof versions[number];
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
@@ -37,6 +38,10 @@ export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-
       readonlyWorker: buildCodingV2SystemPrompt({ role: "readonly-worker", tools: tools.filter(t => (READONLY_TOOL_NAMES as readonly string[]).includes(t.name)) }),
       writeWorker: buildCodingV2SystemPrompt({ role: "write-worker", tools }),
     });
+  }
+  if (version === COVERAGE_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    return Object.freeze({ ...base, version, primary: base.primary + "\n\n" + COVERAGE_GUIDANCE });
   }
   if (version !== CODING_PROMPT_VERSION) throw new TypeError("unsupported coding prompt version");
   return Object.freeze({
