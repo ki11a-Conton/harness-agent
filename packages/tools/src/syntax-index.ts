@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { dirname, extname, join, relative, resolve } from "node:path";
+import type { LineRange } from "./read-ranges.js";
 import type { Node } from "@vscode/tree-sitter-wasm";
 import { withSyntaxTree } from "./syntax-parser.js";
 import { skipped, inheritIgnoreLayers, ignored, type IgnoreLayer } from "./syntax-scope.js";
@@ -16,6 +17,8 @@ const hash = (value: string | Buffer) => createHash("sha256").update(value).dige
 export interface SyntaxTag {
   name: string; kind: string; role: "definition" | "import" | "reference";
   line: number; endLine: number; column: number; text: string; truncated?: true;
+  /** Inclusive read_file lines of the enclosing multiline declaration node, not the identifier. */
+  declarationRange?: LineRange;
 }
 interface ParsedTags { tags: SyntaxTag[]; complete: boolean; bytes: number }
 const cache = new Map<string, ParsedTags>();
@@ -43,6 +46,7 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
   return withSyntaxTree(content, language, signal, (root, deadline) => {
     const lines = content.split("\n");
     const tags: SyntaxTag[] = [];
+    const validTree = !root.hasError;
     const stack: Node[] = [root];
     const bindings = new Map<number, string>();
     let visited = 0;
@@ -79,14 +83,23 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
         }
         const name = Buffer.from(node.text, "utf8").toString("utf8");
         const { row, column } = node.startPosition;
-        tags.push({ name, kind: binding ?? (imported ? "import" : "reference"),
+        const tag: SyntaxTag = { name, kind: binding ?? (imported ? "import" : "reference"),
           role: binding ? "definition" : imported ? "import" : "reference", line: row + 1,
           endLine: node.endPosition.row + 1, column: column + 1,
-          ...tagExcerpt(lines[row] ?? "", column, name.length) });
+          ...tagExcerpt(lines[row] ?? "", column, name.length) };
+        // Only direct bindings have an unambiguous declaration parent.
+        // Tree-sitter's end position is exclusive; read_file's endLine is inclusive.
+        if (validTree && binding && parent?.type === binding) {
+          const startLine = parent.startPosition.row + 1;
+          const end = parent.endPosition;
+          const endLine = end.row + (end.column === 0 ? 0 : 1);
+          if (endLine > startLine) tag.declarationRange = { startLine, endLine };
+        }
+        tags.push(tag);
       }
       for (let i = children.length - 1; i >= 0; i--) if (children[i]) stack.push(children[i]!);
     }
-    const parsed = { tags, complete: !root.hasError && stack.length === 0, bytes: Buffer.byteLength(JSON.stringify(tags)) };
+    const parsed = { tags, complete: validTree && stack.length === 0, bytes: Buffer.byteLength(JSON.stringify(tags)) };
     const replaced = cache.get(key); if (replaced) cachedBytes -= replaced.bytes;
     cache.set(key, parsed); cachedBytes += parsed.bytes;
     while (cache.size > 256 || cachedBytes > 16 * 1024 * 1024) {
@@ -208,7 +221,7 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
       if (tagsTotal + parsed.tags.length > 100000) { result.skippedFiles++; result.complete = false; return; }
       tagsTotal += parsed.tags.length;
       result.files.push({ file: normalizeSlashes(relative(scope.root, name)), sha256: hash(bytes), language,
-        tags: parsed.tags.map(tag => ({ ...tag })) });
+        tags: parsed.tags.map(tag => tag.declarationRange ? { ...tag, declarationRange: { ...tag.declarationRange } } : { ...tag }) });
     } catch (error) { if (signal?.aborted) throw error; result.skippedFiles++; result.complete = false; }
   };
   await visit(scope.path, rules);

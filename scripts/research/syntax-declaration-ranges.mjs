@@ -1,0 +1,161 @@
+// Run after compiling both trees: node scripts/research/syntax-declaration-ranges.mjs <baseline>
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const states = "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
+const fees = Object.fromEntries(states.map((state, i) => [state, 25 * (1 + i % 8)]));
+const goal = "Waive the 500-cent base fee in quoteStandard on orders of at least $100. Keep surcharges and express pricing unchanged. Verify.";
+const file = "shipping.cjs";
+const checker = `
+const assert = require('node:assert/strict');
+const { quoteStandard, quoteExpress } = require('./shipping.cjs');
+for (const [state, fee] of Object.entries(${JSON.stringify({ ...fees, other: 0 })})) {
+  for (const cents of [9999, 10000, 10001]) {
+    assert.equal(quoteStandard(state, cents), fee + (cents < 10000 ? 500 : 0));
+    assert.equal(quoteExpress(state, cents), fee + 1200);
+  }
+}
+console.log("VERIFIED_PRICING");
+`;
+function source(compact) {
+  const table = JSON.stringify(fees, null, 2).replaceAll("\n", "\n  ");
+  const quote = (name, base) => {
+    const open = "function " + name + "(state, subtotalCents) {";
+    const ret = "return " + base + " + extra;";
+    return compact ? [open + " const extra = fees[state] ?? 0; " + ret + " }"]
+      : [open, "  const extra = " + table + "[state] ?? 0;", "  " + ret, "}"];
+  };
+  return ["'use strict';", ...(compact ? ["const fees = " + table + ";"] : []),
+    ...quote("quoteStandard", 500), ...quote("quoteExpress", 1200),
+    "module.exports = { quoteStandard, quoteExpress };", ""].join("\n").replaceAll("\n", "\r\n");
+}
+
+// Same policy for both trees: read a known declaration or page until the closing
+// brace. Derive the edit from the actual versioned source, not the search text.
+function decide(run, last) {
+  if (!last) return ["symbol_search", { path: file, symbol: "quoteStandard", mode: "syntax" }];
+  if (run.phase === "exec") {
+    assert(last.includes("VERIFIED_PRICING"));
+    run.phase = "done";
+    return [];
+  }
+  if (run.phase === "search" || run.phase === "read") run.evidenceBytes += Buffer.byteLength(last);
+  const result = JSON.parse(last);
+  if (run.phase === "search") {
+    assert(result.complete);
+    const defs = result.hits.filter(h => h.role === "definition");
+    assert.equal(defs.length, 1);
+    const { file: path, line, declarationRange, sha256 } = defs[0];
+    assert.equal(path, file);
+    assert.match(sha256, /^[a-f0-9]{64}$/);
+    run.version = sha256;
+    run.phase = "read";
+    const page = declarationRange ? { ranges: [declarationRange] } : { offset: line, limit: run.limit };
+    return ["read_file", { path, versioned: true, ...page }];
+  }
+  if (run.phase === "read") {
+    assert.equal(result.sha256, run.version);
+    const page = result.ranges?.[0] ?? result;
+    run.readBytes += Buffer.byteLength(page.content);
+    run.pages.push([page.startLine, page.endLine]);
+    run.body.push(...page.content.split("\r\n"));
+    const stop = run.body.findIndex(line => line.endsWith("}"));
+    if (stop < 0) {
+      assert(result.nextOffset && run.pages.length < 3);
+      return ["read_file", { path: file, versioned: true, offset: result.nextOffset, limit: run.limit }];
+    }
+    const body = run.body.slice(0, stop + 1).join("\n");
+    const amount = /^function quoteStandard\(state, (\w+)\)/.exec(body)?.[1];
+    const original = /return 500 \+ (\w+);/.exec(body);
+    assert(amount && original);
+    const newText = "return (" + amount + " >= 10000 ? 0 : 500) + " + original[1] + ";";
+    run.phase = "edit";
+    return ["edit_file", { path: file, expectedSha256: result.sha256, profile: "strict", oldText: original[0], newText }];
+  }
+  assert.equal(run.phase, "edit");
+  assert.equal(result.replacements, 1);
+  run.phase = "exec";
+  return ["exec", { command: process.execPath, args: ["check.cjs"] }];
+}
+
+async function probe(root, compact, limit) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "syntax-ranges-")));
+  const project = join(dir, "project");
+  const run = { compact, limit, phase: "search", body: [], tools: [], pages: [], evidenceBytes: 0, readBytes: 0, requests: 0 };
+  let failure;
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.url, "/v1/chat/completions");
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const last = JSON.parse(raw).messages.filter(m => m.role === "tool").at(-1)?.content;
+      const [name, args] = decide(run, last);
+      if (name) run.tools.push(name);
+      run.requests++;
+      const delta = name ? { role: "assistant", content: null, tool_calls: [{
+        index: 0, id: "call_" + run.requests, type: "function", function: { name, arguments: JSON.stringify(args) },
+      }] } : { role: "assistant", content: "Verified both shipping prices." };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end("data: " + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: name ? "tool_calls" : "stop" }] }) + "\n\ndata: [DONE]\n\n");
+    } catch (error) {
+      failure = error;
+      res.writeHead(500).end();
+    }
+  });
+  try {
+    await mkdir(project);
+    await writeFile(join(project, file), source(compact));
+    await writeFile(join(project, "check.cjs"), checker);
+    await new Promise((ok, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ok); });
+    const env = {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, OPENAI_MODEL: "local-fixture", OPENAI_API_KEY: "offline",
+      OPENAI_BASE_URL: "http://127.0.0.1:" + server.address().port + "/v1", OPENAI_MAX_PROVIDER_RETRIES: "0",
+      HARNESS_AGENT_PROMPT: "coding-v2", HARNESS_MEMORY: "0",
+    };
+    const args = [join(root, "apps/cli/dist/main.js"), "--data-dir", join(dir, "state"), "run", project, goal, "--verify", "node check.cjs"];
+    await new Promise((ok, reject) => {
+      const child = execFile(process.execPath, args, { cwd: dir, env, timeout: 60000 }, (err, stdout, stderr) => {
+        if (failure || err) return reject(failure ?? err);
+        if (!stdout.includes("grade: verified_complete")) return reject(new Error(stdout + stderr));
+        run.approvals = (stderr.match(/allowed for this call/g) ?? []).length;
+        ok();
+      });
+      child.stdin.end("allow\n".repeat(8));
+    });
+    assert.equal(run.phase, "done");
+    assert(run.approvals >= 2);
+    const final = await readFile(join(project, file), "utf8");
+    assert.equal(final, source(compact).replace("return 500 +", "return (subtotalCents >= 10000 ? 0 : 500) +"));
+    assert.equal(await readFile(join(project, "check.cjs"), "utf8"), checker);
+    const { body, ...metrics } = run;
+    return { ...metrics, final: createHash("sha256").update(final).digest("hex") };
+  } finally {
+    server.closeAllConnections();
+    await new Promise(done => server.close(done));
+    await rm(dir, { recursive: true, force: true, maxRetries: 8 });
+  }
+}
+
+assert(process.argv[2], "Supply the compiled baseline checkout directory.");
+for (const [compact, limit] of [[false, 40], [false, 128], [true, 40]]) {
+  const baseline = await probe(resolve(process.argv[2]), compact, limit);
+  const candidate = await probe(fileURLToPath(new URL("../../", import.meta.url)), compact, limit);
+  console.log(JSON.stringify({ baseline, candidate }));
+  assert.equal(baseline.final, candidate.final);
+  assert.equal(baseline.version, candidate.version);
+  assert.equal(baseline.approvals, candidate.approvals);
+  assert.deepEqual(candidate.tools, ["symbol_search", "read_file", "edit_file", "exec"]);
+  assert.equal(baseline.requests - candidate.requests, !compact && limit === 40 ? 1 : 0);
+  if (compact) assert.deepEqual(baseline, candidate);
+  else {
+    assert.deepEqual(candidate.pages, [[2, 56]]);
+    assert(candidate.readBytes < baseline.readBytes);
+    assert(candidate.evidenceBytes < baseline.evidenceBytes);
+  }
+}
