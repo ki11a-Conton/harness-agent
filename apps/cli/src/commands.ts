@@ -687,7 +687,9 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
     // verification answer or an internal checkpoint from the same turn.
     const last = events.findLast(event => event.type === "model.completed" && event.payload.purpose === undefined);
     const emptyCap = last?.payload.finishReason === "length" && last.payload.accountingOnly === true;
-    const summary = emptyCap ? undefined : messages.findLast(m => m.role === "assistant" && m.toolCalls === undefined)?.content;
+    // Compaction handoffs are assistant messages for the model, not replies.
+    const summary = emptyCap ? undefined : messages.findLast(m =>
+      m.role === "assistant" && m.toolCalls === undefined && m.contextCheckpoint === undefined)?.content;
     const files = outcome.state?.filesChanged ?? [];
     const task = deps.resolvedConfig?.value.task;
     const verification = verificationLine(events, (task?.verification?.length ?? 0) > 0 || task?.completionPolicy?.requiresVerification === true);
