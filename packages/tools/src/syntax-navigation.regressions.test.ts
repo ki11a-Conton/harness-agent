@@ -253,3 +253,61 @@ it("keeps the requested name visible when a fallback declaration exceeds the exc
   expect(hits[0]!.text).toContain("Price");
   expect(hits[0]!.text.length).toBeLessThanOrEqual(2000);
 });
+
+it.each([
+  ["view.cjs", "function render() {\r\n  return '🧭';\r\n}\r\nrender();", 1, 1, 3],
+  ["view.ts", "class View {\n  render() {\n    return 1;\n  }\n}\nnew View().render();", 2, 2, 4],
+  ["view.py", "@cache\ndef render():\n    return 1\n\nrender()", 2, 2, 3],
+  ["view.go", "package main\ntype View struct{}\nfunc (\n  v View,\n) render() int {\n  return 1\n}\nfunc main() { View{}.render() }", 3, 5, 7],
+  ["view.rs", "pub fn render() -> i32 {\n    1\n}\nfn main() { render(); }", 1, 1, 3],
+] as const)("distinguishes a multiline declaration from the identifier and calls in %s", async (file, body, startLine, line, endLine) => {
+  await writeFile(join(root, file), body);
+  const result = await search("render", file);
+  expect(result.complete).toBe(true);
+  expect(result.hits).toMatchObject([
+    { role: "definition", line, endLine: line, declarationRange: { startLine, endLine } },
+    { role: "reference" },
+  ]);
+  expect(result.hits[1]).not.toHaveProperty("declarationRange");
+  expect((await search("render", file, 1)).hits[0]).toEqual(result.hits[0]);
+});
+
+it("does not invent ranges for malformed trees, one-liners or indirect bindings", async () => {
+  await writeFile(join(root, "bad.ts"), "function render() {\n  return 1;\n");
+  await writeFile(join(root, "other.ts"), "function render() {}\nconst {\n  item\n} = source;");
+  const result = await search("render");
+  expect(result.complete).toBe(false);
+  expect(result.hits).toHaveLength(2);
+  for (const hit of result.hits) expect(hit).not.toHaveProperty("declarationRange");
+  const unpacked = await search("item", "other.ts");
+  expect(unpacked.hits).toMatchObject([{ role: "definition" }]);
+  expect(unpacked.hits[0]).not.toHaveProperty("declarationRange");
+});
+
+it("isolates range hints from cache mutations and same-path source changes", async () => {
+  const file = join(root, "view.ts");
+  await writeFile(file, "function render() {\n  return 1;\n}");
+  const first = (await search("render")).hits[0]!;
+  expect(first).toHaveProperty("declarationRange");
+  first.declarationRange!.endLine = 90;
+  expect((await search("render")).hits[0]).toMatchObject({ declarationRange: { endLine: 3 } });
+  await writeFile(file, "function render() {\n\n  return 1;\n}");
+  const updated = (await search("render")).hits[0]!;
+  expect(updated).toMatchObject({ declarationRange: { endLine: 4 } });
+  expect(updated.sha256).not.toBe(first.sha256);
+  expect((await search("render", "view.ts", 1, "lexical")).hits[0]).not.toHaveProperty("declarationRange");
+});
+
+it("never displaces syntax hits for optional ranges in the 64 KiB budget", async () => {
+  const body = "function render() {\n  return 1;\n}\n";
+  await writeFile(join(root, "many.js"), body.repeat(270));
+  const result = await search("render", "many.js", 500);
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(64 * 1024);
+  expect(result.complete).toBe(true);
+  expect(result.hits).toHaveLength(270);
+  await writeFile(join(root, "many.js"), body.repeat(500));
+  const limited = await search("render", "many.js", 500);
+  expect(Buffer.byteLength(JSON.stringify(limited))).toBeLessThanOrEqual(64 * 1024);
+  expect(limited).toMatchObject({ complete: false, limitReason: "output_bytes" });
+  expect(limited.hits.length).toBeGreaterThanOrEqual(270);
+});

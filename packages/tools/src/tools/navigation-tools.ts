@@ -3,6 +3,7 @@ import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contr
 import { errorInfo } from "@ar/contracts";
 import { createGrepScanSummary, createRepoTreeSummary, grepFiles, repoTree, symbolSearch, type GrepScanSummary, type GrepCountOutput, type GrepHit, type SymbolHit, type RepoTreeEntry, type RepoTreeSummary } from "../navigate.js";
 import { indexedSymbolSearch, isIndexedSourceFile, SYMBOL_INDEX_SKIP_DIRS, type LexicalScanSummary } from "../symbol-index.js";
+import type { LineRange } from "../read-ranges.js";
 import { syntaxSymbolSearch } from "../syntax-index.js";
 import { needsReadGuard } from "../secondary-read.js";
 import { definitionReader } from "../definition-source.js";
@@ -200,7 +201,7 @@ export interface SymbolSearchToolInput {
 export interface SymbolSearchToolOutput {
   fallback: boolean;
   indexer: string;
-  hits: SymbolHit[];
+  hits: Array<SymbolHit & { declarationRange?: LineRange; sha256?: string }>;
   filesIndexed?: number;
   complete?: boolean;
   lexicalSummary?: LexicalScanSummary;
@@ -247,7 +248,7 @@ export const symbolSearchTool: ToolDefinition<
 > = {
   name: "symbol_search",
   description:
-    "Find symbols by name in the selected file/directory. mode:syntax uses bounded Tree-sitter AST tags for TS/JS, Python, Rust and Go with source hashes, ignoring comments/strings; references are candidates, not LSP resolution. Default lexical mode combines the TS/JS index with heuristic fallback for other files. Long lines are excerpts (truncated=true); files above 24 MiB are skipped and lines above 1M characters are searched approximately in chunks. complete=false, limitReached, supplementalSearch=incomplete/skipped_limit, or scanSummary.complete=false signal incomplete results; narrow the path, read a specific file, or use an approved command. Heuristic results are not semantic resolution.",
+    "Find symbols in a file/directory. mode:syntax uses TS/JS, Python, Rust and Go Tree-sitter tags (512 KiB/file; skips comments/strings). Multiline definitions may include declarationRange for read_file ranges (1-based inclusive). Check sha256 with versioned=true. References are candidates, not LSP. Default lexical mode: TS/JS index + heuristics. Long lines are excerpts (truncated=true); skips files over 24 MiB, approximates lines above 1M chars. For complete=false, limitReached, supplementalSearch=incomplete/skipped_limit or scanSummary.complete=false, narrow the path, read the file or use an approved command.",
   inputSchema: symbolSearchSchema,
   risk: "readonly",
   metadata: {
@@ -272,7 +273,14 @@ export const symbolSearchTool: ToolDefinition<
       if (input.mode === "syntax") {
         const result = await syntaxSymbolSearch({ root: context.cwd,
           path: input.path, symbol: input.symbol, maxResults: input.maxResults, signal: context.signal });
-        return { status: "success", output: boundSymbolOutput(result, input.maxResults ?? 200) };
+        const maxResults = input.maxResults ?? 200;
+        const output = boundSymbolOutput(result, maxResults);
+        if (output.limitReason === "output_bytes" && result.hits.some(hit => hit.declarationRange)) {
+          // Drop optional hints before dropping any hits. Never rescan the scope.
+          const hits = result.hits.map(({ declarationRange: _, ...hit }) => hit);
+          return { status: "success", output: boundSymbolOutput({ ...result, hits }, maxResults) };
+        }
+        return { status: "success", output };
       }
       const indexed = await indexedSymbolSearch({
         symbol: input.symbol,
