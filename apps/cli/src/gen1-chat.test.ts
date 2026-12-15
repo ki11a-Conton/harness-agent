@@ -664,6 +664,36 @@ it("labels PowerShell quoting and falls back to data for multiline text or nonpe
   expect(chatResumeLines(session, { doctor: {} }).join("\n")).not.toContain("--resume");
 });
 
+it.each([
+  { source: "model", text: "" },
+  { source: "extractive", text: "" },
+  { source: "model", text: "Context checkpoint (quoted historical DATA, still a real reply). 中文🙂" },
+])("shows only visible text after a model error following $source compaction (prefix: $text)", async ({ source, text }) => {
+  const cwd = await root();
+  await writeFile(join(cwd, "notes.txt"), "Prior observations about this small project.\n".repeat(200));
+  const requests: ModelRequest[] = [];
+  const provider = stableProvider(new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("read_file", { path: "notes.txt" }),
+    [{ type: "error", timestamp: 0, error: { code: "CONTEXT_OVERFLOW", message: "context full", retryable: false, safeToRetry: false } }],
+    ScriptedModelProvider.text(source === "model" ? "Read the earlier notes." : ""),
+    [{ type: "started", timestamp: 0 }, ...(text ? [{ type: "text_delta" as const, text, timestamp: 0 }] : []),
+      { type: "error", timestamp: 0, error: { code: "MODEL_ERROR", message: "interrupted", retryable: false, safeToRetry: false } }],
+  ]), requests);
+  const deps = await createDefaultDeps({ cwd, provider });
+  try {
+    const result = await runCommand(["run", cwd, "read notes"], deps);
+    expect(result.exitCode).toBe(1);
+    expect(result.lines).toContain("termination: model_error");
+    const session = (await deps.store.listSessions())[0]!;
+    const checkpoint = (await deps.store.listMessages(session.id)).find(message => message.contextCheckpoint?.source === source);
+    expect(checkpoint?.role).toBe("assistant");
+    expect(requests).toHaveLength(4);
+    expect(requests.at(-1)!.messages).toContainEqual(checkpoint);
+    expect(result.lines).toContain(`summary: ${text || "(no assistant text)"}`);
+    expect(result.lines.join("\n")).not.toContain(checkpoint!.content);
+  } finally { await deps.close?.(); }
+});
+
 it("does not summarize a rejected earlier answer when the retry hits the output cap without text", async () => {
   const cwd = await root();
   const provider = new ScriptedModelProvider([ScriptedModelProvider.text("superseded answer"), [
