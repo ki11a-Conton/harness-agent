@@ -13,18 +13,25 @@ import { discoverCommands, summarize, type CommandDiscoveryResult } from "../com
 
 export interface DiscoverCommandsToolInput {
   path?: string;
+  packageFile?: string;
   includeInvocations?: boolean;
 }
 
 const inputSchema = z.object({
   path: z.string().min(1).optional(),
-  includeInvocations: z.boolean().optional().describe("Add invocation {command,args,cwd} for Makefile targets and package scripts with a known package manager. Pass an appropriate invocation to exec to preserve target dependencies or the script lifecycle."),
+  packageFile: z.string().min(1).max(1024).refine(file => {
+    const parts = file.split("/");
+    return parts.pop() === "package.json" && parts.every(part =>
+      part !== "" && part !== "." && part !== ".." && !/[\\:*?\u0000-\u001f]/u.test(part));
+  }, "Expected an exact relative package.json path.").optional()
+    .describe("Only scripts from this exact manifest relative to path (apps/web/package.json). Keeps workspace runner evidence; check packageSelection.resolved and omittedCommands."),
+  includeInvocations: z.boolean().optional().describe("Add exec {command,args,cwd} for Make targets and scripts with a known runner to preserve dependencies and lifecycle."),
 });
 
 export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, CommandDiscoveryResult & { summary: Partial<Record<string, string>> }> = {
   name: "discover_commands",
   description:
-    "Discover the real test/build/lint/typecheck/check commands from the repo (package.json, pyproject.toml, Cargo.toml, Makefile, CI workflows, AGENTS.md). Returns tagged discoveries and a strongest-per-kind summary. Set includeInvocations=true for ready-to-use exec arguments for supported package scripts and Makefile targets. When present, traversal.complete=false indicates that directory enumeration was incomplete.",
+    "Find test/build/lint/typecheck/check commands in package.json, pyproject.toml, Cargo.toml, Makefile, CI and guidance. Returns up to 60 tagged commands and strongest per kind. traversal.complete=false means partial enumeration.",
   inputSchema,
   risk: "readonly",
   metadata: {
@@ -41,7 +48,9 @@ export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, Com
   async execute(input: DiscoverCommandsToolInput, context: ToolExecutionContext): Promise<ToolResult<CommandDiscoveryResult & { summary: Partial<Record<string, string>> }>> {
     try {
       const root = resolve(context.cwd, input.path ?? ".");
-      const result = await discoverCommands(root, { includeInvocations: input.includeInvocations === true, signal: context.signal });
+      const result = await discoverCommands(root, {
+        includeInvocations: input.includeInvocations === true, packageFile: input.packageFile, signal: context.signal,
+      });
       context.signal.throwIfAborted();
       return {
         status: "success",

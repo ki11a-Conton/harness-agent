@@ -105,6 +105,8 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 
 用 `discover_commands` 的 `includeInvocations: true` 查找包级测试、构建或类型检查。对能从 `packageManager`、锁文件或已声明的工作区确定包管理器的脚本，结果包含可传给 `exec` 的 `invocation`，其中带有包目录 `cwd` 及拆开的命令和参数。通过包管理器运行脚本可以保留适用的生命周期钩子和工具路径。独立扫描子目录时，会使用扫描范围内的包管理器信息。目录不可读或枚举达到文件上限时，结果会保留已找到的命令，并用 `traversal.complete: false` 说明目录枚举未完成。指定的搜索根目录不可用时，工具会报告失败。
 
+在大型工作区定位子包脚本时，可以调用 `discover_commands`，例如 `{"packageFile":"modules/prices/package.json","includeInvocations":true}`。与直接把 `path` 设成子包目录不同，这会保留当前扫描根的工作区声明和包管理器信息，只返回指定清单的脚本。`packageFile` 必须是相对于 `path` 的精确路径，用正斜杠分隔。`packageSelection.resolved=false` 表示未能在当前范围内解析该清单，不能据此断定包里没有测试。`omittedCommands` 表示超出 60 条上限的脚本数。定向查找时，如果目录枚举不完整，工具会省略 `invocation`。[源码对照和 CLI 验证](../tasks/CODING-PACKAGE-DISCOVERY-20261215.md)
+
 配置了任务验收且未给出检查命令时，Harness 会在能确定包管理器时通过它运行工作区根包脚本，保留生命周期钩子。Makefile 验收会执行完整目标及其依赖。自动验收会跳过依赖子包目录的脚本。用 `discover_commands` 可以获取这类脚本的对应工作目录。CI 工作流片段和仓库说明里的命令仍会出现在发现结果中。它们可能依赖额外的环境准备或目录。自动验收从项目脚本和构建文件选取入口。需要把完整的 CI 命令纳入本地验收时，可以将它配置为显式验收命令。
 
 分页读取日志或压缩后的源码时，如果请求的第一行超过字节预算，`read_file` 会把行首放在 `firstLinePreview.text`，正文 `content` 只包含完整行。预览最多 1,024 个 UTF-8 字节，同时受 `maxBytes` 限制。读到行末时，`firstLinePreview.rawLineBytes` 会给出该行不含换行符的原始字节数。
