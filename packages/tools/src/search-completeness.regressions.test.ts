@@ -248,3 +248,102 @@ describe("discover_commands traversal", () => {
     });
   });
 });
+
+describe("discover_commands exact package selection", () => {
+  async function pkg(dir: string, body: object) {
+    await fs.mkdir(join(root, dir), { recursive: true });
+    await fs.writeFile(join(root, dir, "package.json"), JSON.stringify(body));
+  }
+
+  it("keeps workspace runner evidence for a package buried by root variants without reading siblings", async () => {
+    const scripts = Object.fromEntries(Array.from({ length: 61 }, (_, i) => ["test:" + i, "node task-" + i]));
+    await pkg(".", { scripts, workspaces: ["modules/*"], packageManager: "npm@11.0.0" });
+    await pkg("modules/tool", { scripts: { test: "node check.cjs" } });
+    await pkg("modules/tool-legacy", { scripts: { test: "node wrong.cjs" } });
+    await fs.writeFile(join(root, "Makefile"), "test:\n\tnode wrong.cjs\n");
+    const invoke = setup();
+    const packageFile = "modules/tool/package.json";
+    const broad = await invoke("discover_commands", { includeInvocations: true });
+    const rows = (broad.output as { discovered: { file: string }[] }).discovered;
+    expect(rows).toHaveLength(60);
+    expect(rows.every(row => row.file === "package.json")).toBe(true);
+    expect(broad.output).not.toHaveProperty("packageSelection");
+    const local = await invoke("discover_commands", { path: "modules/tool", includeInvocations: true });
+    expect(local.output).not.toHaveProperty("discovered.0.invocation");
+
+    const reads = vi.spyOn(fs, "readFile");
+    const focused = await invoke("discover_commands", { packageFile, includeInvocations: true });
+    expect(focused.status).toBe("success");
+    expect(focused.output).toMatchObject({
+      packageSelection: { file: packageFile, resolved: true, omittedCommands: 0 },
+      sourceFilesChecked: ["package.json", packageFile],
+      summary: { test: "node check.cjs" },
+      discovered: [{ file: packageFile, scriptName: "test", invocation: {
+        command: "npm", args: ["run", "test"], cwd: join(root, "modules", "tool"),
+      } }],
+    });
+    expect(reads.mock.calls.map(([file]) => String(file))).not.toContain(join(root, "modules/tool-legacy/package.json"));
+    expect(reads.mock.calls.map(([file]) => String(file))).not.toContain(join(root, "Makefile"));
+  });
+
+  it("retains canonical scripts inside the 60-command cap and does not invent a runner", async () => {
+    const scripts = Object.fromEntries(Array.from({ length: 61 }, (_, i) => ["test:" + i, "node check-" + i]));
+    await pkg(".", { workspaces: ["apps/*"], packageManager: "npm@11.0.0" });
+    await pkg("apps/space app", { scripts: { ...scripts, typecheck: "tsc" }, packageManager: "unsupported" });
+    const packageFile = "apps/space app/package.json";
+    const result = await setup()("discover_commands", { packageFile, includeInvocations: true });
+    expect(result.output).toMatchObject({
+      packageSelection: { file: packageFile, resolved: true, omittedCommands: 2 }, summary: { typecheck: "tsc" },
+    });
+    const rows = (result.output as { discovered: object[] }).discovered;
+    expect(rows).toHaveLength(60);
+    expect(rows.every(row => !("invocation" in row))).toBe(true);
+  });
+
+  it("uses the selected root, rejects non-members and never falls back to the root script", async () => {
+    await pkg("project", { workspaces: ["apps/*", "!apps/old"], scripts: { test: "node root.cjs" } });
+    await pkg("project/apps/old", { scripts: { test: "node wrong.cjs" } });
+    await pkg("project/apps/empty", {});
+    await pkg("apps/empty", { scripts: { test: "node wrong.cjs" } });
+    const invoke = setup();
+    for (const dir of ["old", "missing", "empty"]) {
+      const packageFile = "apps/" + dir + "/package.json";
+      const result = await invoke("discover_commands", { path: "project", packageFile });
+      expect(result.output).toMatchObject({
+        discovered: [], summary: {}, packageSelection: { file: packageFile, resolved: dir === "empty", omittedCommands: 0 },
+      });
+    }
+  });
+
+  it("reports a partial enumeration without assuming a package manager", async () => {
+    await pkg(".", { packageManager: "npm@11.0.0", workspaces: ["apps/*"] });
+    await pkg("apps/new", { scripts: { test: "node actual.cjs" } });
+    await fs.mkdir(join(root, "blocked"));
+    const actual = fs.readdir.bind(fs);
+    vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      if (String(args[0]) === join(root, "blocked")) throw new Error("unreadable");
+      return actual(...args);
+    }) as typeof fs.readdir);
+    const result = await setup()("discover_commands", { packageFile: "apps/new/package.json", includeInvocations: true });
+    expect(result.output).toMatchObject({
+      packageSelection: { resolved: true }, traversal: { complete: false, unreadableDirectories: 1 },
+      discovered: [{ file: "apps/new/package.json", command: "node actual.cjs" }],
+    });
+    expect(result.output).not.toHaveProperty("discovered.0.invocation");
+  });
+
+  it("rejects invalid selectors, denied scope and cancellation before enumerating", async () => {
+    const dirs = vi.spyOn(fs, "readdir");
+    const reads = vi.spyOn(fs, "readFile");
+    for (const packageFile of ["", "/package.json", "../package.json", "a//package.json", "a/./package.json",
+      "C:/app/package.json", "a\\package.json", "*/package.json", "foo.json"]) {
+      expect((await setup()("discover_commands", { packageFile })).status).toBe("failed");
+    }
+    const args = { packageFile: "app/package.json" };
+    expect((await setup(undefined, false)("discover_commands", args)).status).toBe("denied");
+    expect((await setup()("discover_commands", { ...args, path: ".." })).status).toBe("denied");
+    expect((await setup(AbortSignal.abort())("discover_commands", args)).status).toBe("cancelled");
+    expect(dirs).not.toHaveBeenCalled();
+    expect(reads).not.toHaveBeenCalled();
+  });
+});

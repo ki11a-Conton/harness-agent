@@ -41,6 +41,8 @@ export interface CommandDiscoveryResult {
   root: string;
   discovered: DiscoveredCommand[];
   sourceFilesChecked: string[];
+  /** Explicit manifest filter only. Unresolved is not evidence that the package has no tests. */
+  packageSelection?: { file: string; resolved: boolean; omittedCommands: number };
   /** Directory enumeration did not visit every reachable subtree/file. */
   traversal?: { complete: false; unreadableDirectories: number; unrepresentableEntries?: number; fileLimitReached: boolean };
 }
@@ -134,7 +136,7 @@ interface PackageManifest {
   scripts?: Record<string, unknown>;
   packageManager?: unknown;
 }
-interface CommandDiscoveryOptions { includeInvocations?: boolean; signal?: AbortSignal }
+interface CommandDiscoveryOptions { includeInvocations?: boolean; packageFile?: string; signal?: AbortSignal }
 
 function parsePackageJson(text: string): PackageManifest | null {
   try {
@@ -338,7 +340,8 @@ export function parseCiRuns(text: string, file: string): DiscoveredCommand[] {
 async function discoverFromFiles(root: string, options: CommandDiscoveryOptions): Promise<CommandDiscoveryResult> {
   const discovered: DiscoveredCommand[] = [];
   const sourceFilesChecked: string[] = [];
-  const { signal } = options;
+  const { signal, packageFile } = options;
+  const packageSelection = packageFile === undefined ? undefined : { file: packageFile, resolved: false };
   const { files, unreadableDirectories, unrepresentableEntries, fileLimitReached } = await listFiles(root, signal);
 
   // The only workspace candidates command discovery can use are parents of
@@ -347,10 +350,16 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
   const dirs = manifests.slice(1).map(row => row.dir).filter(isWorkspaceCandidateDirectory);
   const ws = await resolveWorkspace(root, dirs, signal);
   const memberDirs = ws.explicit ? new Set(ws.members) : null;
-  const invocationFiles = options.includeInvocations ? new Set(files) : undefined;
+  // A partial listing may hide local lockfile evidence. In focused mode
+  // report scripts, but do not infer a runner from an incomplete selection.
+  const partial = unreadableDirectories > 0 || unrepresentableEntries > 0 || fileLimitReached;
+  const invocationFiles = options.includeInvocations && !(packageSelection && partial) ? new Set(files) : undefined;
   let workspaceManager: PackageManager | null | undefined;
   for (const { file, dir } of manifests) {
     if (dir !== "." && memberDirs && !memberDirs.has(dir)) continue;
+    // Compare only with manifests from this scan, never resolve the selector as
+    // a new path. Keep the workspace root for package-manager evidence.
+    if (packageSelection && dir !== "." && file !== packageFile) continue;
     const text = await readIfExists(root, file, signal);
     if (text === null) continue;
     sourceFilesChecked.push(file);
@@ -358,11 +367,15 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     if (!manifest) continue;
     const local = invocationFiles && packageManagerFor(manifest, dir, invocationFiles);
     if (dir === "." && ws.explicit) workspaceManager = local;
+    if (packageSelection) {
+      if (file !== packageFile || Array.isArray(manifest)) continue;
+      packageSelection.resolved = true;
+    }
     const manager = local === undefined ? workspaceManager : local;
     collectPackageScripts(file, manifest, discovered, manager ? { command: manager, cwd: resolve(root, dir) } : undefined);
   }
 
-  for (const c of ROOT_COMMAND_FILES) {
+  for (const c of packageSelection ? [] : ROOT_COMMAND_FILES) {
     if (!files.includes(c)) continue;
     sourceFilesChecked.push(c);
     const text = await readIfExists(root, c, signal);
@@ -388,7 +401,7 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     }
   }
 
-  const ciFiles = files
+  const ciFiles = packageSelection ? [] : files
     .filter((f) => WORKFLOW_PATH.test(f))
     .sort()
     .slice(0, 5);
@@ -401,10 +414,10 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
 
   signal?.throwIfAborted();
   discovered.sort(compareDiscovered);
-  // Root main entrypoints must survive the bound even when a repository has
+  // Root (or explicitly selected package) entrypoints must survive even with
   // more than 60 workspace or variant commands. The reserved set has at most
   // one canonical script per kind; fill remaining capacity in the same order.
-  const retained = new Set(discovered.filter(isRootCanonical));
+  const retained = new Set(discovered.filter(row => packageSelection ? row.scriptName === row.kind : isRootCanonical(row)));
   for (const command of discovered) {
     if (retained.size >= MAX_DISCOVERED) break;
     retained.add(command);
@@ -413,7 +426,8 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     root: resolve(root),
     discovered: [...retained].sort(compareDiscovered),
     sourceFilesChecked,
-    ...(unreadableDirectories || unrepresentableEntries || fileLimitReached ? { traversal: {
+    ...(packageSelection ? { packageSelection: { ...packageSelection, omittedCommands: discovered.length - retained.size } } : {}),
+    ...(partial ? { traversal: {
       complete: false, unreadableDirectories, fileLimitReached, ...(unrepresentableEntries ? { unrepresentableEntries } : {}),
     } } : {}),
   };
