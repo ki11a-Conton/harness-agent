@@ -73,6 +73,9 @@ export function codingStatusOf(projection: PageProjection): CodingStatus {
       result.status = kind === "aborted" ? "cancelled" : kind === "error" || kind === "max-tokens" ? "failed" : "completed";
       for (const job of managed.values()) if (job.row.state === "running") observe(job, { state: "unknown" }, "Turn ended without a confirmed command outcome.");
     } else if (event.type === "harness/ask.turn_waiting") result.status = "waiting";
+    // Answering does not open a new turn. Only the next published model
+    // step proves the parked work resumed; keep its commands and checks.
+    else if (event.type === "step/start" && result.status === "waiting") result.status = "running";
     else if (event.type === "harness/verification.completed" && record(data.payload).passed === true) result.verification = "passed";
     else if (event.type === "harness/verification.failed") result.verification = "failed";
     else if (event.type === "todo/write" && Array.isArray(data.todos)) result.todos = data.todos.slice(0, 100) as JsonValue[];

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHarness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
 import type { ModelEvent, SessionId } from "@ar/contracts";
+import { WebChannelAdapter } from "../adapter.js";
+import { SessionBindings } from "../bindings.js";
+import { WebServer } from "../server.js";
 import { createDeepseekComposition } from "./composition.js";
 import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
 
@@ -43,6 +47,70 @@ async function clientManager(list: () => Promise<unknown>): Promise<Client> {
   return new module!.inspectManager({ session: { list: async () => ({ ok: true, value: await list() }) } });
 }
 
+function openSession(provider: ScriptedModelProvider, signal: AbortSignal) {
+  return allocateAvailableLeaseFixture(async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "web-running-status-")));
+    cleanup.push(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
+    const cwd = join(root, "project"), dataDir = join(root, "data"); await mkdir(cwd);
+    const base = await createHarness({ cwd, dataDir, profile: "interactive", modelProvider: provider,
+      model: { providerId: provider.id, modelId: "scripted-model" } });
+    cleanup.push(() => base.close());
+    const composition = await createDeepseekComposition(base, dataDir);
+    cleanup.push(() => composition.close());
+    const { sessionId } = await composition.sessions.call("session/create", { request: {} }, signal) as { sessionId: SessionId };
+    return { base, composition, sessionId };
+  }, cleanup);
+}
+
+it("the Web status API tracks resumed work and a second question within one turn", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  const ask = (question: string) => ScriptedModelProvider.toolCall("ask_user",
+    { question, reason: "choice_required", options: ["yes", "no"] });
+  const provider = new ScriptedModelProvider([
+    ask("Use the first option?"),
+    (async function* () { await gate; yield* ask("Keep the existing heading?"); })(),
+    ScriptedModelProvider.text("Both decisions recorded."),
+  ]);
+  const { base, composition, sessionId } = await openSession(provider, new AbortController().signal);
+  const server = new WebServer({ adapter: new WebChannelAdapter(), bindings: new SessionBindings(),
+    events: base.events, store: base.store, approvalStore: base.approvalStore, deepseekServices: composition.services,
+    deepseekHttp: composition.http, host: "127.0.0.1", port: 0 });
+  const { port } = await server.start();
+  cleanup.push(() => server.stop());
+  const call = async (endpoint: string, args: unknown) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/deepseek/call`, { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: randomUUID(), endpoint, args }) });
+    const result = await response.json() as { ok: boolean; value: unknown };
+    expect(result).toMatchObject({ ok: true });
+    return result.value;
+  };
+  const status = () => call("session/codingStatus", { request: { address: { kind: "session", sessionId } } });
+  const journal = () => composition.harness.events.list(sessionId);
+  const answer = async (index: number) => {
+    const questions = async () => (await journal()).filter(row => row.type === "ask.turn_waiting");
+    await expect.poll(questions, { timeout: 10000 }).toHaveLength(index + 1);
+    expect(await status()).toMatchObject({ sessionId, status: "waiting" });
+    const id = (await questions())[index]!.payload.askId;
+    expect(await call("userQuestions/answer", { agentId: sessionId, callId: id,
+      answer: { answers: [{ id, selected: ["yes"] }] } })).toBe(true);
+  };
+  try {
+    await call("session/prompt", { request: { requestId: randomUUID(), sessionId, mode: "queue",
+      content: [{ type: "text", text: "Confirm both decisions." }] } });
+    await answer(0);
+    await expect.poll(() => provider.calls.length, { timeout: 10000 }).toBe(2);
+    expect(await call("session/list", { _request: {} })).toMatchObject({ items: [{ sessionId, running: true }] });
+    expect(await status()).toMatchObject({ sessionId, status: "running", verification: "unrun" });
+    release();
+    await answer(1);
+    await expect.poll(status, { timeout: 10000 }).toMatchObject({ sessionId, status: "completed" });
+    expect(await composition.harness.store.listTurns(sessionId)).toHaveLength(1);
+    expect((await journal()).filter(row => row.type === "ask.user_replied")).toHaveLength(2);
+    expect(provider.calls).toHaveLength(3);
+  } finally { release(); }
+});
+
 it("production event notifications settle a resident client loaded while the model is running", async () => {
   let release!: () => void;
   const gate = new Promise<void>(done => { release = done; });
@@ -56,18 +124,7 @@ it("production event notifications settle a resident client loaded while the mod
   let client: Client | undefined, pump: Promise<void> | undefined;
   const controller = new AbortController(), frames: Notice[] = [];
   const signal = controller.signal;
-  const { composition, sessionId } = await allocateAvailableLeaseFixture(async () => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), "web-running-status-")));
-    cleanup.push(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
-    const cwd = join(root, "project"), dataDir = join(root, "data"); await mkdir(cwd);
-    const base = await createHarness({ cwd, dataDir, profile: "interactive", modelProvider: provider,
-      model: { providerId: provider.id, modelId: "scripted-model" } });
-    cleanup.push(() => base.close());
-    const composition = await createDeepseekComposition(base, dataDir);
-    cleanup.push(() => composition.close());
-    const { sessionId } = await composition.sessions.call("session/create", { request: {} }, signal) as { sessionId: SessionId };
-    return { composition, sessionId };
-  }, cleanup);
+  const { composition, sessionId } = await openSession(provider, signal);
   try {
     const service = composition.sessions;
     await service.call("session/prompt", { request: { sessionId, requestId: "load-during-generation", mode: "queue",
