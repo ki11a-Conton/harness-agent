@@ -763,3 +763,82 @@ describe("grep_search context under per-file sampling", () => {
     expect(lines[1]).toMatchObject({ truncated: true, text: "🙂".repeat(192) });
   });
 });
+
+describe("grep_search same-file literal condition", () => {
+  it.each([true, false])("checks the same scoped snapshot before sampling, literal=%s", async literal => {
+    await write("src/excluded.ts", "needle private\n".repeat(20) + "modeXYZ");
+    await write("src/only-marker.ts", "MODE.*\n");
+    await write("src/selected.ts", "needle\r\nfirst\r\nneedle\r\n" + "// gap\n".repeat(20) + "MODE.*");
+    await write("src/other.md", "needle\nmode.*");
+    await write("outside.ts", "needle\nmode.*");
+    const reads = vi.spyOn(sourceReader, "readIndexedSource");
+    const args = { pattern: literal ? "needle" : "^need.e", path: "src", fileGlob: "*.ts", literal, fileContains: "mode.*" };
+    const result = await run("grep_search", { ...args, contextLines: 1, maxResultsPerFile: 1 });
+    expect(result.status).toBe("success");
+    expect(reads).toHaveBeenCalledTimes(3);
+    expect(result.output).toMatchObject({
+      summary: { complete: false, scannedFiles: 3, filesMissingLiteral: 1, filesLimitedByPerFileCap: 1 },
+      hits: [{ file: "src/selected.ts", line: 1, text: "needle" }],
+      context: [{ file: "src/selected.ts", line: 2, text: "first" }],
+    });
+    const strict = await run("grep_search", { ...args, caseSensitive: true });
+    expect(strict.output).toMatchObject({ summary: { complete: true, filesMissingLiteral: 3 }, hits: [] });
+    const unfiltered = await run("grep_search", { ...args, fileContains: undefined });
+    expect(Array.isArray(unfiltered.output)).toBe(true);
+    expect(unfiltered.metadata).not.toHaveProperty("filesMissingLiteral");
+  });
+
+  it.each([true, false])("filters before ranking and path caps without counting the marker, literal=%s", async literal => {
+    await write("a", "match\n".repeat(60));
+    await write("b", "match\r\n[地区] 🌎\r\nmatch match\n");
+    await write("c", "[地区] 🌎\nmatch\n");
+    await write("d", "unrelated\n");
+    const args = { pattern: literal ? "match" : "m.tch", fileContains: "[地区] 🌎", literal, caseSensitive: true };
+    const ranked = await run("grep_search", { ...args, outputMode: "count", maxResults: 1 });
+    expect(ranked.output).toMatchObject({
+      summary: { complete: false, scanComplete: true, matchingLines: 3, matchingFiles: 2, filesMissingLiteral: 2 },
+      counts: [{ file: "b", matchingLines: 2 }],
+    });
+    const paths = await run("grep_search", { ...args, outputMode: "files", maxResults: 2 });
+    expect(paths.output).toMatchObject({ summary: { complete: true, filesMissingLiteral: 2 }, files: expect.arrayContaining(["b", "c"]) });
+    expect(JSON.stringify(paths.output)).not.toContain("地区");
+  });
+
+  it("does not classify skipped or changed files as missing the literal", async () => {
+    await write("binary", "match\0");
+    await write("large", "x".repeat(512 * 1024 + 1));
+    await write("changing", "scope\nmatch");
+    const read = sourceReader.readIndexedSource;
+    vi.spyOn(sourceReader, "readIndexedSource").mockImplementation((path, options) => {
+      if (path === join(root, "changing")) throw new sourceReader.IndexedSourceError("SOURCE_CHANGED", "source changed");
+      return read(path, options);
+    });
+    const result = await run("grep_search", { pattern: "match", fileContains: "scope", literal: true });
+    expect(result.output).toMatchObject({ hits: [], summary: { complete: false, changedFiles: 1, skippedOversizedFiles: 1,
+      skippedBinaryFiles: 1, filesMissingLiteral: 0 } });
+  });
+
+  it("keeps skipped binaries and capped matches from proving absence", async () => {
+    await write("binary", "needle\0");
+    await write("text", "needle\nneedle\n");
+    const args = { pattern: "needle", fileContains: "needle", literal: true };
+    const binary = await run("grep_search", { ...args, outputMode: "count", path: "binary" });
+    expect(binary.output).toMatchObject({ counts: [], summary: { skippedBinaryFiles: 1, scanComplete: false,
+      complete: false, filesMissingLiteral: 0 } });
+    const limited = await run("grep_search", { ...args, path: "text", maxResults: 1 });
+    expect(limited.output).toMatchObject({ hits: [{ line: 1 }], summary: { complete: false, limitReached: true } });
+  });
+
+  it("does not open files before schema, permission, scope or cancellation checks", async () => {
+    await write("local.txt");
+    const reads = vi.spyOn(sourceReader, "readIndexedSource");
+    const args = { pattern: "needle", fileContains: "needle" };
+    for (const fileContains of ["", "a".repeat(257), 1]) {
+      expect((await run("grep_search", { ...args, fileContains })).status).toBe("failed");
+    }
+    expect((await run("grep_search", args, { ...context(), permissions: { rules: [], defaultEffect: "deny" } })).status).toBe("denied");
+    expect((await run("grep_search", { ...args, path: outside })).status).toBe("denied");
+    expect((await run("grep_search", args, { ...context(), signal: AbortSignal.abort() })).status).toBe("cancelled");
+    expect(reads).not.toHaveBeenCalled();
+  });
+});

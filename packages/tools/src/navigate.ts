@@ -113,6 +113,8 @@ export interface GrepScanSummary {
   unreadableDirectories: number;
   unrepresentableEntries?: number;
   truncatedLines: number;
+  /** Scanned text files excluded before matching the main pattern. */
+  filesMissingLiteral?: number;
   /** Files with a proven extra matching line beyond their individual budget. */
   filesLimitedByPerFileCap?: number;
   limitReached: boolean;
@@ -167,6 +169,8 @@ export interface GrepFilesInput {
   literal?: boolean;
   /** Match basenames (e.g. "*.ts") or paths relative to the selection (e.g. "src/*.ts"). */
   fileGlob?: string | null;
+  /** Require this fixed string anywhere in the same text snapshot. */
+  fileContains?: string;
   maxHits?: number;
   maxHitsPerFile?: number;
   signal?: AbortSignal;
@@ -243,6 +247,9 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
     let hitBytes = 0;
     let pathBytes = 2; // JSON array brackets
     const summary = input.summary ?? createGrepScanSummary();
+    const required = input.fileContains === undefined ? undefined
+      : new RegExp(escapeRegExp(input.fileContains), input.caseSensitive ? "" : "i");
+    if (required) summary.filesMissingLiteral = 0;
     const scope = await resolveSearchScope(root, relPath ?? ".");
     signal?.throwIfAborted();
     if (!scope) {
@@ -273,6 +280,12 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
       }
       const text = await read(abs);
       if (text === undefined) return;
+      // Filter the authorized snapshot before any hit, context or ranking budget.
+      // Excluded files need no second read and no primary regex worker scan.
+      if (required && !required.test(text)) {
+        summary.filesMissingLiteral = (summary.filesMissingLiteral ?? 0) + 1;
+        return;
+      }
       // Count every eligible file even after the ranking fills. A later
       // file can still outrank the current leaders.
       if (counts && !input.literal) {
@@ -363,6 +376,8 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
         summary.unreadableDirectories++; summary.complete = false;
       }, SKIP_DIRS, includeDirectory, () => markUnrepresentableEntry(summary));
       signal?.throwIfAborted();
+      // A skipped binary cannot establish that the required literal was absent.
+      if (required && summary.skippedBinaryFiles > 0) summary.complete = false;
       return counts?.finish(summary, MAX_GREP_PATH_BYTES) ?? result;
     } finally {
       await counter?.close();
@@ -395,7 +410,7 @@ export interface SymbolHit {
   truncated?: boolean;
 }
 
-export interface SymbolSearchInput extends Omit<GrepFilesInput, "pattern" | "maxHits" | "maxHitsPerFile" | "context"> {
+export interface SymbolSearchInput extends Omit<GrepFilesInput, "pattern" | "maxHits" | "maxHitsPerFile" | "fileContains" | "context"> {
   symbol: string;
   maxHits?: number;
   /** Internal filters for supplementing an already indexed file set. */
