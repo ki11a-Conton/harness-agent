@@ -117,10 +117,7 @@ async function holdRead(f: Fixture) {
   return { entered, release };
 }
 
-it.each(['draft', 'review'])('defers a reserved goal round when plan mode reaches %s before admission', async phase => {
-  const manual = 'Manual plan: read the proof first.';
-  const f = await fixture([...(phase === 'review' ? [ScriptedModelProvider.text(manual)] : []),
-    ScriptedModelProvider.text('Automatic response, not a plan.')]);
+function holdSubmission(f: Fixture) {
   const reserved = barrier(), proceed = barrier(), settled = barrier();
   const sessions = f.composition.sessions, call = sessions.call.bind(sessions);
   // Hold only the first driver submission between reservation and admission.
@@ -132,6 +129,85 @@ it.each(['draft', 'review'])('defers a reserved goal round when plan mode reache
     try { return await call(endpoint, args, abort); }
     finally { settled.release(); }
   };
+  return { sessions, reserved, proceed, settled };
+}
+
+it.each(['current', 'legacy'])('resumes the same final %s reservation paused before admission, even after reopen', async kind => {
+  const f = await fixture([ScriptedModelProvider.text('Read complete; verification still pending.')]);
+  const { sessions, reserved, proceed, settled } = holdSubmission(f);
+  try {
+    const ref = await createGoal(f, 1);
+    await reserved.promise;
+    await command(f, '/goal pause');
+    proceed.release(); await settled.promise;
+    const paused = (await f.composition.controls.read(f.sessionId)).goal!;
+    expect(paused).toMatchObject({ phase: 'paused', roundsStarted: 1, maxGoalRounds: 1,
+      pending: { requestId: `goal-${ref.id}-round-1` } });
+    expect((await sessions.metadata.read(f.sessionId)).requests).toEqual({});
+    expect(await f.composition.harness.inbox.listAll(f.sessionId)).toHaveLength(0);
+    expect(f.provider.calls).toHaveLength(0);
+
+    // A pre-upgrade claim used a numeric revision, not the round ordinal.
+    const requestId = kind === 'legacy' ? `goal-${ref.id}-2` : paused.pending!.requestId;
+    if (kind === 'legacy') await mutateLegacy(f, row => { row.controls!.goal!.pending!.requestId = requestId; });
+    await f.composition.close(); await f.base.close();
+    const next = await open(f.config, f.dataDir), restored = { ...f, ...next }, { composition } = next;
+    await expect(composition.activity.call('goals/resume', { agentId: f.sessionId, ref }, signal()))
+      .rejects.toMatchObject({ code: 'goal/conflict' });
+    await expect(command(restored, '/goal resume')).resolves.toMatchObject({ result: { kind: 'success' } });
+    await expect.poll(async () => (await composition.controls.read(f.sessionId)).goal?.phase, { timeout: 15000 }).toBe('blocked');
+    const final = await snapshot(restored);
+    expect(final.values.harnessGoal).toMatchObject({ roundsStarted: 1, maxGoalRounds: 1, blockedReason: { code: 'round-limit' } });
+    await expect(command(restored, '/goal resume')).rejects.toMatchObject({ code: 'goal/budget-exhausted' });
+    const inbox = await composition.harness.inbox.listAll(f.sessionId);
+    expect(inbox).toMatchObject([{ status: 'consumed', text: paused.pending!.text }]);
+    expect((await composition.sessions.metadata.read(f.sessionId)).requests)
+      .toEqual({ [requestId]: expect.objectContaining({ status: 'accepted', promptId: inbox[0]!.id }) });
+    expect(await composition.harness.store.listTurns(f.sessionId)).toHaveLength(1);
+    expect(f.provider.calls).toHaveLength(1);
+  } finally { proceed.release(); }
+}, 120000);
+
+it('still rejects resume at the cap when the paused round already has an accepted receipt', async () => {
+  const f = await fixture(readThenStop()), { entered, release } = await holdRead(f);
+  try {
+    const ref = await createGoal(f, 1);
+    await entered.promise;
+    await command(f, '/goal pause');
+    const receipt = (await f.composition.sessions.metadata.read(f.sessionId)).requests[`goal-${ref.id}-round-1`];
+    expect(receipt?.status).toBe('accepted');
+    await expect(command(f, '/goal resume')).rejects.toMatchObject({ code: 'goal/budget-exhausted' });
+    expect((await f.composition.controls.read(f.sessionId)).goal?.phase).toBe('paused');
+    release.release();
+    await expect.poll(async () => (await f.composition.harness.inbox.listAll(f.sessionId)).map(row => row.status), { timeout: 15000 }).toEqual(['consumed']);
+    expect(f.provider.calls).toHaveLength(2);
+  } finally { release.release(); }
+}, 120000);
+
+it('does not spend a mismatched or uncertain reservation at the cap', async () => {
+  const f = await fixture([]); await command(f, '/plan on');
+  const ref = await createGoal(f, 1); await command(f, '/goal pause');
+  const requestId = `goal-${ref.id}-round-1`, text = 'Unsettled reservation';
+  await mutateLegacy(f, row => {
+    const goal = row.controls!.goal!; goal.roundsStarted = 1;
+    goal.pending = { requestId: `goal-${ref.id}-round-2`, text };
+  });
+  await expect(command(f, '/goal resume')).rejects.toMatchObject({ code: 'goal/budget-exhausted' });
+  await mutateLegacy(f, row => {
+    row.controls!.goal!.pending = { requestId, text };
+    row.requests[requestId] = { fingerprint: 'interrupted', text, mode: 'queue', startedAt: Date.now(), beforePromptIds: [], status: 'admitting' };
+  });
+  await expect(command(f, '/goal resume')).rejects.toMatchObject({ code: 'goal/budget-exhausted' });
+  expect((await f.composition.controls.read(f.sessionId)).goal?.phase).toBe('paused');
+  expect(await f.composition.harness.inbox.listAll(f.sessionId)).toHaveLength(0);
+  expect(f.provider.calls).toHaveLength(0);
+});
+
+it.each(['draft', 'review'])('defers a reserved goal round when plan mode reaches %s before admission', async phase => {
+  const manual = 'Manual plan: read the proof first.';
+  const f = await fixture([...(phase === 'review' ? [ScriptedModelProvider.text(manual)] : []),
+    ScriptedModelProvider.text('Automatic response, not a plan.')]);
+  const { sessions, reserved, proceed, settled } = holdSubmission(f);
   try {
     const ref = await createGoal(f, 1), requestId = `goal-${ref.id}-round-1`;
     await reserved.promise;

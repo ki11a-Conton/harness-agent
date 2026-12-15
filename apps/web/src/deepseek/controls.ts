@@ -169,7 +169,8 @@ export function createControlsService(host: ControlsHost) {
     const id = string(args.agentId, "agentId");
     keys(args, ["agentId"], endpoint === "goals/get" ? [] : endpoint === "goals/create" ? ["request"] : endpoint === "goals/edit" ? ["ref", "request"] : ["ref"]);
     return serial(id, async () => {
-      await session(id); const state = await read(id);
+      await session(id);
+      const { controls: state = defaultControls(), requests } = await store.read(id);
       if (endpoint === "goals/get") return goalView(state.goal);
       if (endpoint === "goals/create") {
         const request = object(args.request); keys(request, ["objective"], ["maxGoalRounds"]);
@@ -178,7 +179,7 @@ export function createControlsService(host: ControlsHost) {
         const next = await write(id, data => { data.goal = { id: randomUUID(), revision: 1, objective: text, phase: "active", maxGoalRounds, roundsStarted: 0, createdAt: Date.now(), updatedAt: Date.now() }; }, abort);
         return { ref: { id: next.goal!.id, revision: next.goal!.revision } };
       }
-      expectGoal(state, object(args.ref));
+      const current = expectGoal(state, object(args.ref));
       const request = endpoint === "goals/edit" ? object(args.request) : undefined;
       if (request !== undefined) {
         keys(request, [], ["objective", "maxGoalRounds"]);
@@ -187,8 +188,18 @@ export function createControlsService(host: ControlsHost) {
         if (request.maxGoalRounds !== undefined) rounds(request.maxGoalRounds);
       }
       if (!["goals/edit", "goals/pause", "goals/resume", "goals/complete", "goals/clear"].includes(endpoint)) fail("goal/unavailable", "Unknown goal operation");
-      if (state.goal!.phase === "complete" && ["goals/pause", "goals/resume"].includes(endpoint)) fail("goal/invalid-phase", "A completed goal must be cleared before starting new work");
-      if (endpoint === "goals/resume" && state.goal!.roundsStarted >= state.goal!.maxGoalRounds) fail("goal/budget-exhausted", "Increase the round limit before resuming");
+      if (current.phase === "complete" && ["goals/pause", "goals/resume"].includes(endpoint)) fail("goal/invalid-phase", "A completed goal must be cleared before starting new work");
+      if (endpoint === "goals/resume" && current.roundsStarted >= current.maxGoalRounds) {
+        // The driver charges the round at reservation, before session/prompt.
+        // Resume that same claim only: even an "admitting" receipt means the
+        // prompt may already have reached the durable inbox.
+        const requestId = current.pending?.requestId, prefix = `goal-${current.id}-`;
+        const suffix = requestId?.startsWith(prefix) ? requestId.slice(prefix.length) : "";
+        const reserved = current.phase !== "active" && current.roundsStarted === current.maxGoalRounds
+          && requestId !== undefined && !Object.hasOwn(requests, requestId)
+          && (suffix === `round-${current.roundsStarted}` || /^[1-9]\d*$/u.test(suffix));
+        if (!reserved) fail("goal/budget-exhausted", "Increase the round limit before resuming");
+      }
       const next = await write(id, data => {
         const goal = data.goal!; goal.revision++; goal.updatedAt = Date.now();
         if (endpoint === "goals/edit") {
@@ -197,7 +208,7 @@ export function createControlsService(host: ControlsHost) {
         } else if (endpoint === "goals/clear") delete data.goal;
         else { goal.phase = endpoint === "goals/pause" ? "paused" : endpoint === "goals/resume" ? "active" : "complete"; delete goal.blockedReason; }
       }, abort);
-      return endpoint === "goals/clear" ? { id: state.goal!.id, revision: state.goal!.revision + 1 } : goalView(next.goal);
+      return endpoint === "goals/clear" ? { id: current.id, revision: current.revision + 1 } : goalView(next.goal);
     });
   }
   async function command(id: string, line: string, abort: AbortSignal): Promise<string | undefined> {
