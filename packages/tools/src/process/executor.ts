@@ -447,30 +447,30 @@ function collect(
       terminating = true;
       clearTimeout(timer);
       try {
-        // taskkill is asynchronous. Its successful completion, rather than
-        // starting it, is the Windows process-tree termination boundary.
+        // On Windows this waits for taskkill, not the target. Either process
+        // can emit close first; do not publish an outcome until both finish.
         await killTree();
       } catch (err) {
         cleanupError = `process-tree termination failed: ${err instanceof Error ? err.message : String(err)}`;
       }
       terminating = false;
-      if (!posix || closed) {
+      if (closed) {
         complete();
         return;
       }
-      // A child can exit while descendants still hold its inherited pipes.
-      // Kill ordinary members of our group, then drain already-written output.
-      // A daemon that explicitly escapes the group may keep a pipe open: bound
-      // that wait without replacing the real root exit code with a timeout.
+      // Drain already-written bytes until close. On POSIX a descendant may
+      // keep a pipe open after a confirmed root exit; preserve that exit.
+      // On Windows an unobserved target close is an unconfirmed cancellation,
+      // not a successful cleanup, even if taskkill returned zero.
       drainTimer = setTimeout(() => {
-        if (exit === undefined && cleanupError === undefined) {
-          cleanupError = `process-tree termination did not observe process exit within ${POSIX_OUTPUT_DRAIN_MS}ms`;
+        if (cleanupError === undefined && (!posix || exit === undefined)) {
+          cleanupError = `process-tree termination did not observe process ${posix ? "exit" : "close"} within ${OUTPUT_DRAIN_MS}ms`;
         }
         child.stdout?.destroy();
         child.stderr?.destroy();
         flushStreams();
         complete();
-      }, POSIX_OUTPUT_DRAIN_MS);
+      }, OUTPUT_DRAIN_MS);
     };
 
     const terminate = (status: "timeout" | "cancelled", error: string) => {
@@ -487,6 +487,11 @@ function collect(
         : undefined;
 
     child.on("error", (err) => {
+      if (!posix && cleanupStarted) {
+        // A target error cannot confirm termination or skip the close barrier.
+        cleanupError ??= `process-tree termination failed: ${err.message}`;
+        return;
+      }
       done("error", null, err instanceof Error ? err.message : String(err));
     });
 
@@ -517,7 +522,7 @@ function collect(
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576;
-const POSIX_OUTPUT_DRAIN_MS = 1_000;
+const OUTPUT_DRAIN_MS = 1_000;
 
 /** Kill a directly-spawned (shell-less) child and its descendants. */
 function killDirectTree(child: ChildProcess): void | Promise<void> {
