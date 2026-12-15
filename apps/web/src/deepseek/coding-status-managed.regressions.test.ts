@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { newAgentId, newEventId, newMessageId, newSessionId, newToolCallId, newTurnId,
+import { newAgentId, newAskId, newEventId, newMessageId, newSessionId, newToolCallId, newTurnId,
   type AgentEvent, type EventType, type Message, type ModelProvider, type Session } from "@ar/contracts";
 import { createHarness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
@@ -30,12 +30,29 @@ function fixture() {
   }
   const status = () => codingStatusOf(projectSessionHistory({ session, events, messages }));
   begin();
-  return { begin, call, event, status };
+  return { begin, call, event, message, status };
 }
 const command = { command: "node", args: ["check.cjs"] };
 const chunk = (text: string, offset = 0) => ({ stream: "stdout", text, offset });
 
 describe("actual history projection of managed coding commands", () => {
+  it("keeps the same turn's evidence and waits for a real resumed step, not just an answer receipt", () => {
+    const f = fixture(), askId = newAskId();
+    f.call("exec", command, { exitCode: 2, stderr: "check failed" });
+    f.event("verification.failed");
+    f.event("ask.turn_waiting", { askId });
+    f.message("user", "retry", { askId });
+    f.event("ask.user_replied", { askId, text: "retry" });
+    f.event("model.started", { purpose: "compaction" });
+    expect(f.status().status).toBe("waiting");
+    f.event("model.started", { stepId: "resumed-step" });
+    expect(f.status()).toMatchObject({ status: "running", verification: "failed", commands: [{ exitCode: 2, failed: true }] });
+    f.event("ask.turn_waiting", { askId: newAskId() });
+    expect(f.status().status).toBe("waiting");
+    f.event("turn.cancelled");
+    expect(f.status().status).toBe("cancelled");
+  });
+
   it("folds running and terminal polls once per owner job, preserving incremental output and ordinary exec", () => {
     const f = fixture();
     f.call("exec_start", command, { jobId: "one", state: "running", exitCode: null, chunks: [chunk("READY\n")] });
