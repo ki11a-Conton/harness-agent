@@ -7,6 +7,7 @@ import { createHarness } from "@ar/harness";
 import { ScriptedModelProvider } from "@ar/model";
 import type { SessionId } from "@ar/contracts";
 import { createDeepseekComposition } from "./composition.js";
+import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
 
 const fileRace = vi.hoisted(() => ({ armed: false, path: "", outside: "" }));
 vi.mock("node:fs/promises", async importOriginal => {
@@ -79,10 +80,13 @@ it("a private credential document cannot alias an outside retained file through 
 });
 
 it("byte-range previews cannot reconstruct a protected credential that the whole-file preview refuses", async () => {
-  const stack = await setup();
-  const secretFile = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234567890\n";
-  await writeFile(join(stack.cwd, "fixture-config.txt"), secretFile);
-  const id = (await stack.composed.sessions.call("session/create", { request: {} }, signal()) as { sessionId: SessionId }).sessionId;
+  const { stack, id } = await allocateAvailableLeaseFixture(async () => {
+    const stack = await setup();
+    const secretFile = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234567890\n";
+    await writeFile(join(stack.cwd, "fixture-config.txt"), secretFile);
+    const id = (await stack.composed.sessions.call("session/create", { request: {} }, signal()) as { sessionId: SessionId }).sessionId;
+    return { stack, id };
+  }, cleanups);
   const base = { workspaceFileScopeId: id, path: "fixture-config.txt" };
   await expect(stack.composed.files.call("workspaceFiles/readBytes", { ...base, options: {} }, signal())).rejects.toThrow();
   await expect(stack.composed.files.call("workspaceFiles/readBytes", { ...base, options: { range: { offset: 0, length: 7 } } }, signal())).rejects.toThrow();
@@ -98,29 +102,36 @@ it("an owner consumes the final committed credential when rotation completes bef
   });
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
   cleanups.push(() => new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done())));
-  const stack = await setup();
-  const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
-  await configure(stack, endpoint, "original-credential-fixture");
-  const id = (await stack.composed.sessions.call("session/create", { request: {} }, signal()) as { sessionId: SessionId }).sessionId;
-  const captured = deferred(), resume = deferred();
-  const original = stack.composed.catalog.resolvedModelProfiles.bind(stack.composed.catalog);
-  let intercepted = false;
-  stack.composed.catalog.resolvedModelProfiles = async requested => {
-    const value = await original(requested);
-    if (!intercepted) { intercepted = true; captured.resolve(); await resume.promise; }
-    return value;
-  };
-  const selecting = stack.composed.catalog.call("session/selectModel", { request: { sessionId: id, provider: "securefixture", model: "coding-fixture" } }, signal());
-  try {
-    await captured.promise;
-    const rotation = await Promise.allSettled([stack.composed.catalog.call("credentials/set", { ref: "SECURITY_FIXTURE_KEY", value: "rotated-credential-fixture" }, signal())]);
-    resume.resolve(); await selecting;
-    const actor = await stack.composed.harness.sessions.load(id);
-    const turn = await actor.createTurn({ sessionId: id, text: "Use the configured local provider" });
-    expect((await actor.runTurn(turn.id)).status).toBe("completed");
-    // The first resolver result is preliminary. The actual owner factory
-    // rereads the committed source and freezes that final credential identity.
-    expect(calls).toEqual(["Bearer rotated-credential-fixture"]);
-    expect(rotation[0]?.status).toBe("fulfilled");
-  } finally { resume.resolve(); await selecting.catch(() => {}); }
+  // Either the initial owner or the selected model's owner may find a
+  // busy lease. Keep the HTTP server and the actual request outside setup.
+  const { stack, id, rotation } = await allocateAvailableLeaseFixture(async () => {
+    const stack = await setup();
+    const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+    await configure(stack, endpoint, "original-credential-fixture");
+    const id = (await stack.composed.sessions.call("session/create", { request: {} }, signal()) as { sessionId: SessionId }).sessionId;
+    const captured = deferred(), resume = deferred();
+    const original = stack.composed.catalog.resolvedModelProfiles.bind(stack.composed.catalog);
+    let intercepted = false;
+    stack.composed.catalog.resolvedModelProfiles = async requested => {
+      const value = await original(requested);
+      if (!intercepted) { intercepted = true; captured.resolve(); await resume.promise; }
+      return value;
+    };
+    const selecting = stack.composed.catalog.call("session/selectModel", { request: { sessionId: id, provider: "securefixture", model: "coding-fixture" } }, signal());
+    try {
+      await Promise.race([captured.promise, selecting.then(() => {
+        throw new Error("Model selection completed before the credential was captured");
+      })]);
+      const rotation = await Promise.allSettled([stack.composed.catalog.call("credentials/set", { ref: "SECURITY_FIXTURE_KEY", value: "rotated-credential-fixture" }, signal())]);
+      resume.resolve(); await selecting;
+      return { stack, id, rotation };
+    } finally { resume.resolve(); await selecting.catch(() => {}); }
+  }, cleanups);
+  const actor = await stack.composed.harness.sessions.load(id);
+  const turn = await actor.createTurn({ sessionId: id, text: "Use the configured local provider" });
+  expect((await actor.runTurn(turn.id)).status).toBe("completed");
+  // The first resolver result is preliminary. The actual owner factory
+  // rereads the committed source and freezes that final credential identity.
+  expect(calls).toEqual(["Bearer rotated-credential-fixture"]);
+  expect(rotation[0]?.status).toBe("fulfilled");
 });
