@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "@ar/harness";
 import { createRuntimeRpc } from "@ar/gateway";
 import { ScriptedModelProvider } from "@ar/model";
-import { newEventId, newToolCallId, toToolSemantics, type ModelEvent, type ModelProvider, type SessionId } from "@ar/contracts";
+import { newApprovalId, newEventId, newToolCallId, toToolSemantics, type ModelEvent, type ModelProvider, type SessionId } from "@ar/contracts";
 import { ToolOrchestrator, ToolRegistry } from "@ar/tools";
 import { createSessionService, type SessionHost } from "./session.js";
 import { createHostTools } from "./host-tools.js";
@@ -770,4 +770,39 @@ it("requires runtime recovery when a failed continuation already recorded a mode
       .rejects.toMatchObject({ code: "user-questions/recovery-required" });
     expect(run).toHaveBeenCalledTimes(1);
   } finally { run.mockRestore(); }
+});
+
+it("skips a question resumed by another client while an earlier approval frame was suspended", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  const stack = await setup(new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("ask_user", { question: "Go?", reason: "choice_required", options: ["yes"] }),
+    (async function* (): AsyncIterable<ModelEvent> {
+      await gate;
+      yield { type: "completed", result: { text: "Done", finishReason: "stop" }, timestamp: 0 };
+    })(),
+  ]));
+  await stack.call("session/prompt", send(stack.id));
+  const [turn] = await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "waiting_for_user");
+  const ask = (await stack.harness.askUserStore!.listPending(stack.id))[0]!;
+  const store = stack.harness.approvalStore;
+  const { request } = store.create({ id: newApprovalId(), sessionId: stack.id, agentId: stack.harness.agents[0]!.id,
+    action: "file.write", target: "notes.txt", reason: "host edit", createdAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  const controller = new AbortController();
+  const stream = stack.service.stream("$events", {}, controller.signal)[Symbol.asyncIterator]();
+  try {
+    await stream.next();
+    expect((await stream.next()).value).toMatchObject({ event: "approval/request" });
+    await stack.service.call("userQuestions/answer", { agentId: stack.id, callId: ask.id,
+      answer: { answers: [{ id: ask.id, selected: ["yes"] }] } }, stack.signal);
+    await eventually(() => stack.service.summary(stack.id), row => row.running);
+    expect((await stack.harness.store.getTurn(turn!.id))?.status).toBe("waiting_for_user");
+    // This notice marks the next poll. No obsolete question may precede it.
+    stack.service.publish("commands/change", []);
+    expect((await stream.next()).value).toMatchObject({ event: "commands/change" });
+  } finally {
+    release(); controller.abort(); await stream.return?.();
+    store.resolve(request.id, "deny", "cleanup");
+  }
+  await expectAnswerSettled(stack, turn!.id);
 });

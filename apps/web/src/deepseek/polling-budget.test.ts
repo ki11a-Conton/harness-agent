@@ -203,3 +203,74 @@ it("skips approvals settled by another client between two deliveries in the same
     for (const item of store.listPending(stack.id)) store.resolve(item.id, "deny", "cleanup");
   }
 });
+
+async function openApprovalStream() {
+  const stack = await setup();
+  const store = stack.harness.approvalStore;
+  const request = store.create(approval("first", stack.id, stack.harness.agents[0]!.id)).request;
+  const controller = new AbortController();
+  const stream = stack.service.stream("$events", {}, controller.signal)[Symbol.asyncIterator]();
+  cleanup.push(async () => {
+    controller.abort(); await stream.return?.();
+    for (const item of store.listPending(stack.id)) store.resolve(item.id, "deny", "cleanup");
+  });
+  const { clientId } = (await stream.next()).value as { clientId: string };
+  const { eventId } = (await stream.next()).value as { eventId: string };
+  const decide = (value: unknown) => stack.service.call("$events/result", {
+    clientId, eventId, outcome: { kind: "result", value },
+  }, stack.signal);
+  return { stack, store, request, controller, stream, decide };
+}
+
+it("rejects an approval from an aborted generation before its iterator is returned", async () => {
+  const { stack, controller, store, request, decide } = await openApprovalStream();
+  controller.abort();
+  await expect(decide("allowed-once")).rejects.toMatchObject({ code: "gateway/conflict" });
+  expect(store.listPending(stack.id)).toEqual([request]);
+  expect(store.listDecisions(stack.id)).toHaveLength(0);
+});
+
+it("stops a suspended event stream before delivering further frames after abort", async () => {
+  const { stack, controller, stream } = await openApprovalStream();
+  stack.service.publish("commands/change", []);
+  stack.service.publish("commands/change", []);
+  expect((await stream.next()).value).toMatchObject({ event: "commands/change" });
+  controller.abort();
+  expect((await stream.next()).done).toBe(true);
+});
+
+it("rejects non-string approval outcomes without silently denying a pending call", async () => {
+  const { stack, store, request, decide } = await openApprovalStream();
+  await expect(decide(["allowed-once"])).rejects.toMatchObject({ code: "gateway/bad-request" });
+  expect(store.listPending(stack.id)).toEqual([request]);
+  expect(store.listDecisions(stack.id)).toHaveLength(0);
+  await decide("allowed-once");
+  expect(store.listDecisions(stack.id)).toMatchObject([{ value: "allow" }]);
+});
+
+it("returns a conflict if another tab settles the approval during result validation", async () => {
+  const { stack, store, request, decide } = await openApprovalStream();
+  const events = stack.harness.events, list = events.list.bind(events);
+  const spy = vi.spyOn(events, "list").mockImplementationOnce(async (id, opts) => {
+    store.resolve(request.id, "deny", "other-tab");
+    return list(id, opts);
+  });
+  try {
+    await expect(decide("allowed-once")).rejects.toMatchObject({ code: "gateway/conflict" });
+    expect(store.listDecisions(stack.id)).toMatchObject([{ value: "deny" }]);
+  } finally { spy.mockRestore(); }
+});
+
+it("revokes an approval if the stream closes while the result is still being validated", async () => {
+  const { stack, controller, store, request, decide } = await openApprovalStream();
+  const events = stack.harness.events, list = events.list.bind(events);
+  const spy = vi.spyOn(events, "list").mockImplementationOnce(async (id, opts) => {
+    controller.abort();
+    return list(id, opts);
+  });
+  try {
+    await expect(decide("allowed-once")).rejects.toMatchObject({ code: "gateway/conflict" });
+    expect(store.listPending(stack.id)).toEqual([request]);
+    expect(store.listDecisions(stack.id)).toHaveLength(0);
+  } finally { spy.mockRestore(); }
+});

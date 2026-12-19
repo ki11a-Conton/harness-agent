@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { isAskReason, type AgentEvent, type ApprovalId, type AskId, type AskUserRequest, type SessionId, type TurnId } from "@ar/contracts";
+import { isAskReason, type AgentEvent, type AskId, type AskUserRequest, type SessionId, type TurnId } from "@ar/contracts";
 import type { Harness } from "@ar/harness";
 import { webToolMessages } from "./tool-wire-ids.js";
 
@@ -12,7 +12,10 @@ export interface RemoteEventHost {
   answerAsk(request: AskUserRequest, text: string): Promise<void>;
   summary?(sessionId: SessionId, signal?: AbortSignal): Promise<unknown>;
 }
-type Pending = { kind: "approval" | "ask"; id: string; sessionId: SessionId; turnId?: TurnId; question?: AskUserRequest };
+type Pending = { id: string; sessionId: SessionId } & (
+  | { kind: "approval"; turnId?: TurnId }
+  | { kind: "ask"; turnId: TurnId; question: AskUserRequest; snapshotSequence: number }
+);
 type Delivery = { pending: Pending; completed?: string; inflight?: Promise<void>; retry?: boolean };
 type Notification = { type: "emit"; event: string; args: readonly unknown[] };
 type Generation = { deliveries: Map<string, Delivery>; seen: Map<string, string>; notices: Notification[]; active: boolean; failure?: Error };
@@ -90,6 +93,7 @@ export function createEventsService(host: RemoteEventHost) {
         }
       }
       const journal = await host.harness.events.list(session.id);
+      const lastSequence = journal.at(-1)?.sequence ?? cached?.lastSequence ?? 0;
       const items: Pending[] = [...sessionApprovals];
       const ids = new Set(journal.flatMap(event => event.type === "ask.user_asked" && typeof event.payload.askId === "string" ? [event.payload.askId] : []));
       for (const question of questions) ids.add(question.id);
@@ -103,9 +107,9 @@ export function createEventsService(host: RemoteEventHost) {
         // An answer can commit before the continuation owner starts (including
         // an IO-failure window). Keep that original ask retryable until a real
         // continuation model.started, rather than leaving an invisible pause.
-        items.push({ kind: "ask", id, sessionId: session.id, turnId: question.turnId, question });
+        items.push({ kind: "ask", id, sessionId: session.id, turnId: question.turnId, question, snapshotSequence: lastSequence });
       }
-      askCache.set(session.id, { lastSequence: journal.at(-1)?.sequence ?? cached?.lastSequence ?? 0,
+      askCache.set(session.id, { lastSequence,
         approvals: sessionApprovalSignature, asks: askSignature, status: session.status, items });
       result.push(...items);
     }
@@ -116,13 +120,34 @@ export function createEventsService(host: RemoteEventHost) {
   /** A cached ask is valid only while its turn is still parked on the same owner. */
   async function stillWaiting(items: readonly Pending[]): Promise<boolean> {
     for (const item of items) {
-      if (item.kind !== "ask" || item.turnId === undefined) continue;
+      if (item.kind !== "ask") continue;
       if ((await host.harness.store.getTurn(item.turnId))?.status !== "waiting_for_user") return false;
     }
     return true;
   }
 
-  async function apply(delivery: Delivery, outcome: Record<string, unknown>): Promise<void> {
+  function liveApproval(item: Extract<Pending, { kind: "approval" }>) {
+    return host.harness.approvalStore.listPending(item.sessionId).find(request => request.id === item.id
+      && request.sessionId === item.sessionId && request.turnId === item.turnId && request.expiresAt > Date.now());
+  }
+
+  // A yield can suspend this poll while another client resumes the same turn.
+  // The persisted status can still be waiting_for_user during a model call.
+  // Defer a changed snapshot to the next poll instead of replaying its history.
+  async function currentQuestion(item: Extract<Pending, { kind: "ask" }>) {
+    const session = await host.harness.store.getSession(item.sessionId);
+    if (!session || session.status === "failed") return false;
+    const turn = await host.harness.store.getTurn(item.turnId);
+    if (turn?.sessionId !== item.sessionId || turn.status !== "waiting_for_user") return false;
+    if (host.harness.askUserStore) {
+      const question = await host.harness.askUserStore.get(item.question.id);
+      if (question?.sessionId !== item.sessionId || question.turnId !== item.turnId || question.status === "withdrawn") return false;
+    }
+    const tail = await host.harness.events.list(item.sessionId, { afterSequence: item.snapshotSequence, limit: 1 });
+    return tail.length === 0;
+  }
+
+  async function apply(generation: Generation, delivery: Delivery, outcome: Record<string, unknown>): Promise<void> {
     if (outcome.kind === "next") { keys(outcome, ["kind"]); return; }
     if (outcome.kind === "rejected") {
       keys(outcome, ["kind", "error"]);
@@ -137,15 +162,19 @@ export function createEventsService(host: RemoteEventHost) {
     const owner = delivery.pending;
     const actual = (await pending()).find(item => item.kind === owner.kind && item.id === owner.id
       && item.sessionId === owner.sessionId && item.turnId === owner.turnId);
-    if (actual === undefined || delivery.retry) fail("gateway/conflict", "Remote event is no longer pending");
-    if (owner.kind === "approval") {
-      if (!["allowed-once", "rejected", "cancelled", "unavailable"].includes(String(outcome.value))) {
+    if (!generation.active || actual === undefined || delivery.retry) fail("gateway/conflict", "Remote event is no longer pending");
+    if (actual.kind === "approval") {
+      if (typeof outcome.value !== "string" || !["allowed-once", "rejected", "cancelled", "unavailable"].includes(outcome.value)) {
         fail("gateway/bad-request", "Invalid approval outcome");
       }
-      host.harness.approvalStore.resolve(owner.id as ApprovalId,
+      // The pending snapshot predates asynchronous journal reads. Recheck
+      // the owner synchronously with resolve, including expiry and other tabs.
+      const request = liveApproval(actual);
+      if (!request) fail("gateway/conflict", "Remote event is no longer pending");
+      host.harness.approvalStore.resolve(request.id,
         outcome.value === "allowed-once" ? "allow" : outcome.value === "cancelled" ? "cancelled" : "deny", "web");
     } else {
-      await host.answerAsk(actual!.question!, answerText(actual!.question!, outcome.value));
+      await host.answerAsk(actual.question, answerText(actual.question, outcome.value));
     }
   }
 
@@ -191,20 +220,20 @@ export function createEventsService(host: RemoteEventHost) {
         const eventId = string(args.eventId, "eventId");
         const generation = generations.get(clientId);
         if (generation === undefined || !generation.active) fail("gateway/conflict", "Unknown or closed event generation");
-        const delivery = generation!.deliveries.get(eventId);
+        const delivery = generation.deliveries.get(eventId);
         if (delivery === undefined) fail("gateway/conflict", "Event does not belong to this generation");
         const outcome = object(args.outcome);
         const fingerprint = JSON.stringify(outcome);
-        if (delivery!.completed !== undefined) {
-          if (delivery!.completed !== fingerprint) fail("gateway/conflict", "Event already answered differently");
-          await delivery!.inflight;
+        if (delivery.completed !== undefined) {
+          if (delivery.completed !== fingerprint) fail("gateway/conflict", "Event already answered differently");
+          await delivery.inflight;
           return;
         }
         // Claim synchronously before the first await: two concurrent HTTP result requests cannot both continue a turn.
-        delivery!.completed = fingerprint;
-        delivery!.inflight = apply(delivery!, outcome);
-        try { await delivery!.inflight; } catch (error) { delete delivery!.completed; throw error; }
-        finally { delete delivery!.inflight; }
+        delivery.completed = fingerprint;
+        delivery.inflight = apply(generation, delivery, outcome);
+        try { await delivery.inflight; } catch (error) { delete delivery.completed; throw error; }
+        finally { delete delivery.inflight; }
         return;
       }
       if (endpoint === "userQuestions/answer") {
@@ -237,6 +266,16 @@ export function createEventsService(host: RemoteEventHost) {
       const generation: Generation = { deliveries: new Map(), seen: new Map(), notices: [], active: true };
       generations.set(clientId, generation);
       const { seen } = generation;
+      // A disconnected reader may be suspended at yield indefinitely. Revoke
+      // its result IDs immediately, even if return() has not yet been called.
+      function retire() {
+        generation.active = false;
+        generations.delete(clientId);
+        seen.clear();
+        generation.deliveries.clear();
+        generation.notices.length = 0;
+      }
+      signal.addEventListener("abort", retire, { once: true });
       const summaries = new Map<string, string>();
       const summaryController = new AbortController();
       const summarySignal = AbortSignal.any([signal, summaryController.signal]);
@@ -256,6 +295,7 @@ export function createEventsService(host: RemoteEventHost) {
         while (!signal.aborted) {
           if (generation.failure !== undefined) throw generation.failure;
           while (generation.notices.length > 0) yield generation.notices.shift()!;
+          if (signal.aborted) return;
           const actual = await pending();
           const available = new Set(actual.map(item => `${item.kind}/${item.id}`));
           for (const [key, eventId] of seen) {
@@ -270,10 +310,13 @@ export function createEventsService(host: RemoteEventHost) {
             }
           }
           for (const item of actual) {
+            if (signal.aborted) return;
             const key = `${item.kind}/${item.id}`;
             if (!available.has(key) || seen.has(key)) continue;
             if (item.kind === "ask") {
-              const request = item.question!;
+              if (!(await currentQuestion(item))) continue;
+              if (signal.aborted) return;
+              const request = item.question;
               yield { type: "waterfall", event: "user-questions/request", eventId: register(key, item), agentId: item.sessionId,
                 request: { questions: [{ id: request.id, question: request.question,
                   ...(request.options === undefined ? {} : { options: request.options.map(label => ({ label })) }) }], wait: { callId: request.id } } };
@@ -289,9 +332,9 @@ export function createEventsService(host: RemoteEventHost) {
               }
               // Another tab can settle an approval while we yield an earlier
               // frame or load the call history. Register only a still-live owner.
-              const request = host.harness.approvalStore.listPending(item.sessionId).find(value =>
-                value.id === item.id && value.sessionId === item.sessionId && value.turnId === item.turnId);
-              if (!request || request.expiresAt <= Date.now()) continue;
+              if (signal.aborted) return;
+              const request = liveApproval(item);
+              if (!request) continue;
               yield { type: "waterfall", event: "approval/request", eventId: register(key, item), agentId: item.sessionId,
                 request: { toolName: typeof source?.payload.tool === "string" ? source.payload.tool : request.action,
                   ...(typeof callId === "string" ? { callId } : {}),
@@ -301,7 +344,7 @@ export function createEventsService(host: RemoteEventHost) {
           // A summary can wait for the ownership lock held by a private tool
           // awaiting human approval. Never let that read block the waterfall
           // which is the only route to answering the approval.
-          if (host.summary !== undefined && summaryScan === undefined) {
+          if (host.summary !== undefined && summaryScan === undefined && !signal.aborted) {
             summaryScan = (async () => {
               for (const session of (await host.harness.store.listSessions()).filter(session => session.status !== "failed")) {
                 if (!generation.active || signal.aborted) return;
@@ -336,14 +379,12 @@ export function createEventsService(host: RemoteEventHost) {
           await pause(host.pollDelayMs ?? 25, signal);
         }
       } finally {
-        generation.active = false;
+        signal.removeEventListener("abort", retire);
+        retire();
         summaryController.abort();
         // Drain owned reads/writes before releasing the stream. In particular,
         // Windows must not remove a state directory while metadata IO is live.
         await summaryScan;
-        generation.deliveries.clear();
-        generation.notices.length = 0;
-        generations.delete(clientId);
       }
     },
   };
