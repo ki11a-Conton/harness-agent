@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "@ar/harness";
 import { createRuntimeRpc } from "@ar/gateway";
 import { ScriptedModelProvider } from "@ar/model";
-import { newToolCallId, toToolSemantics, type ModelEvent, type ModelProvider, type SessionId } from "@ar/contracts";
+import { newEventId, newToolCallId, toToolSemantics, type ModelEvent, type ModelProvider, type SessionId } from "@ar/contracts";
 import { ToolOrchestrator, ToolRegistry } from "@ar/tools";
 import { createSessionService, type SessionHost } from "./session.js";
 import { createHostTools } from "./host-tools.js";
@@ -696,4 +696,78 @@ it("closing an event generation drains its in-flight summary metadata work", asy
     release(); await closing; expect(finished).toBe(true);
     expect((await stack.service.metadata.read(stack.id)).title).toBe("drained summary");
   } finally { release(); controller.abort(); await stream.return?.(); }
+});
+
+it.each(["jsonl", "sqlite"] as const)("recovers a failed question startup on the same connection without duplicate work (%s)", async dataStore => {
+  const provider = new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("ask_user", { question: "Continue?", reason: "choice_required", options: ["a", "b"] }),
+    ScriptedModelProvider.text("Resumed once"),
+  ]);
+  const stack = await setup(provider, dataStore);
+  await stack.call("session/prompt", send(stack.id));
+  const [turn] = await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "waiting_for_user");
+  const ask = (await stack.harness.askUserStore!.listPending(stack.id))[0]!;
+  const actor = await stack.harness.sessions.load(stack.id);
+  const run = vi.spyOn(actor, "runTurn").mockRejectedValueOnce(new Error("fixture: cannot start continuation"));
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+  const stream = stack.service.stream("$events", {}, signal)[Symbol.asyncIterator]();
+  async function nextDelivery() {
+    for (;;) {
+      const frame = await stream.next();
+      if (frame.done) throw new Error("Event stream closed before delivery");
+      const item = frame.value as { type: string; eventId: string; event?: string };
+      if (item.type !== "emit") return item;
+    }
+  }
+  try {
+    const { clientId } = (await stream.next()).value as { clientId: string };
+    const answer = (eventId: string, selected: string) => stack.service.call("$events/result", {
+      clientId, eventId, outcome: { kind: "result", value: { answers: [{ id: ask.id, selected: [selected] }] } },
+    }, stack.signal);
+    const first = await nextDelivery();
+    expect(first.event).toBe("user-questions/request");
+    await answer(first.eventId, "a");
+    await eventually(() => stack.harness.events.list(stack.id), rows => rows.some(row =>
+      row.type === "runtime.degraded" && row.payload.component === "web-question-continuation"));
+    expect(provider.calls).toHaveLength(1);
+    expect(await nextDelivery()).toEqual({ type: "cancel", eventId: first.eventId });
+    // Replaying the original HTTP acknowledgement must not schedule work.
+    await answer(first.eventId, "a");
+    expect(run).toHaveBeenCalledTimes(1);
+    const next = await nextDelivery();
+    expect(next).toMatchObject({ event: "user-questions/request", request: { wait: { callId: ask.id } } });
+    expect(next.eventId).not.toBe(first.eventId);
+    await expect(answer(next.eventId, "b")).rejects.toMatchObject({ code: "user-questions/conflict" });
+    await Promise.all([answer(next.eventId, "a"), answer(next.eventId, "a")]);
+    await expectAnswerSettled(stack, turn!.id);
+    expect(await nextDelivery()).toEqual({ type: "cancel", eventId: next.eventId });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(provider.calls).toHaveLength(2);
+    expect((await stack.harness.store.listMessages(stack.id)).filter(m => m.askId === ask.id)).toHaveLength(1);
+  } finally { run.mockRestore(); controller.abort(); await stream.return?.(); }
+});
+
+it("requires runtime recovery when a failed continuation already recorded a model start", async () => {
+  const stack = await setup(new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("ask_user", { question: "Continue?", reason: "choice_required", options: ["yes"] }),
+  ]));
+  await stack.call("session/prompt", send(stack.id));
+  const [turn] = await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "waiting_for_user");
+  const ask = (await stack.harness.askUserStore!.listPending(stack.id))[0]!;
+  const actor = await stack.harness.sessions.load(stack.id);
+  const run = vi.spyOn(actor, "runTurn").mockImplementationOnce(async () => {
+    await stack.harness.events.appendNew({ id: newEventId(), sessionId: stack.id, turnId: turn!.id,
+      timestamp: Date.now(), type: "model.started", payload: { callId: "resumed" } });
+    throw new Error("fixture: interrupted after model start");
+  });
+  const args = { agentId: stack.id, callId: ask.id, answer: { answers: [{ id: ask.id, selected: ["yes"] }] } };
+  try {
+    await stack.service.call("userQuestions/answer", args, stack.signal);
+    await eventually(() => stack.harness.events.list(stack.id), rows => rows.some(row =>
+      row.type === "runtime.degraded" && row.payload.component === "web-question-continuation"));
+    await expect(stack.service.call("userQuestions/answer", args, stack.signal))
+      .rejects.toMatchObject({ code: "user-questions/recovery-required" });
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally { run.mockRestore(); }
 });

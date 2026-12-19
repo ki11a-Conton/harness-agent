@@ -183,3 +183,23 @@ it("session/control publishes a new committed watermark even when projection val
     expect(newer.value).toEqual(baseline.values.permissions);
   } finally { controller.abort(); await control.finished; }
 });
+
+it("skips approvals settled by another client between two deliveries in the same poll", async () => {
+  const stack = await setup();
+  const store = stack.harness.approvalStore;
+  const open = ["first", "other", "last"].map(id => store.create({
+    ...approval(id, stack.id, stack.harness.agents[0]!.id), target: id,
+  }).request);
+  const controller = new AbortController();
+  const stream = stack.service.stream("$events", {}, controller.signal)[Symbol.asyncIterator]();
+  try {
+    await stream.next();
+    expect((await stream.next()).value).toMatchObject({ event: "approval/request", request: { reason: "P41 polling budget case\nfirst" } });
+    store.resolve(open[1]!.id, "deny", "other-tab");
+    expect((await stream.next()).value).toMatchObject({ event: "approval/request", request: { reason: "P41 polling budget case\nlast" } });
+    expect(store.listPending(stack.id).map(item => item.id)).toEqual(["first", "last"]);
+  } finally {
+    controller.abort(); await stream.return?.();
+    for (const item of store.listPending(stack.id)) store.resolve(item.id, "deny", "cleanup");
+  }
+});

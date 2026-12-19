@@ -13,9 +13,9 @@ export interface RemoteEventHost {
   summary?(sessionId: SessionId, signal?: AbortSignal): Promise<unknown>;
 }
 type Pending = { kind: "approval" | "ask"; id: string; sessionId: SessionId; turnId?: TurnId; question?: AskUserRequest };
-type Delivery = { pending: Pending; completed?: string; inflight?: Promise<void> };
+type Delivery = { pending: Pending; completed?: string; inflight?: Promise<void>; retry?: boolean };
 type Notification = { type: "emit"; event: string; args: readonly unknown[] };
-type Generation = { deliveries: Map<string, Delivery>; notices: Notification[]; active: boolean; failure?: Error };
+type Generation = { deliveries: Map<string, Delivery>; seen: Map<string, string>; notices: Notification[]; active: boolean; failure?: Error };
 
 // Exact emit face of MIT dsh-api-remotes@0.2.1-alpha.1/remote-events.ts.
 // Waterfalls stay with their actual owner/correlation boundary above.
@@ -137,7 +137,7 @@ export function createEventsService(host: RemoteEventHost) {
     const owner = delivery.pending;
     const actual = (await pending()).find(item => item.kind === owner.kind && item.id === owner.id
       && item.sessionId === owner.sessionId && item.turnId === owner.turnId);
-    if (actual === undefined) fail("gateway/conflict", "Remote event is no longer pending");
+    if (actual === undefined || delivery.retry) fail("gateway/conflict", "Remote event is no longer pending");
     if (owner.kind === "approval") {
       if (!["allowed-once", "rejected", "cancelled", "unavailable"].includes(String(outcome.value))) {
         fail("gateway/bad-request", "Invalid approval outcome");
@@ -151,6 +151,20 @@ export function createEventsService(host: RemoteEventHost) {
 
   return {
     endpoints: ["$events", "$events/result", "userQuestions/answer", "userQuestions/attachWait"],
+    // An HTTP result acknowledges scheduling, not successful startup. Retire
+    // only the matching live deliveries. The next poll still requires a parked
+    // turn with no subsequent model start before issuing a new event ID.
+    retryQuestion(request: AskUserRequest): void {
+      askCache.delete(request.sessionId);
+      for (const generation of generations.values()) {
+        const eventId = generation.seen.get(`ask/${request.id}`);
+        if (eventId === undefined) continue;
+        const delivery = generation.deliveries.get(eventId);
+        if (delivery?.pending.sessionId === request.sessionId && delivery.pending.turnId === request.turnId) {
+          delivery.retry = true;
+        }
+      }
+    },
     /** Volatile domain notifications reach current generations only. New
      * connections read authoritative baselines rather than replaying notices. */
     publish(topic: string, args: readonly unknown[]): void {
@@ -220,13 +234,19 @@ export function createEventsService(host: RemoteEventHost) {
       keys(args, []);
       signal.throwIfAborted();
       const clientId = randomUUID();
-      const generation: Generation = { deliveries: new Map(), notices: [], active: true };
+      const generation: Generation = { deliveries: new Map(), seen: new Map(), notices: [], active: true };
       generations.set(clientId, generation);
-      const seen = new Map<string, string>();
+      const { seen } = generation;
       const summaries = new Map<string, string>();
       const summaryController = new AbortController();
       const summarySignal = AbortSignal.any([signal, summaryController.signal]);
       let summaryScan: Promise<void> | undefined;
+      function register(key: string, item: Pending) {
+        const eventId = randomUUID();
+        seen.set(key, eventId);
+        generation.deliveries.set(eventId, { pending: item });
+        return eventId;
+      }
       function enqueueSummary(event: string, args: readonly unknown[]) {
         if (generation.notices.length >= 256) throw new Error("Session summary notification queue overflow; reconnect for current state");
         generation.notices.push({ type: "emit", event, args });
@@ -239,21 +259,25 @@ export function createEventsService(host: RemoteEventHost) {
           const actual = await pending();
           const available = new Set(actual.map(item => `${item.kind}/${item.id}`));
           for (const [key, eventId] of seen) {
-            if (!available.has(key)) { yield { type: "cancel", eventId }; seen.delete(key); }
+            const delivery = generation.deliveries.get(eventId);
+            if (!available.has(key) || delivery?.retry) {
+              // A different client may resume the turn during the cancel
+              // frame. Recheck pending state on the next poll before retrying.
+              available.delete(key);
+              seen.delete(key);
+              if (delivery?.completed === undefined) generation.deliveries.delete(eventId);
+              yield { type: "cancel", eventId };
+            }
           }
           for (const item of actual) {
             const key = `${item.kind}/${item.id}`;
-            if (seen.has(key)) continue;
-            const eventId = randomUUID();
-            seen.set(key, eventId);
-            generation.deliveries.set(eventId, { pending: item });
+            if (!available.has(key) || seen.has(key)) continue;
             if (item.kind === "ask") {
               const request = item.question!;
-              yield { type: "waterfall", event: "user-questions/request", eventId, agentId: item.sessionId,
+              yield { type: "waterfall", event: "user-questions/request", eventId: register(key, item), agentId: item.sessionId,
                 request: { questions: [{ id: request.id, question: request.question,
                   ...(request.options === undefined ? {} : { options: request.options.map(label => ({ label })) }) }], wait: { callId: request.id } } };
             } else {
-              const request = host.harness.approvalStore.listPending(item.sessionId).find(value => value.id === item.id)!;
               const events = await host.harness.events.list(item.sessionId);
               const source = events.find(event => event.type === "approval.created" && event.payload.approvalId === item.id);
               // Match the pending chat node's presentation key. The native
@@ -263,7 +287,12 @@ export function createEventsService(host: RemoteEventHost) {
                 const owner = webToolMessages(await host.harness.store.listMessages(item.sessionId)).latest.get(callId);
                 if (owner?.turnId === source.turnId) callId = owner.id;
               }
-              yield { type: "waterfall", event: "approval/request", eventId, agentId: item.sessionId,
+              // Another tab can settle an approval while we yield an earlier
+              // frame or load the call history. Register only a still-live owner.
+              const request = host.harness.approvalStore.listPending(item.sessionId).find(value =>
+                value.id === item.id && value.sessionId === item.sessionId && value.turnId === item.turnId);
+              if (!request || request.expiresAt <= Date.now()) continue;
+              yield { type: "waterfall", event: "approval/request", eventId: register(key, item), agentId: item.sessionId,
                 request: { toolName: typeof source?.payload.tool === "string" ? source.payload.tool : request.action,
                   ...(typeof callId === "string" ? { callId } : {}),
                   reason: `${request.reason}\n${request.target}` } };

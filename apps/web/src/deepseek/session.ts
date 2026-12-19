@@ -239,22 +239,28 @@ export function createSessionService(host: SessionHost) {
       const prior = current.answers[request.id];
       if (prior !== undefined && prior.turnId !== request.turnId) fail("user-questions/conflict", "Question continuation has conflicting ownership");
       if (prior?.status === "settled" || turn?.status === "completed" || turn?.status === "failed" || turn?.status === "cancelled") return;
-      const events = await host.harness.events.list(owner.id);
-      if (prior !== undefined && events.some(event => event.sequence > prior.afterSequence && event.turnId === request.turnId && event.type === "model.started")) {
+      const journal = await host.harness.events.list(owner.id);
+      if (prior !== undefined && journal.some(event => event.sequence > prior.afterSequence && event.turnId === request.turnId && event.type === "model.started")) {
         // A restarted turn may have committed side effects. Its runtime recovery owner must reconcile it; never replay it as an answer retry.
         fail("user-questions/recovery-required", "Question continuation already started; use runtime recovery");
       }
-      await meta(owner.id, signal, data => { data.answers[request.id] = { turnId: request.turnId!, status: "claimed", afterSequence: events.at(-1)?.sequence ?? -1 }; });
+      await meta(owner.id, signal, data => { data.answers[request.id] = { turnId: request.turnId!, status: "claimed", afterSequence: journal.at(-1)?.sequence ?? -1 }; });
       const actor = await host.harness.sessions.load(owner.id);
       // runTurn reserves its actor slot synchronously. The promise is owned by the host, not the result HTTP request lifetime.
+      let finished = false;
       const running = actor.runTurn(request.turnId!).then(async () => {
+        finished = true;
         await meta(owner.id, signal, data => { data.answers[request.id]!.status = "settled"; });
       }).catch(async error => {
         console.error("Web question continuation failed", request.sessionId, request.id, error instanceof Error ? error.message : String(error));
         await host.harness.events.appendNew({ id: newEventId(), sessionId: owner.id, turnId: request.turnId, timestamp: Date.now(),
           type: "runtime.degraded", payload: { component: "web-question-continuation", reason: "continuation_failed", message: error instanceof Error ? error.message : String(error) } })
           .catch(journalError => { console.error("Web question error journal failed", journalError instanceof Error ? journalError.message : String(journalError)); });
-      }).finally(() => { continuations.delete(request.id); continuationActors.delete(request.id); });
+      }).finally(() => {
+        continuations.delete(request.id);
+        continuationActors.delete(request.id);
+        if (!finished) events.retryQuestion(request);
+      });
       continuations.set(request.id, running); continuationActors.set(request.id, actor);
     });
   }
