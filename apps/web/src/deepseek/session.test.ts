@@ -806,3 +806,169 @@ it("skips a question resumed by another client while an earlier approval frame w
   }
   await expectAnswerSettled(stack, turn!.id);
 });
+
+async function projectedRequestIds(stack: Awaited<ReturnType<typeof setup>>) {
+  const address = { kind: "session", sessionId: stack.id };
+  const stream = stack.service.stream("session/follow", { request: { address } }, stack.signal)[Symbol.asyncIterator]();
+  try {
+    const snapshot = (await stream.next()).value as { records: { event: { type: string; data: { source?: { rpcId?: string } } } }[] };
+    return snapshot.records.filter(row => row.event.type === "user/message").map(row => row.event.data.source?.rpcId);
+  } finally { await stream.return?.(); }
+}
+
+it.each(["cancel", "lost receipt"])("permits an exact retry after a pre-dispatch failure (%s)", async fault => {
+  const stack = await setup();
+  const controller = new AbortController();
+  const execute = stack.host.executeHostTool!;
+  stack.host.executeHostTool = async (...args) => {
+    const result = await execute(...args);
+    if (args[1].risk === "side_effect" && result.status === "success") {
+      stack.host.executeHostTool = execute;
+      if (fault === "cancel") controller.abort();
+      else throw new Error("fixture: metadata response lost");
+    }
+    return result;
+  };
+  const request = send(stack.id);
+  const failed = stack.service.call("session/prompt", { request }, controller.signal);
+  if (fault === "cancel") await expect(failed).rejects.toMatchObject({ name: "AbortError" });
+  else await expect(failed).rejects.toThrow("fixture: metadata response lost");
+  expect(await stack.harness.inbox.listAll(stack.id)).toHaveLength(0);
+  expect(await stack.call("session/prompt", request)).toEqual({ accepted: true });
+  await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "completed");
+  expect(await stack.harness.inbox.listAll(stack.id)).toHaveLength(1);
+});
+
+it.each(["jsonl", "sqlite"] as const)("never attributes a later identical prompt to a failed admission (%s)", async dataStore => {
+  const stack = await setup(undefined, dataStore);
+  const actor = await stack.harness.sessions.load(stack.id);
+  const enqueue = vi.spyOn(actor, "enqueueFollowup").mockRejectedValueOnce(new Error("fixture: admission failed"));
+  try {
+    await expect(stack.call("session/prompt", send(stack.id, "older"))).rejects.toThrow("fixture: admission failed");
+    // Numeric keys enumerate first. Receipt ownership cannot depend on object order.
+    await stack.call("session/prompt", send(stack.id, "2"));
+    await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "completed");
+    expect.soft(await projectedRequestIds(stack)).toEqual(["2"]);
+    const restarted = createSessionService(stack.host);
+    cleanup.push(() => restarted.close());
+    await expect(restarted.call("session/prompt", { request: send(stack.id, "older") }, stack.signal))
+      .rejects.toMatchObject({ code: "session/admission-uncertain" });
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(await stack.harness.inbox.listAll(stack.id)).toHaveLength(1);
+  } finally { enqueue.mockRestore(); }
+});
+
+it("recovers a lost acknowledgement alongside a later identical accepted prompt", async () => {
+  const stack = await setup(new ScriptedModelProvider([ScriptedModelProvider.text("one"), ScriptedModelProvider.text("two")]));
+  const actor = await stack.harness.sessions.load(stack.id), admit = actor.enqueueFollowup.bind(actor);
+  const spy = vi.spyOn(actor, "enqueueFollowup").mockImplementationOnce(async input => {
+    await admit(input);
+    throw new Error("fixture: acknowledgement lost");
+  });
+  try {
+    await expect(stack.call("session/prompt", send(stack.id, "old"))).rejects.toThrow("acknowledgement lost");
+    await stack.call("session/prompt", send(stack.id, "new"));
+    await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows.length === 2 && rows.every(row => row.status === "completed"));
+    expect.soft(await projectedRequestIds(stack)).toEqual(["old", "new"]);
+    await expect(stack.call("session/prompt", send(stack.id, "old"))).resolves.toEqual({ accepted: true });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(await projectedRequestIds(stack)).toEqual(["old", "new"]);
+    const receipts = (await stack.service.metadata.read(stack.id)).requests;
+    expect(Object.values(receipts).map(receipt => receipt.promptId)).toEqual((await stack.harness.inbox.listAll(stack.id)).map(row => row.id));
+  } finally { spy.mockRestore(); }
+});
+
+it("does not guess between two interrupted claims for the same durable prompt", async () => {
+  const stack = await setup();
+  const actor = await stack.harness.sessions.load(stack.id), admit = actor.enqueueFollowup.bind(actor);
+  const spy = vi.spyOn(actor, "enqueueFollowup").mockRejectedValueOnce(new Error("fixture: before"))
+    .mockImplementationOnce(async input => { await admit(input); throw new Error("fixture: after"); });
+  try {
+    for (const id of ["a", "b"]) await expect(stack.call("session/prompt", send(stack.id, id))).rejects.toThrow("fixture:");
+    await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "completed");
+    expect.soft(await projectedRequestIds(stack)).toEqual([undefined]);
+    for (const id of ["a", "b"]) {
+      await expect(stack.call("session/prompt", send(stack.id, id))).rejects.toMatchObject({ code: "session/admission-uncertain" });
+    }
+    expect(spy).toHaveBeenCalledTimes(2);
+  } finally { spy.mockRestore(); }
+});
+
+it("does not acknowledge a discarded steering record after its durable write rejected", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  const provider = new ScriptedModelProvider([(async function* () { await gate; yield* ScriptedModelProvider.text("initial"); })()]);
+  const stack = await setup(provider);
+  await stack.call("session/prompt", send(stack.id));
+  await eventually(async () => provider.calls, calls => calls.length === 1);
+  const inbox = stack.harness.inbox, admit = inbox.admit.bind(inbox);
+  const spy = vi.spyOn(inbox, "admit").mockImplementationOnce(async row => {
+    await admit(row);
+    throw new Error("fixture: steer write rejected");
+  });
+  try {
+    const request = { ...send(stack.id, "correction"), mode: "steer" };
+    await expect(stack.call("session/prompt", request)).rejects.toThrow("steer write rejected");
+    const steer = (await inbox.listAll(stack.id)).find(item => item.kind === "steer")!;
+    expect(steer.status).toBe("consumed");
+    expect((await stack.harness.store.listMessages(stack.id)).some(message => message.promptId === steer.id)).toBe(false);
+    await expect(stack.call("session/prompt", request)).rejects.toMatchObject({ code: "session/admission-uncertain" });
+    expect(spy).toHaveBeenCalledTimes(1);
+  } finally { spy.mockRestore(); release(); }
+  await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "completed");
+});
+
+it("releases the inbox snapshot after binding a request to its durable prompt", async () => {
+  const stack = await setup(new ScriptedModelProvider([ScriptedModelProvider.text("one"), ScriptedModelProvider.text("two")]));
+  for (const id of ["first", "second"]) await stack.call("session/prompt", send(stack.id, id));
+  await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows.length === 2 && rows.every(row => row.status === "completed"));
+  const receipts = Object.values((await stack.service.metadata.read(stack.id)).requests);
+  expect(receipts).toHaveLength(2);
+  expect(receipts.every(row => row.status === "accepted" && row.promptId && row.beforePromptIds.length === 0)).toBe(true);
+});
+
+it("recovers two interrupted submissions separated by a known inbox boundary", async () => {
+  const stack = await setup(new ScriptedModelProvider([ScriptedModelProvider.text("one"), ScriptedModelProvider.text("two")]));
+  const actor = await stack.harness.sessions.load(stack.id), admit = actor.enqueueFollowup.bind(actor);
+  const spy = vi.spyOn(actor, "enqueueFollowup").mockImplementation(async input => {
+    await admit(input);
+    throw new Error("fixture: lost acknowledgement");
+  });
+  try {
+    for (const id of ["older", "2"]) await expect(stack.call("session/prompt", send(stack.id, id))).rejects.toThrow("lost acknowledgement");
+    await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows.length === 2 && rows.every(row => row.status === "completed"));
+    expect.soft(await projectedRequestIds(stack)).toEqual(["older", "2"]);
+    for (const id of ["older", "2"]) await expect(stack.call("session/prompt", send(stack.id, id))).resolves.toEqual({ accepted: true });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(await projectedRequestIds(stack)).toEqual(["older", "2"]);
+  } finally { spy.mockRestore(); }
+});
+
+it("recovers a consumed steer whose canonical user message survived a lost acknowledgement", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  const provider = new ScriptedModelProvider([
+    (async function* () { await gate; yield* ScriptedModelProvider.text("initial"); })(),
+    ScriptedModelProvider.text("corrected"),
+  ]);
+  const stack = await setup(provider);
+  await stack.call("session/prompt", send(stack.id));
+  await eventually(async () => provider.calls, calls => calls.length === 1);
+  const actor = await stack.harness.sessions.load(stack.id), steer = actor.steer.bind(actor);
+  const spy = vi.spyOn(actor, "steer").mockImplementationOnce(async input => {
+    await steer(input);
+    throw new Error("fixture: steer ack lost");
+  });
+  try {
+    const request = { ...send(stack.id, "correction"), mode: "steer" };
+    await expect(stack.call("session/prompt", request)).rejects.toThrow("steer ack lost");
+    release();
+    await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "completed");
+    const row = (await stack.harness.inbox.listAll(stack.id)).find(item => item.kind === "steer")!;
+    expect(row.status).toBe("consumed");
+    expect((await stack.harness.store.listMessages(stack.id)).filter(message => message.promptId === row.id)).toHaveLength(1);
+    await expect(stack.call("session/prompt", request)).resolves.toEqual({ accepted: true });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(provider.calls).toHaveLength(2);
+  } finally { release(); spy.mockRestore(); }
+});

@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { newEventId, type AdmittedPrompt, type AskUserRequest, type Session, type SessionId, type ToolDefinition, type ToolResult } from "@ar/contracts";
+import { newEventId, type AskUserRequest, type Session, type SessionId, type ToolDefinition, type ToolResult } from "@ar/contracts";
 import type { Harness } from "@ar/harness";
 import type { RpcMethodRegistry } from "@ar/gateway";
 import { createEventsService, fail, keys, object, pause, string } from "./events.js";
-import { createSessionMetadataStore, type SessionMetadata, type SessionMetadataStore } from "./metadata.js";
+import { createSessionMetadataStore, type PromptReceipt, type SessionMetadata, type SessionMetadataStore } from "./metadata.js";
+import { acceptPrompt, admittedSince, promptOwners } from "./prompt-receipts.js";
 import { pageSessionHistory, projectSessionHistory, type PageProjection } from "./projections.js";
 import { codingStatusOf } from "./coding-status.js";
 import { createFeedbackService, type FeedbackAction } from "./feedback.js";
@@ -130,32 +131,24 @@ export function createSessionService(host: SessionHost) {
     const boundFollowupTurns = new Set(inbox.flatMap(item =>
       item.kind === "followup" && item.promotedTurnId !== undefined ? [item.promotedTurnId] : []));
     let admissionBarrier: number | undefined;
-    for (const [requestId, receipt] of Object.entries(details.requests)) {
-      let prompt: AdmittedPrompt | undefined;
-      if (receipt.promptId !== undefined) prompt = inbox.find(item => item.id === receipt.promptId);
-      else {
-        const candidates = inbox.filter(item => !receipt.beforePromptIds.includes(item.id) && item.text === receipt.text
-          && item.kind === (receipt.mode === "queue" ? "followup" : "steer") && item.admittedAt >= receipt.startedAt);
-        if (candidates.length === 1) prompt = candidates[0];
-      }
-      if (prompt === undefined) continue;
+    for (const [requestId, prompt] of promptOwners(id, details.requests, inbox, messages)) {
       requestIds[prompt.id] = requestId;
       if (prompt.kind === "followup") {
         if (prompt.promotedTurnId !== undefined) {
           // Runtime.startTurn predates inbox correlation and does not stamp
           // promptId. Its durable promotion binding, rather than equal text,
           // identifies the one original user message of this queued turn.
-          const message = messages.find(value => value.role === "user" && value.turnId === prompt!.promotedTurnId
-            && value.askId === undefined && value.promptId === undefined && value.content === prompt!.text);
+          const message = messages.find(value => value.role === "user" && value.turnId === prompt.promotedTurnId
+            && value.askId === undefined && value.promptId === undefined && value.content === prompt.text);
           if (message !== undefined) requestIds[message.id] = requestId;
         } else {
           // The actor appends turn.started before bindPromotion. Hold that
           // unbound suffix so a follow subscriber never sees a user message
           // whose rpcId changes after its durable owner binding lands.
           const started = events.find(event => event.type === "turn.started" && event.turnId !== undefined
-            && !boundFollowupTurns.has(event.turnId) && event.payload.text === prompt!.text
-            && event.timestamp >= prompt!.admittedAt && messages.some(message => message.role === "user"
-              && message.turnId === event.turnId && message.askId === undefined && message.content === prompt!.text));
+            && !boundFollowupTurns.has(event.turnId) && event.payload.text === prompt.text
+            && event.timestamp >= prompt.admittedAt && messages.some(message => message.role === "user"
+              && message.turnId === event.turnId && message.askId === undefined && message.content === prompt.text));
           if (started !== undefined) admissionBarrier = Math.min(admissionBarrier ?? Infinity, started.sequence);
         }
       }
@@ -282,7 +275,8 @@ export function createSessionService(host: SessionHost) {
     const id = string(request.sessionId, "sessionId") as SessionId;
     const requestId = string(request.requestId, "requestId");
     if (requestId.length > 200) fail("gateway/bad-request", "Prompt requestId is too long");
-    if (request.mode !== "queue" && request.mode !== "steer") fail("gateway/bad-request", "Invalid prompt mode");
+    const mode = request.mode;
+    if (mode !== "queue" && mode !== "steer") fail("gateway/bad-request", "Invalid prompt mode");
     if (request.clientTimeZone !== undefined) {
       try { new Intl.DateTimeFormat("en", { timeZone: string(request.clientTimeZone, "clientTimeZone") }); }
       catch { fail("session/invalid-time-zone", "Invalid client time zone"); }
@@ -294,24 +288,18 @@ export function createSessionService(host: SessionHost) {
       if (value.type === "file") { keys(value, ["type", "receiptId"]); return { type: "file" as const, receiptId: string(value.receiptId, "receiptId") }; }
       fail("session/attachment-invalid", "This model route accepts text and controlled UTF-8 file receipts; native image intake is unavailable");
     });
-    const fingerprint = createHash("sha256").update(JSON.stringify({ content: parts, mode: request.mode, clientTimeZone: request.clientTimeZone })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ content: parts, mode, clientTimeZone: request.clientTimeZone })).digest("hex");
     return serial(id, async () => {
       await session(id); signal.throwIfAborted();
-      let current = await meta(id, signal);
-      let receipt = Object.hasOwn(current.requests, requestId) ? current.requests[requestId] : undefined;
-      if (receipt !== undefined && receipt.fingerprint !== fingerprint) fail("session/request-conflict", "Prompt requestId already names different content");
-      if (receipt?.status === "accepted") {
-        const ownerReceipt = receipt.promptId === undefined ? undefined : (await host.harness.inbox.listAll(id)).find(item => item.id === receipt!.promptId);
-        if (ownerReceipt === undefined || ownerReceipt.sessionId !== id || ownerReceipt.text !== receipt.text
-          || ownerReceipt.kind !== (receipt.mode === "queue" ? "followup" : "steer")) fail("session/admission-uncertain", "Accepted presentation receipt has no matching durable inbox owner");
-        return { accepted: true };
-      }
+      const current = await meta(id, signal);
+      const receipt = Object.hasOwn(current.requests, requestId) ? current.requests[requestId] : undefined;
       if (receipt !== undefined) {
-        // An interrupted admission can only be recovered from exactly one matching durable owner record.
-        const candidates = (await host.harness.inbox.listAll(id)).filter(item => !receipt!.beforePromptIds.includes(item.id)
-          && item.text === receipt!.text && item.kind === (receipt!.mode === "queue" ? "followup" : "steer") && item.admittedAt >= receipt!.startedAt);
-        if (candidates.length !== 1) fail("session/admission-uncertain", "Prior prompt admission has no unique durable receipt; refusing duplicate execution");
-        await meta(id, signal, data => { data.requests[requestId]!.status = "accepted"; data.requests[requestId]!.promptId = candidates[0]!.id; });
+        if (receipt.fingerprint !== fingerprint) fail("session/request-conflict", "Prompt requestId already names different content");
+        const inbox = await host.harness.inbox.listAll(id);
+        const messages = receipt.status === "admitting" && receipt.mode === "steer" ? await host.harness.store.listMessages(id) : [];
+        const owner = promptOwners(id, current.requests, inbox, messages).get(requestId);
+        if (!owner) fail("session/admission-uncertain", "Prior prompt admission has no unique durable receipt; refusing duplicate execution");
+        if (receipt.status === "admitting") await meta(id, signal, data => acceptPrompt(data.requests[requestId]!, owner));
         return { accepted: true };
       }
       await host.beforePrompt?.(id, requestId);
@@ -329,20 +317,34 @@ export function createSessionService(host: SessionHost) {
       if (text.trim().length === 0 || text.length > 64_000) fail("session/attachment-invalid", "Prompt text and extracted file context must contain at most 64000 characters");
       const actor = await host.harness.sessions.load(id);
       const beforePromptIds = (await host.harness.inbox.listAll(id)).map(item => item.id);
-      current = await meta(id, signal, data => {
-        if (displayText !== text) (data.displayTexts ??= {})[createHash("sha256").update(text).digest("hex")] = displayText;
-        Object.defineProperty(data.requests, requestId, { enumerable: true, writable: true, configurable: true,
-          value: { fingerprint, text, mode: request.mode as "queue" | "steer", startedAt: Date.now(), beforePromptIds, status: "admitting" } });
-      });
-      receipt = current.requests[requestId]!;
-      // Cancellation before durable admission is honored. Once admitted, browser disconnect does not cancel another tab's work.
+      const displayKey = displayText !== text ? createHash("sha256").update(text).digest("hex") : undefined;
+      const reservation: PromptReceipt = { fingerprint, text, mode, startedAt: Date.now(), beforePromptIds, status: "admitting" };
       signal.throwIfAborted();
-      if (request.mode === "queue") await actor.enqueueFollowup({ sessionId: id, text });
+      let prepared = false;
+      try {
+        await meta(id, signal, data => {
+          if (displayKey !== undefined) (data.displayTexts ??= {})[displayKey] = displayText;
+          Object.defineProperty(data.requests, requestId, { enumerable: true, writable: true, configurable: true,
+            value: reservation });
+          prepared = true;
+        });
+        signal.throwIfAborted();
+      } catch (error) {
+        // This scope ends before the first actor call. After dispatch a failed
+        // acknowledgement can still mean a durable admission and must survive.
+        if (prepared) await meta(id, new AbortController().signal, data => {
+          const pending = data.requests[requestId];
+          if (pending?.status !== "admitting" || pending.fingerprint !== fingerprint || pending.startedAt !== reservation.startedAt) return;
+          delete data.requests[requestId];
+          if (displayKey !== undefined && current.displayTexts?.[displayKey] === undefined) delete data.displayTexts?.[displayKey];
+        });
+        throw error;
+      }
+      if (mode === "queue") await actor.enqueueFollowup({ sessionId: id, text });
       else await actor.steer({ sessionId: id, text });
-      const candidates = (await host.harness.inbox.listAll(id)).filter(item => !beforePromptIds.includes(item.id)
-        && item.text === text && item.kind === (request.mode === "queue" ? "followup" : "steer") && item.admittedAt >= receipt!.startedAt);
+      const candidates = admittedSince(id, reservation, await host.harness.inbox.listAll(id));
       if (candidates.length !== 1) fail("session/admission-uncertain", "Prompt was admitted but its durable receipt is ambiguous");
-      await meta(id, new AbortController().signal, data => { data.requests[requestId]!.status = "accepted"; data.requests[requestId]!.promptId = candidates[0]!.id; });
+      await meta(id, new AbortController().signal, data => acceptPrompt(data.requests[requestId]!, candidates[0]!));
       return { accepted: true };
     });
   }
