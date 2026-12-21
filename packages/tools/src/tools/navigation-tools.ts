@@ -20,6 +20,7 @@ export interface GrepFilesToolInput {
   pattern: string;
   path?: string;
   fileGlob?: string | null;
+  excludeGlobs?: string[];
   fileContains?: string;
   caseSensitive?: boolean;
   /** Fixed-string search, useful for source text containing regex syntax. */
@@ -37,19 +38,20 @@ type GrepSearchOutput = GrepHit[] | GrepCountOutput | { summary: GrepScanSummary
 export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput> = {
   name: "grep_search",
   description:
-    "Search a workspace path by regex or literal=true. Skips .git/node_modules/dist/build. Hits: {file,line,column,text}. Clipped lines add truncated=true, textStartColumn and exclusive matchEndColumn (1-based UTF-16). Content with includeSummary=true, maxResultsPerFile, contextLines or fileContains returns {summary,hits}. Check filesLimitedByPerFileCap. Count ranks matching lines per file, scanning past maxResults. summary.matchingFiles and matchingLines are lower bounds unless scanComplete; complete also requires all rows. Changed files omitted: summary.changedFiles. Arrays are positive evidence only. Check SCAN_INCOMPLETE; use targeted reads or approved exec over 512 KiB.",
+    "Search workspace text. Skips .git/node_modules/dist/build. Hits: {file,line,column,text}. Clipped: truncated, textStartColumn, exclusive matchEndColumn (1-based UTF-16). Content returns {summary,hits} with includeSummary=true, contextLines, maxResultsPerFile, fileContains or excludeGlobs. Otherwise arrays prove hits only. Check SCAN_INCOMPLETE, changedFiles and filesLimitedByPerFileCap. Over 512 KiB use targeted reads or approved exec.",
   inputSchema: z.object({
     pattern: z.string().min(1).max(8192),
     path: z.string().optional(),
-    fileGlob: z.string().nullish().describe("Basename (*.ts at any depth) or path (src/**/*.ts relative to selected directory or selected file’s parent). Supports *, ** and ?."),
-    fileContains: z.string().min(1).max(256).optional().describe("Require this literal anywhere in the same file. Uses caseSensitive. Only pattern produces hits/counts."),
+    fileGlob: z.string().nullish().describe("Basename or path relative to selected directory or file's parent. Supports *, ** and ?."),
+    excludeGlobs: z.array(z.string().min(1).max(256)).min(1).max(8).optional().describe("Skip any matching file before reads, e.g. *.test.ts or **/generated/**. Same rules as fileGlob. Coverage excludes these paths. See excludedFiles and excludedDirectories."),
+    fileContains: z.string().min(1).max(256).optional().describe("Require literal anywhere in file using caseSensitive. Only pattern counts."),
     caseSensitive: z.boolean().optional(),
-    outputMode: z.enum(["content", "files", "count"]).optional().describe("Default content. files: {summary,files}; count: {summary,counts} with {file,matchingLines}. Both cap at maxResults files and 32 KiB; no contextLines or maxResultsPerFile."),
-    literal: z.boolean().optional().describe("Match a fixed string including regex metacharacters."),
+    outputMode: z.enum(["content", "files", "count"]).optional().describe("Default content. files: {summary,files}. count: {summary,counts} ranks {file,matchingLines} past maxResults. Both cap at maxResults files/32 KiB, no contextLines or maxResultsPerFile. Totals are lower bounds unless scanComplete. Check complete for omitted rows."),
+    literal: z.boolean().optional().describe("Fixed string instead of regex."),
     maxResults: z.number().int().positive().max(5000).optional(),
-    maxResultsPerFile: z.number().int().positive().max(5000).optional().describe("Limit matching lines per file. Set 1 to sample across files."),
-    includeSummary: z.boolean().optional().describe("Set true to check scan coverage before claiming no matches."),
-    contextLines: z.number().int().min(1).max(10).optional().describe("Deduplicated lines each side (32 KiB total). With maxResultsPerFile, share across files nearest-first. Check summary.contextTruncated."),
+    maxResultsPerFile: z.number().int().positive().max(5000).optional().describe("Matching lines per file. Set 1 to sample across files."),
+    includeSummary: z.boolean().optional().describe("Check coverage before claiming absence."),
+    contextLines: z.number().int().min(1).max(10).optional().describe("Deduplicated lines each side (32 KiB total). Check summary.contextTruncated."),
   }).refine(input => (input.outputMode ?? "content") === "content" || (input.contextLines === undefined && input.maxResultsPerFile === undefined),
     { message: "contextLines and maxResultsPerFile require outputMode=content." }),
   risk: "readonly",
@@ -68,8 +70,10 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
     try {
       const summary = createGrepScanSummary();
       const window = input.contextLines === undefined ? undefined : new GrepContext(input.contextLines, input.maxResultsPerFile !== undefined);
-      const filterNote = input.fileContains === undefined ? "" : " (fileContains filter)";
-      const detailed = input.includeSummary || window !== undefined || input.maxResultsPerFile !== undefined || input.fileContains !== undefined;
+      const filterNote = (input.fileContains === undefined ? "" : " (fileContains filter)") +
+        (input.excludeGlobs === undefined ? "" : " (excludeGlobs filter)");
+      const detailed = input.includeSummary || window !== undefined || input.maxResultsPerFile !== undefined ||
+        input.fileContains !== undefined || input.excludeGlobs !== undefined;
       const search = {
         pattern: input.pattern,
         root: context.cwd,
@@ -77,6 +81,7 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
         caseSensitive: input.caseSensitive ?? false,
         literal: input.literal ?? false,
         fileGlob: input.fileGlob ?? null,
+        excludeGlobs: input.excludeGlobs,
         fileContains: input.fileContains,
         maxHits: input.maxResults ?? 200,
         ...(input.maxResultsPerFile !== undefined ? { maxHitsPerFile: input.maxResultsPerFile } : {}),

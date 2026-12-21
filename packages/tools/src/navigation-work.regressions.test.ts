@@ -842,3 +842,93 @@ describe("grep_search same-file literal condition", () => {
     expect(reads).not.toHaveBeenCalled();
   });
 });
+
+describe("grep_search path exclusions", () => {
+  it.each([true, false])("skips excluded files and whole subtrees before reading or sampling, literal=%s", async literal => {
+    await write("pkg/src/generated/large.ts", "x".repeat(512 * 1024 + 1));
+    await write("pkg/src/nested/generated/decoy.ts", "needle\n".repeat(20));
+    await write("pkg/src/test.test.ts", "needle\n".repeat(20));
+    await write("pkg/src/test.test.md");
+    await write("pkg/src/generated-old/index.ts", "needle\nnext line\n");
+    await write("pkg/src/other.ts", "missing marker");
+    await write("pkg/src-old/entry.ts");
+    const dirs = vi.spyOn(fs, "readdir");
+    const files = vi.spyOn(sourceReader, "readIndexedSource");
+    const args = { path: "pkg", fileGlob: "src/**/*.ts", pattern: literal ? "needle" : "^need.e",
+      fileContains: "needle", literal, excludeGlobs: ["**\\generated\\**", "*.test.*", "*.test.ts"] };
+    const result = await run("grep_search", { ...args, maxResultsPerFile: 1, contextLines: 1 });
+    expect(result.status).toBe("success");
+    expect(result.output).toMatchObject({
+      summary: { complete: true, scannedFiles: 2, excludedFiles: 1, excludedDirectories: 2, filesMissingLiteral: 1 },
+      hits: [{ file: "pkg/src/generated-old/index.ts", line: 1 }],
+      context: [{ file: "pkg/src/generated-old/index.ts", line: 2, text: "next line" }],
+    });
+    expect(files).toHaveBeenCalledTimes(2);
+    expect(dirs.mock.calls.map(([dir]) => relative(root, String(dir)).split("\\").join("/")).sort())
+      .toEqual(["pkg", "pkg/src", "pkg/src/generated-old", "pkg/src/nested"]);
+  });
+
+  it.each([true, false])("ranks only eligible files and preserves scan limits, literal=%s", async literal => {
+    await write("pkg/mock.test.ts", "needle\n".repeat(50));
+    await write("pkg/a.ts", "needle\nneedle\n");
+    await write("pkg/b.ts");
+    const args = { path: "pkg", pattern: "needle", literal, excludeGlobs: ["*.test.ts"] };
+    const ranked = await run("grep_search", { ...args, outputMode: "count", maxResults: 1 });
+    expect(ranked.output).toMatchObject({
+      summary: { complete: false, scanComplete: true, excludedFiles: 1, matchingFiles: 2, matchingLines: 3 },
+      counts: [{ file: "pkg/a.ts", matchingLines: 2 }],
+    });
+    const paths = await run("grep_search", { ...args, outputMode: "files", maxResults: 2 });
+    expect(paths.output).toMatchObject({ summary: { complete: true, excludedFiles: 1 }, files: expect.arrayContaining(["pkg/a.ts", "pkg/b.ts"]) });
+    const limited = await run("grep_search", { ...args, maxResults: 1 });
+    expect(limited.output).toMatchObject({ summary: { complete: false, limitReached: true } });
+  });
+
+  it("anchors path exclusions to the selection and distinguishes files from directories", async () => {
+    for (const file of ["pkg/one.ts", "pkg/lib/one.ts", "pkg/lib/other.ts", "pkg/lib/deep/one.ts"]) await write(file);
+    const args = { path: "pkg", pattern: "needle", literal: true };
+    const result = await run("grep_search", { ...args, excludeGlobs: ["./one.ts", "lib/??e.ts", "lib/deep/**", "lib"] });
+    expect(result.output).toMatchObject({
+      summary: { complete: true, excludedFiles: 2, excludedDirectories: 1, scannedFiles: 1 },
+      hits: [{ file: "pkg/lib/other.ts" }],
+    });
+    const direct = { ...args, path: "pkg/lib/one.ts" };
+    const files = vi.spyOn(sourceReader, "readIndexedSource");
+    const excluded = await run("grep_search", { ...direct, excludeGlobs: ["./one.ts"] });
+    expect(excluded.output).toMatchObject({ hits: [], summary: { complete: true, excludedFiles: 1, scannedFiles: 0 } });
+    expect(files).not.toHaveBeenCalled();
+    const kept = await run("grep_search", { ...direct, excludeGlobs: ["lib/one.ts"] });
+    expect(kept.output).toMatchObject({ hits: [{ file: "pkg/lib/one.ts" }], summary: { excludedFiles: 0 } });
+    const legacy = await run("grep_search", direct);
+    expect(Array.isArray(legacy.output)).toBe(true);
+    expect(legacy.metadata).not.toHaveProperty("excludedFiles");
+    expect(legacy.metadata).not.toHaveProperty("excludedDirectories");
+  });
+
+  it("keeps incomplete reads visible and checks scope, permission and cancellation before exclusion", async () => {
+    await write("src/large.ts", "x".repeat(512 * 1024 + 1));
+    const args = { path: "src", pattern: "needle", excludeGlobs: ["*.test.ts"] };
+    const large = await run("grep_search", args);
+    expect(large.output).toMatchObject({ hits: [], summary: { complete: false, skippedOversizedFiles: 1 } });
+    const files = vi.spyOn(sourceReader, "readIndexedSource");
+    for (const excludeGlobs of ["*.ts", [], [""], [1], ["a".repeat(257)], Array(9).fill("*.ts")]) {
+      expect((await run("grep_search", { ...args, excludeGlobs })).status).toBe("failed");
+    }
+    const all = { ...args, excludeGlobs: ["**/*"] };
+    expect((await run("grep_search", all, { ...context(), permissions: { rules: [], defaultEffect: "deny" } })).status).toBe("denied");
+    expect((await run("grep_search", { ...all, path: outside })).status).toBe("denied");
+    expect((await run("grep_search", all, { ...context(), signal: AbortSignal.abort() })).status).toBe("cancelled");
+    expect(files).not.toHaveBeenCalled();
+  });
+});
+
+it("keeps exclusions complementary to fileGlob when pruning nested directories", async () => {
+  const paths = ["a.ts", "test/a.ts", "lib/test.ts", "lib/test/a.ts", "lib/test/nested/b.ts", "lib/test-old/c.ts"];
+  for (const file of paths) await write("pkg/" + file);
+  const args = { root, relPath: "pkg", literal: true, pattern: "needle", outputMode: "files" as const };
+  for (const fileGlob of ["test/**", "./test/**", "**/test/**", "lib/t?st/**", "**/test/*.ts", "test", "**/*.ts", "*.ts"]) {
+    const included = await grepFiles({ ...args, fileGlob });
+    const remaining = await grepFiles({ ...args, excludeGlobs: [fileGlob] });
+    expect(remaining.sort(), fileGlob).toEqual(paths.map(p => "pkg/" + p).filter(p => !included.includes(p)).sort());
+  }
+});

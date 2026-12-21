@@ -115,6 +115,9 @@ export interface GrepScanSummary {
   truncatedLines: number;
   /** Scanned text files excluded before matching the main pattern. */
   filesMissingLiteral?: number;
+  /** Encountered files after fileGlob, and pruned subtree roots, counted separately. */
+  excludedFiles?: number;
+  excludedDirectories?: number;
   /** Files with a proven extra matching line beyond their individual budget. */
   filesLimitedByPerFileCap?: number;
   limitReached: boolean;
@@ -171,6 +174,8 @@ export interface GrepFilesInput {
   fileGlob?: string | null;
   /** Require this fixed string anywhere in the same text snapshot. */
   fileContains?: string;
+  /** Same anchoring as fileGlob. Any match removes the file before reading. */
+  excludeGlobs?: readonly string[];
   maxHits?: number;
   maxHitsPerFile?: number;
   signal?: AbortSignal;
@@ -225,6 +230,22 @@ export async function walkFiles(
   await visit(rel === "" ? "." : rel);
 }
 
+/** A slash anchors a glob to the selected directory (or the selected file's
+ * parent). Keep POSIX backslashes in native file names intact. */
+function searchGlob(raw: string) {
+  const pattern = normalizePath(raw);
+  const usePath = pattern.includes("/");
+  const prefix = pattern.startsWith("./") ? "./" : "";
+  return {
+    pattern,
+    prefix,
+    matches: (path: string, name: string) => matchNormalizedSearchGlob(pattern, usePath ? prefix + path : name),
+    // A terminal globstar can consume every remaining descendant. A matching
+    // directory name alone (e.g. "test") must never hide its children.
+    excludesTree: (dir: string) => pattern.endsWith("/**") && matchNormalizedSearchGlob(pattern, prefix + dir),
+  };
+}
+
 export function grepFiles(input: GrepFilesInput & { outputMode: "count" }): Promise<GrepCountOutput>;
 export function grepFiles(input: GrepFilesInput & { outputMode: "files" }): Promise<string[]>;
 export function grepFiles(input: GrepFilesInput & { outputMode?: "content" }): Promise<GrepHit[]>;
@@ -250,6 +271,11 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
     const required = input.fileContains === undefined ? undefined
       : new RegExp(escapeRegExp(input.fileContains), input.caseSensitive ? "" : "i");
     if (required) summary.filesMissingLiteral = 0;
+    const exclusions = input.excludeGlobs?.map(searchGlob);
+    if (exclusions) {
+      summary.excludedFiles = 0;
+      summary.excludedDirectories = 0;
+    }
     const scope = await resolveSearchScope(root, relPath ?? ".");
     signal?.throwIfAborted();
     if (!scope) {
@@ -258,25 +284,31 @@ export function grepFiles(input: GrepFilesInput & { outputMode?: "content" | "fi
       return counts?.finish(summary, MAX_GREP_PATH_BYTES) ?? result;
     }
     const read = createSearchReader(scope.root, signal, summary);
-    const fileGlob = normalizePath(input.fileGlob ?? "");
-    const matchesPath = fileGlob.includes("/");
+    const include = searchGlob(input.fileGlob ?? "");
     const scopeOffset = scope.relPath === "." ? 0 : scope.relPath.length + 1;
-    const dotPrefix = fileGlob.startsWith("./") ? "./" : "";
     // Only complete literal directory segments can rule out a subtree.
-    const literalStart = fileGlob.slice(dotPrefix.length).split(/[*?]/u, 1)[0]!;
+    const literalStart = include.pattern.slice(include.prefix.length).split(/[*?]/u, 1)[0]!;
     const directoryPrefix = literalStart.slice(0, literalStart.lastIndexOf("/") + 1);
-    const includeDirectory = directoryPrefix ? (relDir: string) => {
+    const includeDirectory = directoryPrefix || exclusions ? (relDir: string) => {
       const dir = relDir.slice(scopeOffset) + "/";
-      return directoryPrefix.startsWith(dir) || dir.startsWith(directoryPrefix);
+      if (directoryPrefix && !directoryPrefix.startsWith(dir) && !dir.startsWith(directoryPrefix)) return false;
+      if (!exclusions?.some(glob => glob.excludesTree(dir))) return true;
+      summary.excludedDirectories = (summary.excludedDirectories ?? 0) + 1;
+      return false;
     } : undefined;
     let scanner: RegexScanner | undefined;
     let counter: RegexCountScanner | undefined;
     const searchFile = async (abs: string, relFile: string): Promise<boolean | void> => {
       signal?.throwIfAborted();
       if (!filesOnly && !counts && hits.length >= maxHits) return false;
-      if (fileGlob) {
-        const candidate = matchesPath && scope.type === "directory" ? relFile.slice(scopeOffset) : basename(abs);
-        if (!matchNormalizedSearchGlob(fileGlob, dotPrefix + candidate)) return;
+      if (include.pattern || exclusions) {
+        const name = basename(abs);
+        const path = scope.type === "directory" ? relFile.slice(scopeOffset) : name;
+        if (include.pattern && !include.matches(path, name)) return;
+        if (exclusions?.some(glob => glob.matches(path, name))) {
+          summary.excludedFiles = (summary.excludedFiles ?? 0) + 1;
+          return;
+        }
       }
       const text = await read(abs);
       if (text === undefined) return;
@@ -410,7 +442,7 @@ export interface SymbolHit {
   truncated?: boolean;
 }
 
-export interface SymbolSearchInput extends Omit<GrepFilesInput, "pattern" | "maxHits" | "maxHitsPerFile" | "fileContains" | "context"> {
+export interface SymbolSearchInput extends Omit<GrepFilesInput, "pattern" | "maxHits" | "maxHitsPerFile" | "fileContains" | "excludeGlobs" | "context"> {
   symbol: string;
   maxHits?: number;
   /** Internal filters for supplementing an already indexed file set. */
