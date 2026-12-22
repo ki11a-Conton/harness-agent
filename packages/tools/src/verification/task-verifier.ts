@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { statSync } from "node:fs";
+import { relative, resolve, sep } from "node:path";
 import type {
   AgentErrorInfo,
   SessionId,
@@ -37,7 +37,7 @@ export interface TaskVerifierDeps {
  * TaskVerifier (VS-001): executes the verification specs of a TaskSpec.
  *
  * - command    → authorized execution; pass = successful exit code 0
- * - artifact   → pass = file exists (and, for mustChange, appeared in changedPaths)
+ * - artifact   → pass = regular file exists after commands (and, for mustChange, appeared in changedPaths)
  * - requirement→ cannot be verified automatically; fails closed until a model
  *                reviewer is wired (documented limitation, no fake passes).
  *
@@ -59,12 +59,18 @@ export class TaskVerifier implements Verifier {
 
   /** cwd-relative POSIX-style path for glob matching. */
   private rel = (p: string, cwd: string): string =>
-    relative(cwd, isAbsolute(p) ? p : resolve(cwd, p)).split(sep).join("/");
+    relative(cwd, resolve(cwd, p)).split(sep).join("/");
 
   async verify(task: TaskSpec, context: VerificationContext): Promise<VerificationResult> {
     const startedAt = Date.now();
-    const specs = task.verification ?? [];
-    const checks = await Promise.all(specs.map((spec) => this.runCheck(spec, context)));
+    const specs = [...(task.verification ?? [])];
+    // Submit commands together so the host can batch authorization and tool
+    // messages. File checks must observe their final effects, even when the
+    // artifact appears first in the spec. Keep results in declaration order.
+    const commands = await Promise.all(specs.map(spec =>
+      spec.kind === "command" ? this.runCheck(spec, context) : undefined));
+    const checks = await Promise.all(specs.map((spec, index) =>
+      commands[index] ?? this.runCheck(spec, context)));
     const passed = checks.length > 0 && checks.every((c) => c.passed);
 
     return {
@@ -130,19 +136,19 @@ export class TaskVerifier implements Verifier {
     context: VerificationContext,
   ): VerificationResult["checks"][number] {
     const description = spec.description ?? "diff: expected change set";
-    const rel = (p: string): string => (isAbsolute(p) ? p : resolve(context.cwd, p));
-    const touched = new Set(context.changedPaths.map((p) => normalize(rel(p))));
-    const missing = (spec.expectedPaths ?? []).filter((p) => !touched.has(normalize(rel(p))));
-    const unexpected = (spec.mustNotChange ?? []).filter((p) => touched.has(normalize(rel(p))));
+    const key = (path: string) => changeKey(context.cwd, path);
+    const touched = new Set(context.changedPaths.map(key));
+    const missing = (spec.expectedPaths ?? []).filter(p => !touched.has(key(p)));
+    const unexpected = (spec.mustNotChange ?? []).filter(p => touched.has(key(p)));
     const reasons: string[] = [];
     if (missing.length > 0) reasons.push(`expected changes not made: ${missing.join(", ")}`);
     if (unexpected.length > 0) reasons.push(`unexpected/destructive changes: ${unexpected.join(", ")}`);
     // P1-16: content-aware diff checks.
-    if (spec.maxFiles !== undefined && context.changedPaths.length > spec.maxFiles) {
-      reasons.push(`too many files changed (${context.changedPaths.length} > ${spec.maxFiles}) — possible accidental rewrite`);
+    if (spec.maxFiles !== undefined && touched.size > spec.maxFiles) {
+      reasons.push(`too many files changed (${touched.size} > ${spec.maxFiles}) — possible accidental rewrite`);
     }
     const forbiddenHits = (spec.forbidPatterns ?? []).flatMap((pattern) =>
-      context.changedPaths.filter((p) => matchGlob(pattern, this.rel(p, context.cwd))),
+      context.changedPaths.filter(p => matchGlob(foldCase(pattern), foldCase(this.rel(p, context.cwd)))),
     );
     if (forbiddenHits.length > 0) {
       reasons.push(`forbidden paths changed (generated junk / format explosion): ${[...new Set(forbiddenHits)].join(", ")}`);
@@ -152,14 +158,12 @@ export class TaskVerifier implements Verifier {
       reasons.push("cannot verify deletions without a baseline file inventory");
     }
     if (Array.isArray(guarded)) {
-      const deleted = guarded.filter((p) => {
-        try {
-          realpathSync(rel(p));
-          return false;
-        } catch {
-          return !existsSync(rel(p));
-        }
-      });
+      const deleted: string[] = [];
+      for (const path of guarded) {
+        const state = fileState(resolve(context.cwd, path));
+        if (state === "unavailable") reasons.push(`cannot verify baseline file: ${path}`);
+        else if (state !== "file") deleted.push(path);
+      }
       if (deleted.length > 0) reasons.push(`unexpected file deletion: ${deleted.join(", ")}`);
     }
     const ok = reasons.length === 0;
@@ -233,20 +237,20 @@ export class TaskVerifier implements Verifier {
               maxOutputBytes: 1_048_576,
               signal: context.signal,
             });
+      const passed = outcome.status === "success" && outcome.exitCode === 0 && !context.signal?.aborted;
       return {
         id: `command:${this.commandRef(spec)}`,
         kind: "command",
         description,
-        passed: outcome.status === "success",
+        passed,
         evidence: {
           type: "test",
           description: `exit code ${outcome.exitCode} in ${outcome.durationMs}ms`,
           source: spec.command,
           timestamp: Date.now(),
         },
-        ...(outcome.status === "success"
-          ? {}
-          : { error: this.err("VERIFICATION_FAILED", `${spec.command}: ${outcome.error ?? `exit ${outcome.exitCode}`}`) }),
+        ...(!passed ? { error: this.err("VERIFICATION_FAILED", context.signal?.aborted
+          ? "verification cancelled" : `${spec.command}: ${outcome.error ?? `exit ${outcome.exitCode}`}`) } : {}),
       };
     } catch (err) {
       return {
@@ -264,32 +268,27 @@ export class TaskVerifier implements Verifier {
     context: VerificationContext,
   ): VerificationResult["checks"][number] {
     const description = spec.description ?? `artifact: ${spec.path}`;
-    const abs = isAbsolute(spec.path) ? spec.path : resolve(context.cwd, spec.path);
-    let exists = false;
-    try {
-      realpathSync(abs);
-      exists = true;
-    } catch {
-      exists = existsSync(abs);
-    }
-    const touched = changedPathsContain(context.changedPaths, abs, context.cwd);
-    const ok = exists && (spec.mustChange !== true || touched);
-    let error: AgentErrorInfo | undefined;
-    if (!ok) {
-      error = this.err("VERIFICATION_FAILED", `artifact ${spec.path} ${!exists ? "does not exist" : "was not changed"}`);
-    }
+    const abs = resolve(context.cwd, spec.path);
+    const state = fileState(abs);
+    const key = foldCase(abs);
+    const unchanged = spec.mustChange === true && !context.changedPaths.some(p => changeKey(context.cwd, p) === key);
+    let reason: string | undefined;
+    if (state === "missing") reason = "does not exist";
+    else if (state !== "file") reason = `is ${state}`;
+    else if (unchanged) reason = "was not changed";
+    const label = state === "file" ? (unchanged ? "unchanged" : "found") : state;
     return {
       id: `artifact:${spec.path}`,
       kind: "artifact",
       description,
-      passed: ok,
+      passed: reason === undefined,
       evidence: {
         type: "file",
-        description: exists ? (ok ? `found ${abs}` : `unchanged ${abs}`) : `missing ${abs}`,
+        description: `${label} ${abs}`,
         source: abs,
         timestamp: Date.now(),
       },
-      ...(error !== undefined ? { error } : {}),
+      ...(reason !== undefined ? { error: this.err("VERIFICATION_FAILED", `artifact ${spec.path} ${reason}`) } : {}),
     };
   }
 
@@ -310,14 +309,20 @@ export class TaskVerifier implements Verifier {
   }
 }
 
-function changedPathsContain(changedPaths: string[], abs: string, cwd: string): boolean {
-  const normAbs = normalize(abs);
-  return changedPaths.some((p) => {
-    const candidate = normalize(isAbsolute(p) ? p : resolve(cwd, p));
-    return candidate === normAbs;
-  });
+// Compare lexical paths even when a touched file no longer exists.
+function changeKey(cwd: string, path: string): string {
+  return foldCase(resolve(cwd, path));
 }
 
-function normalize(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
+function foldCase(path: string): string {
+  return process.platform === "win32" ? path.toLowerCase() : path;
+}
+
+function fileState(path: string): "file" | "not a regular file" | "missing" | "unavailable" {
+  try {
+    return statSync(path).isFile() ? "file" : "not a regular file";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unavailable";
+  }
 }

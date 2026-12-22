@@ -250,3 +250,39 @@ it("shares the replaceAll preview budget across distant changes without counting
     ...lines.slice(0, 6).map(line => "+ " + line.replace("old", "new")), "…9 line(s) added",
   ]);
 });
+
+it.each([
+  { body: "alpha\nbravo", lineStart: 20, lineEnd: 20 },
+  { body: "alpha\nbravo", lineStart: 2, lineEnd: 20 },
+  { body: "\ufeffalpha\r\nbravo\r\n", lineStart: 3, lineEnd: 3 },
+  { body: "alpha\n", lineStart: 1, lineEnd: 2 },
+  { body: "", lineStart: 1, lineEnd: 1 },
+])("strict range rejects missing physical lines without writing: %j", async ({ body, lineStart, lineEnd }) => {
+  const f = await fixture(body);
+  const result = await f.edit({ profile: "strict", lineStart, lineEnd, replacement: "changed" });
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toMatch(/outside|beyond/);
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+  expect(f.writes()).toBe(0);
+  expect(await fs.readFile(f.path)).toEqual(Buffer.from(body));
+});
+
+it.each([
+  { body: "alpha\nbravo", expected: "alpha\nchanged" },
+  { body: "\ufeffalpha\r\nbravo\r\n", expected: "\ufeffalpha\r\nchanged\r\n" },
+  { body: "alpha\n\n", expected: "alpha\nchanged\n" },
+])("strict range still replaces the last physical line: %j", async ({ body, expected }) => {
+  const f = await fixture(body);
+  const result = await f.edit({ profile: "strict", lineStart: 2, lineEnd: 2, replacement: "changed" });
+  expect(result.status).toBe("success");
+  expect(result.output).toMatchObject({ replacedLines: 1, sha256: digest(expected) });
+  expect(await fs.readFile(f.path, "utf8")).toBe(expected);
+});
+
+it("retains legacy append behavior outside a strict range edit", async () => {
+  const f = await fixture("alpha");
+  const result = await f.edit({ lineStart: 20, lineEnd: 20, replacement: "bravo" });
+  expect(result.status).toBe("success");
+  expect(await fs.readFile(f.path, "utf8")).toBe("alpha\nbravo");
+});

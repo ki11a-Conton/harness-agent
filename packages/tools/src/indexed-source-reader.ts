@@ -41,11 +41,11 @@ export async function readIndexedSource(path: string, options: IndexedSourceRead
   const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const handle = await open(file, flags);
   try {
-    const before = await handle.stat();
+    const before = await handle.stat({ bigint: true });
     signal.throwIfAborted();
     if (!before.isFile()) throw new IndexedSourceError("SOURCE_CHANGED", "source is not a regular file");
     if (before.size > maxBytes) throw new IndexedSourceError("SOURCE_TOO_LARGE", `source exceeds ${maxBytes} bytes`);
-    let buffer = Buffer.allocUnsafe(Math.min(maxBytes + 1, Math.max(1, before.size + 1)));
+    let buffer = Buffer.allocUnsafe(Math.min(maxBytes + 1, Math.max(1, Number(before.size) + 1)));
     let count = 0;
     while (true) {
       signal.throwIfAborted();
@@ -60,14 +60,18 @@ export async function readIndexedSource(path: string, options: IndexedSourceRead
       count += bytesRead;
       if (count > maxBytes) throw new IndexedSourceError("SOURCE_TOO_LARGE", `source exceeds ${maxBytes} bytes`);
     }
-    const after = await handle.stat(), linked = await lstat(file);
+    // The path can be rewritten in place after the descriptor check. Compare
+    // the complete snapshot at both observations, including the byte count.
+    const after = await handle.stat({ bigint: true });
     signal.throwIfAborted();
-    if (linked.isSymbolicLink() || before.ino !== linked.ino || before.dev !== linked.dev ||
-        before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
-        !samePath(await realpath(file), expected)) {
+    const resolved = await realpath(file);
+    const linked = await lstat(file, { bigint: true });
+    signal.throwIfAborted();
+    if (BigInt(count) !== before.size || !samePath(resolved, expected) ||
+        [after, linked].some(current => !current.isFile() || current.ino !== before.ino || current.dev !== before.dev ||
+          current.size !== before.size || current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs)) {
       throw new IndexedSourceError("SOURCE_CHANGED", "source changed during read");
     }
-    signal.throwIfAborted();
     const bytes = buffer.subarray(0, count);
     return options.strictUtf8 ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) : bytes.toString(options.encoding);
   } finally {

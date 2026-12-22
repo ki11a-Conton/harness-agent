@@ -240,3 +240,37 @@ describe("T1: root command discovery survives bounded monorepo discovery", () =>
     expect(summarize([...commands].reverse()).test).toBe("canonical");
   });
 });
+
+describe("final filesystem evidence after authorized verification commands", () => {
+  it("does not complete on an artifact removed during a successful command", async () => {
+    const cwd = await fixture({}, {
+      "report.txt": "stale",
+      "cleanup.cjs": "require('node:fs').rmSync('report.txt', { force: true });",
+    });
+    const result = await run(cwd, [
+      { kind: "artifact", path: "report.txt" },
+      { kind: "command", command: process.execPath, args: ["cleanup.cjs"] },
+      { kind: "diff", forbidDeletions: ["report.txt"] },
+    ]);
+    await expect(access(join(cwd, "report.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(result.outcome.terminationReason).toBe("verification_failed");
+    const checks = result.events.filter(event => event.type === "verification.step_completed");
+    for (const kind of ["artifact", "diff"]) {
+      const observed = checks.filter(event => event.payload.kind === kind);
+      expect(observed.length).toBeGreaterThan(0);
+      expect(observed.every(event => event.payload.passed === false)).toBe(true);
+    }
+    expect(checks.some(event => event.payload.kind === "command" && event.payload.passed === true)).toBe(true);
+  });
+
+  it("recognizes a generated artifact on the first attempt without repeating the command", async () => {
+    const cwd = await fixture({}, { "build.cjs": "require('node:fs').appendFileSync('report.txt', 'run');" });
+    const result = await run(cwd, [
+      { kind: "command", command: process.execPath, args: ["build.cjs"] },
+      { kind: "artifact", path: "report.txt" },
+    ]);
+    expect(result.outcome.terminationReason).toBe("verified_complete");
+    expect(await readFile(join(cwd, "report.txt"), "utf8")).toBe("run");
+    expect(result.requests).toBe(1);
+  });
+});

@@ -36,8 +36,8 @@ it.each(["grep", "symbol"] as const)("%s rejects a file that grows after its des
     vi.mocked(open).mockImplementation(async (...args) => {
       const handle = await native.open(...args);
       const stat = handle.stat.bind(handle);
-      vi.spyOn(handle, "stat").mockImplementationOnce(async () => {
-        const snapshot = await stat();
+      vi.spyOn(handle, "stat").mockImplementationOnce(async options => {
+        const snapshot = await stat(options);
         await fs.appendFile(path, overflow ? Buffer.alloc(budget, 32) : "more\n");
         appended = true;
         return snapshot;
@@ -67,4 +67,40 @@ it.each(["grep", "symbol"] as const)("%s includes an unchanged file exactly at t
   const result = await search(mode);
   expect(result.hits).toHaveLength(1);
   expect(result.summary).toMatchObject({ complete: true, scannedFiles: 1, skippedOversizedFiles: 0 });
+});
+
+it.each(["grep", "symbol"] as const)("%s discards an in-place rewrite detected by the final path check", async mode => {
+  const path = join(root, "source.py");
+  await fs.writeFile(path, "def Target():\n    pass\n");
+  let calls = 0;
+  vi.mocked(open).mockImplementation(async (...args) => {
+    const handle = await native.open(...args);
+    const stat = handle.stat.bind(handle);
+    vi.spyOn(handle, "stat").mockImplementation(async options => {
+      const result = await stat(options);
+      if (++calls === 2) {
+        // Same inode and byte count. Force a distinct mtime on coarse filesystems.
+        await fs.writeFile(path, "def Edited():\n    pass\n");
+        await fs.utimes(path, 1_600_000_000, 1_600_000_000);
+      }
+      return result;
+    });
+    return handle;
+  });
+  const { hits, summary } = await search(mode);
+  expect(calls).toBe(2);
+  expect(hits).toEqual([]);
+  expect(summary).toMatchObject({ complete: false, changedFiles: 1, scannedFiles: 0 });
+});
+
+it("does not treat an early EOF on the owned handle as a complete negative search", async () => {
+  await fs.writeFile(join(root, "source.py"), "def Target():\n    pass\n");
+  vi.mocked(open).mockImplementation(async (...args) => {
+    const handle = await native.open(...args);
+    vi.spyOn(handle, "read").mockResolvedValueOnce({ bytesRead: 0, buffer: Buffer.alloc(0) });
+    return handle;
+  });
+  const { hits, summary } = await search("grep");
+  expect(hits).toEqual([]);
+  expect(summary).toMatchObject({ complete: false, changedFiles: 1, scannedFiles: 0 });
 });

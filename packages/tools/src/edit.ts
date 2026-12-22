@@ -444,6 +444,7 @@ export function applyLineRange(
   lineStart: number,
   lineEnd: number,
   replacement: string,
+  options: { requireExistingLines?: boolean } = {},
 ): ApplyResult {
   if (!Number.isInteger(lineStart) || !Number.isInteger(lineEnd)) {
     return { ok: false, content, count: 0, matched: 0, error: "lineStart/lineEnd must be integers" };
@@ -471,6 +472,16 @@ export function applyLineRange(
     offset = newline + 1;
   }
   const hasFollowingLine = line > lineEnd;
+  // Strict ranges use the same physical lines as read_file. At EOF the
+  // cursor can be on an empty file or just after the last LF. Neither is
+  // an extra writable line. Compatibility mode keeps append and clamping.
+  if (options.requireExistingLines && !hasFollowingLine) {
+    const totalLines = content.length === 0 || body.endsWith("\n") ? line - 1 : line;
+    if (lineEnd > totalLines) {
+      return { ok: false, content, count: 0, matched: 0,
+        error: `line range [${lineStart}, ${lineEnd}] extends beyond EOF (${totalLines} lines). No writes made. Check the range with read_file` };
+    }
+  }
   const start = startOffset ?? body.length;
   const end = hasFollowingLine ? offset : body.length;
   const removedCount = Math.max(0, Math.min(lineEnd, line) - lineStart + 1);

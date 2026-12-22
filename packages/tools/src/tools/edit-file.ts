@@ -61,7 +61,7 @@ const fileSchema = z.object({
   lineEnd: z.number().int().min(1).optional(),
   replacement: z.string().optional(),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
-  profile: z.enum(["compatibility", "strict"]).optional().describe("Strict range edits require expectedSha256. Without a version, a strict text anchor must have one possible start. Ambiguity errors identify the first two positions."),
+  profile: z.enum(["compatibility", "strict"]).optional().describe("Strict ranges require expectedSha256 and existing lines. Without a version, a strict text anchor must have one possible start. Ambiguity errors identify the first two positions."),
 });
 
 /**
@@ -147,7 +147,7 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
         const res = isBatch
           ? applyBatchReplace(before, input.edits!)
           : isRange
-          ? applyLineRange(before, input.lineStart!, input.lineEnd!, input.replacement!)
+          ? applyLineRange(before, input.lineStart!, input.lineEnd!, input.replacement!, { requireExistingLines: input.profile === "strict" })
           : applyReplace(before, input.oldText!, input.newText!, {
               replaceAll: input.replaceAll,
               occurrence: input.occurrence,
