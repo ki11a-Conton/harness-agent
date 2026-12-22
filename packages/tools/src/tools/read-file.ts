@@ -5,6 +5,7 @@ import { errorInfo, isNodeErrorCode } from "@ar/contracts";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { fileSha256, FileOperationCancelled, matchesFileSnapshot, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
 import { MAX_READ_PAGE_BYTES, readFileChanged, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
+import type { ScopeExcerpt } from "../read-scope.js";
 import { readRangesFromHandle, type LineRange, type RangedRead } from "../read-ranges.js";
 import { MAX_READ_ANCHOR, readAnchorFromHandle, validReadAnchor, type AmbiguousAnchor, type AnchorExcerpt } from "../read-anchor.js";
 import { resolveSearchScope } from "../navigate.js";
@@ -15,6 +16,7 @@ export interface ReadFileInput {
   versioned?: boolean;
   ranges?: LineRange[];
   anchor?: string;
+  scopeLine?: number;
   offset?: number;
   limit?: number;
   maxBytes?: number;
@@ -23,7 +25,7 @@ export interface ReadFileInput {
 export interface VersionedFileOutput { path: string; content: string; sha256: string; bytes: number }
 export interface PagedFileOutput extends ReadWindow { path: string; bytes: number; sha256?: string }
 export type WindowedFileOutput = { path: string } & Extract<ScannedReadWindow, { scanComplete: boolean }>;
-type ReadFileOutput = string | VersionedFileOutput | PagedFileOutput | WindowedFileOutput | ((RangedRead | AnchorExcerpt) & { path: string });
+type ReadFileOutput = string | VersionedFileOutput | PagedFileOutput | WindowedFileOutput | ((RangedRead | AnchorExcerpt | ScopeExcerpt) & { path: string });
 /** Full legacy reads retain their shape, but cannot allocate unbounded files. */
 export const MAX_FULL_READ_BYTES = 16 * 1024 * 1024;
 
@@ -61,9 +63,16 @@ function directoryHint(path: string): string {
 /** read_file: filesystem read tool (VS-001). Enforced via orchestrator sandbox. */
 export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   name: "read_file",
-  description: "Read a text file. Set versioned=true to return content and a raw-byte sha256 for a conditional edit/write. Set scan=window for read-only orientation: stop after the requested page and continuation are known. Window mode omits whole-file counts when scanComplete=false, and cannot be used with versioned=true. Optional offset (1-based), limit (max 2000), or maxBytes (max 1048576) selects a complete-line page. For distant sections of one file use ranges:[{startLine,endLine},...] instead of offset/limit/scan. It returns whole excerpts in source order, merging overlaps within one shared maxBytes budget. With versioned=true all excerpts share a whole-file sha256. Versioned pages hash the entire file. With no pagination, anchor or window mode, return the full file up to 16MiB. If the first line exceeds the page budget, content stays empty and firstLinePreview.text shows its prefix (up to 1024 UTF-8 bytes within maxBytes). firstLinePreview.rawLineBytes is available when the line end was observed. Follow the hint for more text.",
+  description: "Read text (full file up to 16 MiB). versioned=true hashes the entire raw file for conditional edits. "
+    + "For whole-line pages use offset (1-based), limit (<=2000) or maxBytes (<=1048576). scan=window stops early. "
+    + "An oversized first line gives empty content, firstLinePreview.text (<=1024 bytes) and a hint. "
+    + "For ranges, scopeLine or anchor, select just one with optional maxBytes and versioned. "
+    + "scopeLine and anchor require one searchable UTF-8 file up to 256 KiB and 8192 lines.",
   inputSchema: z.object({ path: z.string().min(1), versioned: z.boolean().optional(),
-    anchor: z.string().min(1).max(MAX_READ_ANCHOR).optional().describe("With versioned=true, locate one unique exact whole-line block (1–32 lines, LF/CRLF equivalent). Returns its line numbers and up to one neighbor per side. No offset/limit/ranges/scan. One searchable UTF-8 file up to 256 KiB and 8192 lines."),
+    scopeLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional().describe(
+      "1-based diagnostic or grep line in JS/TS, JSX/TSX, Python, Rust or Go. Read the enclosing function, method or type. Check omittedRanges for missing lines."),
+    anchor: z.string().min(1).max(MAX_READ_ANCHOR).optional().describe(
+      "Requires versioned=true. Locate a unique exact block of 1–32 whole lines (LF/CRLF equivalent) with up to one neighbor per side."),
     offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     limit: z.number().int().positive().max(2000).optional(),
     maxBytes: z.number().int().positive().max(MAX_READ_PAGE_BYTES).optional(),
@@ -71,8 +80,8 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
       startLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
       endLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     }).refine(range => range.endLine >= range.startLine, "endLine must be at least startLine"))
-      .min(1).max(16).optional().describe("1–16 inclusive, 1-based line ranges in this file. Each requested line must exist. Omit offset, limit and scan."),
-    scan: z.enum(["window"]).optional().describe("Stop once the requested lines and continuation are known. Omit for versioned=true or exact whole-file line counts."),
+      .min(1).max(16).optional().describe("1–16 existing 1-based inclusive ranges. Overlaps merge in source order under a shared byte cap."),
+    scan: z.enum(["window"]).optional().describe("No versioned=true. Whole-file counts are omitted when scanComplete=false."),
   }),
   risk: "readonly",
   metadata: {
@@ -89,6 +98,12 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   async execute(input, context: ToolExecutionContext): Promise<ToolResult<ReadFileOutput>> {
     if (context.signal.aborted) {
       return { status: "cancelled" };
+    }
+    if (input.scopeLine !== undefined && (!Number.isSafeInteger(input.scopeLine) || input.scopeLine < 1
+      || input.anchor !== undefined || input.ranges !== undefined || input.offset !== undefined
+      || input.limit !== undefined || input.scan !== undefined)) {
+      return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR",
+        "Use a positive scopeLine with path and optional versioned and maxBytes only.") };
     }
     if (input.anchor !== undefined && (!input.versioned || !validReadAnchor(input.anchor)
       || input.ranges !== undefined || input.offset !== undefined || input.limit !== undefined || input.scan !== undefined)) {
@@ -110,12 +125,13 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
         // Opening a FIFO must not occupy a worker while waiting for a writer.
         // Inspect the opened object, not a path stat that can race a replacement.
         throwIfFileCancelled(context.signal);
-        if (input.anchor !== undefined) {
+        const searched = input.anchor !== undefined || input.scopeLine !== undefined;
+        if (searched) {
           const scope = await resolveSearchScope(context.cwd, input.path);
           throwIfFileCancelled(context.signal);
-          if (scope?.type !== "file") throw new Error("Anchor search requires one non-ignored workspace file without symlinks.");
+          if (scope?.type !== "file") throw new Error((input.scopeLine !== undefined ? "Scope read" : "Anchor search") + " requires one non-ignored workspace file without symlinks.");
         }
-        const noFollow = input.anchor !== undefined && process.platform !== "win32" ? constants.O_NOFOLLOW : 0;
+        const noFollow = searched && process.platform !== "win32" ? constants.O_NOFOLLOW : 0;
         const handle = await open(target, constants.O_RDONLY | noFollow | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
         try {
           throwIfFileCancelled(context.signal);
@@ -125,9 +141,13 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           const paged = input.scan === "window" || input.offset !== undefined || input.limit !== undefined || input.maxBytes !== undefined;
           const expectedBytes = Number(stat.size);
           let output: ReadFileOutput | AmbiguousAnchor;
-          if (input.anchor !== undefined) {
+          if (input.scopeLine !== undefined) {
+            const { readScopeFromHandle } = await import("../read-scope.js");
+            const excerpt = await readScopeFromHandle(handle, target, expectedBytes, context.signal,
+              input.scopeLine, input.versioned, input.maxBytes);
+            output = { path: target, ...excerpt };
+          } else if (input.anchor !== undefined) {
             const excerpt = await readAnchorFromHandle(handle, expectedBytes, context.signal, input.anchor, input.maxBytes);
-            if ((await resolveSearchScope(context.cwd, input.path))?.type !== "file") throw readFileChanged();
             output = "ambiguous" in excerpt ? excerpt : { path: target, ...excerpt };
           } else if (input.ranges !== undefined) {
             const excerpts = await readRangesFromHandle(handle, input.ranges, { ...input, expectedBytes, signal: context.signal });
@@ -145,6 +165,7 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
             output = input.versioned ? { path: target, content, sha256: fileSha256(bytes), bytes: bytes.length } : content;
           }
           throwIfFileCancelled(context.signal);
+          if (searched && (await resolveSearchScope(context.cwd, input.path))?.type !== "file") throw readFileChanged();
           if (!await matchesFileSnapshot(target, stat)) throw readFileChanged();
           throwIfFileCancelled(context.signal);
           if (typeof output !== "string" && "ambiguous" in output) {

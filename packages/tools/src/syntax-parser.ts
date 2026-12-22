@@ -1,6 +1,11 @@
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { createRequire } from "node:module";
 import type { Parser as ParserType, Language as LanguageType, Node } from "@vscode/tree-sitter-wasm";
+
+const extensions: Record<string, string> = { ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".py": "python", ".rs": "rust", ".go": "go" };
+export function syntaxLanguageForFile(path: string): string | undefined {
+  return extensions[extname(path)];
+}
 
 const require = createRequire(import.meta.url);
 // The upstream runtime is UMD; native ESM cannot infer its named exports.

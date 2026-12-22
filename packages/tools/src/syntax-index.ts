@@ -2,15 +2,14 @@ import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { dirname, extname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import type { LineRange } from "./read-ranges.js";
 import type { Node } from "@vscode/tree-sitter-wasm";
-import { withSyntaxTree } from "./syntax-parser.js";
+import { syntaxLanguageForFile, withSyntaxTree } from "./syntax-parser.js";
 import { skipped, inheritIgnoreLayers, ignored, type IgnoreLayer } from "./syntax-scope.js";
 import ignore from "ignore";
 import { normalizeSlashes, resolveSearchScope } from "./navigate.js";
 
-const extensions: Record<string, string> = { ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".py": "python", ".rs": "rust", ".go": "go" };
 const MAX_BYTES = 512 * 1024;
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
@@ -210,7 +209,7 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
       } catch (error) { if (signal?.aborted) throw error; result.complete = false; }
       return;
     }
-    const language = extensions[extname(name)]; if (!stat.isFile() || !language) return;
+    const language = syntaxLanguageForFile(name); if (!stat.isFile() || !language) return;
     try {
       const bytes = await boundedRead(name, MAX_BYTES, expectedPath(name), signal);
       if (!bytes || bytes.includes(0)) { result.skippedFiles++; result.complete = false; return; }

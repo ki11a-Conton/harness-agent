@@ -1,4 +1,5 @@
 // Run after compiling both trees: node scripts/research/syntax-declaration-ranges.mjs <baseline>
+// Add --scope-line for a baseline with declarationRange but without read_file.scopeLine.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -8,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const compareScopes = process.argv.includes("--scope-line");
 const states = "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
 const fees = Object.fromEntries(states.map((state, i) => [state, 25 * (1 + i % 8)]));
 const goal = "Waive the 500-cent base fee in quoteStandard on orders of at least $100. Keep surcharges and express pricing unchanged. Verify.";
@@ -38,7 +40,11 @@ function source(compact) {
 
 // Same policy for both trees: read a known declaration or page until the closing
 // brace. Derive the edit from the actual versioned source, not the search text.
-function decide(run, last) {
+function decide(run, last, tools) {
+  if (!last && run.diagnosticLine && tools.find(t => t.function.name === "read_file").function.parameters.properties.scopeLine) {
+    run.phase = "read";
+    return ["read_file", { path: file, versioned: true, scopeLine: run.diagnosticLine }];
+  }
   if (!last) return ["symbol_search", { path: file, symbol: "quoteStandard", mode: "syntax" }];
   if (run.phase === "exec") {
     assert(last.includes("VERIFIED_PRICING"));
@@ -60,6 +66,13 @@ function decide(run, last) {
     return ["read_file", { path, versioned: true, ...page }];
   }
   if (run.phase === "read") {
+    if (result.scope) {
+      assert.equal(result.scope.name, "quoteStandard");
+      assert.equal(result.scopeLine, run.diagnosticLine);
+      assert.equal(result.truncated, false);
+      assert.equal(result.sha256, createHash("sha256").update(source(run.compact)).digest("hex"));
+      run.version = result.sha256;
+    }
     assert.equal(result.sha256, run.version);
     const page = result.ranges?.[0] ?? result;
     run.readBytes += Buffer.byteLength(page.content);
@@ -88,14 +101,22 @@ async function probe(root, compact, limit) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "syntax-ranges-")));
   const project = join(dir, "project");
   const run = { compact, limit, phase: "search", body: [], tools: [], pages: [], evidenceBytes: 0, readBytes: 0, requests: 0 };
+  // The 128-line control supplies no diagnostic. Keep the name-based lookup in both builds.
+  if (compareScopes && limit === 40)
+    run.diagnosticLine = source(compact).split("\n").findIndex(line => line.includes("return 500")) + 1;
   let failure;
   const server = createServer(async (req, res) => {
     try {
       assert.equal(req.url, "/v1/chat/completions");
       let raw = "";
       for await (const chunk of req) raw += chunk;
-      const last = JSON.parse(raw).messages.filter(m => m.role === "tool").at(-1)?.content;
-      const [name, args] = decide(run, last);
+      const { messages, tools } = JSON.parse(raw);
+      if (compareScopes) {
+        run.requestBytes = (run.requestBytes ?? 0) + Buffer.byteLength(raw);
+        run.schemaBytes ??= Buffer.byteLength(JSON.stringify(tools.find(t => t.function.name === "read_file")));
+      }
+      const last = messages.filter(m => m.role === "tool").at(-1)?.content;
+      const [name, args] = decide(run, last, tools);
       if (name) run.tools.push(name);
       run.requests++;
       const delta = name ? { role: "assistant", content: null, tool_calls: [{
@@ -118,7 +139,8 @@ async function probe(root, compact, limit) {
       OPENAI_BASE_URL: "http://127.0.0.1:" + server.address().port + "/v1", OPENAI_MAX_PROVIDER_RETRIES: "0",
       HARNESS_AGENT_PROMPT: "coding-v2", HARNESS_MEMORY: "0",
     };
-    const args = [join(root, "apps/cli/dist/main.js"), "--data-dir", join(dir, "state"), "run", project, goal, "--verify", "node check.cjs"];
+    const prompt = run.diagnosticLine ? goal + " The failing return is at " + file + ":" + run.diagnosticLine + "." : goal;
+    const args = [join(root, "apps/cli/dist/main.js"), "--data-dir", join(dir, "state"), "run", project, prompt, "--verify", "node check.cjs"];
     await new Promise((ok, reject) => {
       const child = execFile(process.execPath, args, { cwd: dir, env, timeout: 60000 }, (err, stdout, stderr) => {
         if (failure || err) return reject(failure ?? err);
@@ -150,6 +172,22 @@ for (const [compact, limit] of [[false, 40], [false, 128], [true, 40]]) {
   assert.equal(baseline.final, candidate.final);
   assert.equal(baseline.version, candidate.version);
   assert.equal(baseline.approvals, candidate.approvals);
+  if (compareScopes) {
+    assert.deepEqual(baseline.tools, ["symbol_search", "read_file", "edit_file", "exec"]);
+    assert(candidate.schemaBytes <= baseline.schemaBytes);
+    if (candidate.diagnosticLine) {
+      assert.deepEqual(candidate.tools, ["read_file", "edit_file", "exec"]);
+      assert.equal(candidate.requests, baseline.requests - 1);
+      assert(candidate.requestBytes < baseline.requestBytes);
+      assert(candidate.readBytes <= baseline.readBytes);
+      if (!compact) assert.deepEqual(candidate.pages, baseline.pages);
+    } else {
+      assert.deepEqual(candidate.tools, baseline.tools);
+      assert.deepEqual(candidate.pages, baseline.pages);
+      assert.equal(candidate.requests, baseline.requests);
+    }
+    continue;
+  }
   assert.deepEqual(candidate.tools, ["symbol_search", "read_file", "edit_file", "exec"]);
   assert.equal(baseline.requests - candidate.requests, !compact && limit === 40 ? 1 : 0);
   if (compact) assert.deepEqual(baseline, candidate);

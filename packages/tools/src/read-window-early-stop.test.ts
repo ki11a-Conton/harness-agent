@@ -491,14 +491,16 @@ it("skips invalid anchor requests, denied reads, ignored directories and escapes
   expect(meter.handles).toHaveLength(0);
 });
 
-it.skipIf(process.platform === "win32")("refuses anchor search through selected file and directory aliases", async () => {
+it.skipIf(process.platform === "win32")("refuses anchor and scopeLine reads through selected file and directory aliases", async () => {
   await fs.mkdir(join(cwd, "src"));
-  await fs.writeFile(join(cwd, "src", "target"), "value\n");
+  const anchor = "function job() {}";
+  await fs.writeFile(join(cwd, "src", "target.js"), anchor);
   await fs.symlink(join(cwd, "src"), join(cwd, "alias"));
-  await fs.symlink(join(cwd, "src", "target"), join(cwd, "alias-file"));
+  await fs.symlink(join(cwd, "src", "target.js"), join(cwd, "alias.js"));
   const meter = measureReads();
-  for (const path of ["alias-file", "alias/target"]) {
-    expect((await invoke({ path, anchor: "value", versioned: true })).status).toBe("failed");
+  for (const path of ["alias.js", "alias/target.js"]) {
+    expect((await invoke({ path, anchor, versioned: true })).status).toBe("failed");
+    expect((await invoke({ path, scopeLine: 1, versioned: true })).status).toBe("failed");
   }
   expect(meter.handles).toHaveLength(0);
 });
@@ -574,4 +576,131 @@ it("checks file identity again before disclosing candidate positions", async () 
   expect(candidateRanges(result.error?.message)).toBeUndefined();
   expect(result.output).toBeUndefined();
   expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it("scopeLine finds the innermost method with its class and an exact same-read digest", async () => {
+  const path = "rates.ts";
+  const method = "  total(x: number) {\r\n    // 中文🙂\r\n    return x + 1;\r\n  }";
+  const source = "\ufeffexport class Rates {\r\n  first() {}\r\n" + method + "\r\n  last() {}\r\n}\r\n";
+  await fs.writeFile(join(cwd, path), source);
+  const meter = measureReads();
+  const read = await invoke({ path, scopeLine: 5, versioned: true, maxBytes: Buffer.byteLength(method) });
+  expect(read.status).toBe("success");
+  expect(read.output).toMatchObject({
+    content: method, startLine: 3, endLine: 6, scopeLine: 5, truncated: false,
+    scope: { name: "total", kind: "method_definition", startLine: 3, endLine: 6 },
+    parents: [{ name: "Rates", startLine: 1, endLine: 8 }],
+    sha256: createHash("sha256").update(source).digest("hex"), bytes: Buffer.byteLength(source),
+  });
+  expect(meter.bytes()).toBe(Buffer.byteLength(source));
+  expect(meter.handles).toHaveLength(1);
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it.each([
+  ["job.py", "class Job:\n    @cached\n    def run(self):\n        return 1\n\nother = 0", 2, 2, 4, "run"],
+  ["lib.rs", "impl Job {\n  fn run(&self) {\n    ping();\n  }\n}", 3, 2, 4, "run"],
+  ["job.go", "package job\nfunc (j Job) Run() int {\n  return 1\n}\n", 4, 2, 4, "Run"],
+  ["view.tsx", "export const Run = () => (\n  <p>hello</p>\n);\nconst x = 9", 2, 1, 3, "Run"],
+  ["job.cjs", "exports.run = function() {\n  return [1].map(n => n + 1);\n};\nexports.value = 0", 2, 1, 3, "run"],
+  ["nested.js", "function outer() {\n  function inner() {\n\n    return 1;\n  }\n}", 3, 2, 5, "inner"],
+] as const)("scopeLine handles %s declarations without adjacent source", async (path, source, scopeLine, startLine, endLine, name) => {
+  await fs.writeFile(join(cwd, path), source);
+  const result = await invoke({ path, scopeLine });
+  expect(result.status).toBe("success");
+  expect(result.output).toMatchObject({ content: source.split("\n").slice(startLine - 1, endLine).join("\n"),
+    scope: { name, startLine, endLine }, startLine, endLine, truncated: false });
+  expect(result.output).not.toHaveProperty("sha256");
+});
+
+it("scopeLine preserves the selected line under a byte cap and lists both missing ranges", async () => {
+  const path = "bounded.js", middle = "  return '我🙂';";
+  await fs.writeFile(join(cwd, path), ["function f() {", "  // start", middle, "  // end", "}"].join("\n"));
+  const maxBytes = Buffer.byteLength(middle);
+  const result = await invoke({ path, scopeLine: 3, maxBytes });
+  expect(result.output).toMatchObject({ content: middle, startLine: 3, endLine: 3, truncated: true,
+    scope: { startLine: 1, endLine: 5 }, omittedRanges: [{ startLine: 1, endLine: 2 }, { startLine: 4, endLine: 5 }] });
+  const short = await invoke({ path, scopeLine: 3, maxBytes: maxBytes - 1 });
+  expect(short.status).toBe("failed");
+  expect(short.error?.message).toContain("maxBytes");
+  expect(short.output).toBeUndefined();
+});
+
+it.each([
+  ["unknown.txt", "function f() {}", 1],
+  ["broken.ts", "function f( {", 1],
+  ["empty.js", "", 1],
+  ["outside.js", "const x = 1;\nfunction f() {}", 1],
+  ["both.ts", "function f() {} function g() {}", 1],
+  ["past.py", "def f(): pass\n", 2],
+  ["nul.js", "function f() { /*\0*/ }", 1],
+  ["bad.js", Buffer.from([0xff, 10]), 1],
+  ["huge.js", "function f() {}\n" + " ".repeat(256 * 1024), 1],
+  ["long.js", "function f() {}" + "\n".repeat(8193), 1],
+] as const)("scopeLine never guesses or silently returns all of %s", async (path, content, scopeLine) => {
+  await fs.writeFile(join(cwd, path), content);
+  const read = await invoke({ path, scopeLine, versioned: true });
+  expect(read.status).toBe("failed");
+  expect(read.output).toBeUndefined();
+  expect(read.evidence).toBeUndefined();
+});
+
+it("scopeLine rejects invalid combinations and enforces policy before opening the file", async () => {
+  const args = { path: "job.js", scopeLine: 1, versioned: true };
+  await fs.writeFile(join(cwd, args.path), "function run() {}");
+  await fs.mkdir(join(cwd, "node_modules"));
+  await fs.writeFile(join(cwd, "node_modules/job.js"), "function run() {}");
+  const meter = measureReads();
+  for (const extra of [{ scopeLine: 0 }, { scopeLine: 1.5 }, { anchor: "function run() {}" },
+    { offset: 1 }, { limit: 1 }, { scan: "window" }, { ranges: firstRange }]) {
+    expect((await invoke({ ...args, ...extra })).error?.code).toBe("TOOL_SCHEMA_ERROR");
+  }
+  expect((await invoke(args, { deny: true })).status).toBe("denied");
+  expect((await invoke({ ...args, path: "../job.js" })).status).toBe("denied");
+  expect((await invoke({ ...args, path: "node_modules/job.js" })).status).toBe("failed");
+  expect(meter.handles).toHaveLength(0);
+});
+
+it.each(["change", "cancel"])("scopeLine discards the snapshot on %s", async action => {
+  const ctrl = new AbortController(), path = "job.js", file = join(cwd, path);
+  await fs.writeFile(file, "function run() { return 1; }");
+  let done = false;
+  const meter = measureReads(async () => {
+    if (done) return;
+    done = true;
+    if (action === "cancel") ctrl.abort();
+    else { await fs.rename(file, join(cwd, "old.js")); await fs.writeFile(file, "function run() { return 2; }"); }
+  });
+  const read = await invoke({ path, scopeLine: 1, versioned: true }, { signal: ctrl.signal });
+  expect(done).toBe(true);
+  expect(read.status).toBe(action === "cancel" ? "cancelled" : "failed");
+  expect(read.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
+});
+
+it("scopeLine clips at 2000 lines while keeping either endpoint or a central line", async () => {
+  const path = "many.js";
+  const source = "function many() {\r\n" + "  // detail\n".repeat(2010) + "}";
+  await fs.writeFile(join(cwd, path), source);
+  const rows = source.split("\n");
+  for (const [scopeLine, startLine, endLine] of [[1, 1, 2000], [1007, 7, 2006], [2012, 13, 2012]] as const) {
+    const result = await invoke({ path, scopeLine });
+    expect(result.status).toBe("success");
+    expect(result.output).toMatchObject({ scope: { startLine: 1, endLine: 2012 },
+      startLine, endLine, truncated: true, content: rows.slice(startLine - 1, endLine).join("\n") });
+  }
+});
+
+it("scopeLine includes only whole CRLF or LF neighbors that fit, without skipping a long line", async () => {
+  const path = "fit.js";
+  const content = "function f() {\r\n  // long line before the target\r\n  ping();\r\n  // 明\n}";
+  await fs.writeFile(join(cwd, path), content);
+  const expected = "  ping();\r\n  // 明";
+  const maxBytes = Buffer.byteLength(expected);
+  expect((await invoke({ path, scopeLine: 3, maxBytes })).output).toMatchObject({
+    startLine: 3, endLine: 4, content: expected, truncated: true,
+    omittedRanges: [{ startLine: 1, endLine: 2 }, { startLine: 5, endLine: 5 }],
+  });
+  expect((await invoke({ path, scopeLine: 3, maxBytes: maxBytes - 1 })).output)
+    .toMatchObject({ startLine: 3, endLine: 3, content: "  ping();" });
 });
