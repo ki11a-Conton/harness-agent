@@ -126,3 +126,36 @@ it.each([
   await transaction.rollback();
   expect(await fs.readFile(path)).toEqual(Buffer.from([0, 1, 2]));
 });
+
+it.each(["rewrite", "replace", "remove"] as const)("rejects an unstable rollback snapshot on %s and stages none of the batch", async operation => {
+  const { workspace } = await fixture();
+  const path = join(workspace, "file.txt");
+  await fs.writeFile(path, "before");
+  const txn = new WorkspaceChangeTransaction({ root: workspace });
+  const open = fs.open.bind(fs);
+  let mutated = false;
+  vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+    const file = await open(...args);
+    const read = file.readFile.bind(file);
+    vi.spyOn(file, "readFile").mockImplementationOnce(async options => {
+      const result = await read(options);
+      if (operation !== "rewrite") {
+        // Move the open file aside first, also on Windows.
+        await fs.rename(path, join(workspace, "previous.txt"));
+        if (operation === "replace") await fs.writeFile(path, "edited");
+      } else {
+        await fs.writeFile(path, "edited");
+        await fs.utimes(path, 1_600_000_000, 1_600_000_000);
+      }
+      mutated = true;
+      return result;
+    });
+    return file;
+  });
+  await expect(txn.snapshot([{ path: "first.txt", content: "one" }, { path, content: "next" }])).rejects.toThrow();
+  expect(mutated).toBe(true);
+  expect(txn.entries()).toEqual([]);
+  await txn.rollback();
+  if (operation === "remove") await expect(fs.stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+  else expect(await fs.readFile(path, "utf8")).toBe("edited");
+});

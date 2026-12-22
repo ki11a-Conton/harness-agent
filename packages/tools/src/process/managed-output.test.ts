@@ -28,6 +28,19 @@ describe("managed UTF-8 incremental output", () => {
     expect(delta.lostBytes).toBe(2);
     expect(delta.nextCursor).toBe(10);
   });
+  it("continues into the next stream after a cursor inside the last code point", () => {
+    const output = new ManagedOutput(4);
+    output.append("stdout", "A汉");
+    output.append("stderr", "B");
+    expect(output.read(2)).toMatchObject({
+      chunks: [{ stream: "stderr", text: "B", offset: 4 }],
+      nextCursor: 5,
+      lostBytes: 2,
+      incomplete: true,
+    });
+    expect(output.read(3, 0)).toMatchObject({ chunks: [], nextCursor: 4, lostBytes: 1 });
+    expect(output.read(4, 1).chunks).toEqual([{ stream: "stderr", text: "B", offset: 4 }]);
+  });
   it("zero capture remains explicit missing output, never fabricated success", () => {
     const output = new ManagedOutput(0);
     output.append("stderr", "ERR");

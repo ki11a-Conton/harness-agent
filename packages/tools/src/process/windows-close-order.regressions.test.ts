@@ -75,7 +75,7 @@ it("fails closed within the drain bound if taskkill returns but the target never
   helper.emit("close", 0, null);
   await vi.advanceTimersByTimeAsync(1_000);
   expect(events).toEqual(["error"]);
-  await expect(pending).resolves.toMatchObject({ status: "error", exitCode: null, error: expect.stringContaining("termination") });
+  await expect(pending).resolves.toMatchObject({ status: "error", cleanupFailed: true, exitCode: null, error: expect.stringContaining("termination") });
   expect(target.stdout.destroyed && target.stderr.destroyed).toBe(true);
   target.emit("close", 1, null);
   expect(events).toEqual(["error"]);
@@ -90,7 +90,7 @@ it("does not acknowledge cancellation if the target errors during the drain", as
   await vi.advanceTimersByTimeAsync(0);
   expect(events).toEqual([]);
   target.emit("close", 1, null);
-  await expect(pending).resolves.toMatchObject({ status: "error", error: expect.stringContaining("termination") });
+  await expect(pending).resolves.toMatchObject({ status: "error", cleanupFailed: true, error: expect.stringContaining("termination") });
 });
 
 it("preserves taskkill failure and the existing direct-child fallback", async () => {
@@ -98,5 +98,5 @@ it("preserves taskkill failure and the existing direct-child fallback", async ()
   helper.emit("close", 1, null);
   expect(target.kill).toHaveBeenCalledWith("SIGKILL");
   target.emit("close", 1, null);
-  await expect(pending).resolves.toMatchObject({ status: "error", error: expect.stringContaining("taskkill exited with code 1") });
+  await expect(pending).resolves.toMatchObject({ status: "error", cleanupFailed: true, error: expect.stringContaining("taskkill exited with code 1") });
 });

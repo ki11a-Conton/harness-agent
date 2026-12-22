@@ -55,6 +55,9 @@ export class ManagedOutput {
       while (skip < bytes.length && (bytes[skip]! & 0xc0) === 0x80) skip++;
       lostBytes += chunk.offset + skip - nextCursor;
       nextCursor = chunk.offset + skip;
+      // A partial scalar can consume the rest of this chunk without
+      // consuming any of the page budget. Later chunks may still fit.
+      if (skip === bytes.length) continue;
       const text = utf8Prefix(bytes.subarray(skip).toString("utf8"), remaining);
       if (!text) break;
       chunks.push({ stream: chunk.stream, text, offset: nextCursor });

@@ -477,6 +477,41 @@ describe("managed commands through real permission/sandbox/executor", () => {
     expect(query.output.jobs.map((j: any) => j.jobId)).toEqual([id]);
     expect(query.output.jobs[0]).not.toHaveProperty("chunks");
   });
+  it("a missing cleanup executable fails without reserving the workspace indefinitely", async () => {
+    const f = await fixture();
+    const start = await f.call("exec_start", {
+      command: join(f.cwd, "missing-cleanup.exe"),
+      args: [],
+      yieldMs: 0,
+    });
+    const end = await f.pollDone(start.output.jobId);
+    expect(end.output.state).toBe("failed");
+    expect(end.output.error.code).toBe("PROCESS_ERROR");
+    const repair = await f.call("write_file", { path: "repair", content: "ok" });
+    expect(repair.status).toBe("success");
+    await f.managed.close();
+  });
+  it("a start interrupted during journaling cannot issue a success receipt", async () => {
+    const interrupt = new AbortController();
+    const f = await fixture({
+      save: async () => interrupt.abort(),
+    });
+    const result = await f.call(
+      "exec_start",
+      {
+        command: process.execPath,
+        args: ["-e", "require('node:fs').writeFileSync('forbidden','x')"],
+        yieldMs: 1000,
+      },
+      { ...f.context, signal: interrupt.signal },
+    );
+    expect(result.status).toBe("cancelled");
+    expect(result.evidence ?? []).toEqual([]);
+    const jobs = (await f.call("exec_jobs", {})).output.jobs;
+    expect(jobs).toHaveLength(1);
+    expect((await f.pollDone(jobs[0].jobId)).output.state).toBe("cancelled");
+    await expect(readFile(join(f.cwd, "forbidden"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
   it("failed pre-spawn journaling has no side effect, preserves unknown and blocks verification", async () => {
     const f = await fixture({
       save: async () => {
@@ -488,6 +523,9 @@ describe("managed commands through real permission/sandbox/executor", () => {
       { yieldMs: 1000 },
     );
     expect(start.output.state).toBe("unknown");
+    expect(start.status).toBe("failed");
+    expect(start.error?.code).toBe("PERSISTENCE_ERROR");
+    expect(start.evidence ?? []).toEqual([]);
     const cancelled = await f.call("exec_cancel", {
       jobId: start.output.jobId,
     });

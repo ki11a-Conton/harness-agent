@@ -114,7 +114,8 @@ export const workspaceReadTool: ToolDefinition<z.infer<typeof readSchema>, unkno
   async execute(input, context) {
     try {
       const { root, absolute } = await confinedPath(input.path || ".", context);
-      const original = await lstat(resolve(context.cwd, input.path || "."));
+      const requested = resolve(context.cwd, input.path || ".");
+      const original = await lstat(requested);
       context.signal.throwIfAborted();
       if (["list", "tree", "directoryList"].includes(input.operation)
         || input.operation === "watch" && (original.isDirectory() || original.isSymbolicLink() && (await stat(absolute)).isDirectory())) {
@@ -135,8 +136,10 @@ export const workspaceReadTool: ToolDefinition<z.infer<typeof readSchema>, unkno
             observations.push(`${name}:${version(info)}`);
           } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         }
+        if (await realpath(requested) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "Directory changed during listing");
         const current = await stat(absolute);
-        if (observed.dev !== current.dev || observed.ino !== current.ino || await realpath(absolute) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "Directory changed during listing");
+        if (version(observed) !== version(current)) throw new WorkspaceRemoteError("workspace-file/changed", "Directory changed during listing");
+        context.signal.throwIfAborted();
         if (input.operation === "watch") {
           if (names.length > MAX_ENTRIES) throw new WorkspaceRemoteError("workspace-file/watch-unsupported", "Directory exceeds the bounded observation limit", { path: input.path });
           return { status: "success", output: { absolutePath: absolute, version: createHash("sha256").update(`${version(current)}\n${observations.join("\n")}`).digest("hex") } };
@@ -157,9 +160,20 @@ export const workspaceReadTool: ToolDefinition<z.infer<typeof readSchema>, unkno
       try {
         const info = await handle.stat(); context.signal.throwIfAborted();
         if (!info.isFile()) throw new WorkspaceRemoteError("workspace-file/not-regular-file", "Path is not a regular file", { path: input.path, kind: info.isDirectory() ? "directory" : "other" });
-        if (original.dev !== info.dev || original.ino !== info.ino || await realpath(absolute) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "File changed during resolution");
+        if (await realpath(absolute) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "File changed during resolution");
+        if (original.dev !== info.dev || original.ino !== info.ino) throw new WorkspaceRemoteError("workspace-file/changed", "File changed during resolution");
         const base = { absolutePath: absolute, version: version(info), bytes: info.size };
-        if (input.operation === "stat" || input.operation === "watch") return { status: "success", output: base };
+        // An open descriptor may still point at an old file after an atomic save.
+        const checkPath = async () => {
+          if (await realpath(requested) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "File changed during resolution");
+          const linked = await lstat(requested);
+          if (!linked.isFile() || version(linked) !== base.version) throw new WorkspaceRemoteError("workspace-file/changed", "File changed during its preview scan");
+          context.signal.throwIfAborted();
+        };
+        if (input.operation === "stat" || input.operation === "watch") {
+          await checkPath();
+          return { status: "success", output: base };
+        }
         // Credential policy applies to one complete immutable descriptor
         // snapshot. Checking only a returned range lets many small requests
         // reconstruct a protected token without any fragment matching it.
@@ -182,7 +196,8 @@ export const workspaceReadTool: ToolDefinition<z.infer<typeof readSchema>, unkno
         }
         if (received > MAX_FILE_BYTES) throw new WorkspaceRemoteError("workspace-file/too-large", "File exceeds the bounded preview scan", { path: input.path, limit: MAX_FILE_BYTES });
         const snapshot = Buffer.concat(chunks, received), observed = await handle.stat();
-        if (version(info) !== version(observed) || snapshot.length !== info.size || await realpath(absolute) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "File changed during its preview scan");
+        if (base.version !== version(observed) || snapshot.length !== info.size) throw new WorkspaceRemoteError("workspace-file/changed", "File changed during its preview scan");
+        await checkPath();
         rejectSensitive(absolute, snapshot); context.signal.throwIfAborted();
         if (input.operation === "readBytes") {
           const offset = input.offset ?? 0, length = input.length ?? snapshot.length;
@@ -271,12 +286,40 @@ export function createFilesService(host: WorkspaceFileHost) {
     const id=text(a.workspaceFileScopeId,"sessionId");
     const sample=async()=>{const session=await requireFileSession(host,id);return record(await readTool(session.id,{operation:"watch",path:text(a.path,"path",true) || "."},signal));};
     const observe=()=>host.withSessionLock===undefined?sample():host.withSessionLock(id,sample);
-    let current=await observe(), absent=false; yield {kind:"ready"};
-    while(!signal.aborted) {
-      await new Promise<void>(resolve=>{const timer=setTimeout(done,750);function done(){clearTimeout(timer);signal.removeEventListener("abort",done);resolve();}signal.addEventListener("abort",done,{once:true});});
-      if(signal.aborted)return;
-      try { const next=await observe(); if(absent || next.version!==current.version){current=next;absent=false;yield {kind:"change",change:{absolutePath:next.absolutePath,version:next.version}};} }
-      catch(error){if(signal.aborted)return;if(error instanceof WorkspaceRemoteError&&error.code==="workspace-file/not-found"){if(!absent){absent=true;yield{kind:"change",change:{absolutePath:current.absolutePath,absent:true}};}continue;}throw error;}
+    let current: Record<string, unknown> | undefined, absent = false;
+    while (!signal.aborted) {
+      try {
+        const next = await observe();
+        if (signal.aborted) return;
+        if (!current) {
+          current = next;
+          yield { kind: "ready" };
+        } else if (absent || next.version !== current.version) {
+          current = next;
+          absent = false;
+          yield { kind: "change", change: { absolutePath: next.absolutePath, version: next.version } };
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        if (!(error instanceof WorkspaceRemoteError)) throw error;
+        if (current && error.code === "workspace-file/not-found") {
+          if (!absent) {
+            absent = true;
+            yield { kind: "change", change: { absolutePath: current.absolutePath, absent: true } };
+          }
+        } else if (error.code !== "workspace-file/changed") throw error;
+        // Discard a mid-scan edit. Sample again on the normal watch interval.
+      }
+      if (signal.aborted) return;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(done, 750);
+        function done() {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        }
+        signal.addEventListener("abort", done, { once: true });
+      });
     }
   }
   return {endpoints,call,stream};

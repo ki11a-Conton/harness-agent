@@ -15,6 +15,8 @@ export interface ExecOutcome {
   truncated: boolean;
   durationMs: number;
   error?: string;
+  /** The process tree could not be confirmed stopped. Independent of diagnostic text. */
+  cleanupFailed?: true;
   /** E3-09: typed denial when the sandbox backend refuses the execution. */
   denial?: { code: string; reason: string };
   /** E3-09: when true, the process ran WITHOUT OS-level confinement (insecure
@@ -417,6 +419,7 @@ function collect(
       clearTimeout(timer);
       clearTimeout(drainTimer);
       for (const l of listeners) l();
+      if (cleanupError !== undefined) o.cleanupFailed = true;
       resolve(o);
     };
 

@@ -1,12 +1,13 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   newAgentId, newSessionId, newToolCallId, newTurnId,
   type ToolExecutionContext, type ToolResult,
 } from "@ar/contracts";
 import { ManagedCommands, ManagedCommandOrchestrator, type ManagedCommandRecord } from "./managed-commands.js";
+import { ProcessExecutor } from "./process/executor.js";
 import { ToolRegistry } from "./registry.js";
 import { createProductionTools } from "./production-tools.js";
 
@@ -56,7 +57,15 @@ async function fixture(options: { rejectTerminal?: boolean; suspendAdmission?: b
   });
   const registry = new ToolRegistry();
   for (const tool of createProductionTools({ networkMode: "deny", availableTools: () => [] })) registry.register(tool);
-  for (const tool of manager.tools()) registry.register(tool);
+  const pollEntered = gate(), cancelEntered = gate();
+  for (const tool of manager.tools()) {
+    if (tool.name !== "exec_poll" && tool.name !== "exec_cancel") registry.register(tool);
+    else registry.register({ ...tool, execute: async (args, ctx) => {
+      const result = tool.execute(args, ctx);
+      (tool.name === "exec_poll" ? pollEntered : cancelEntered).release();
+      return result;
+    } });
+  }
   const orchestrator = new ManagedCommandOrchestrator({ registry, workspaceRoot: root }, manager);
   const call = async (name: string, args: Record<string, unknown>, ctx = context): Promise<ToolResult<any>> => {
     const id = newToolCallId();
@@ -85,7 +94,7 @@ async function fixture(options: { rejectTerminal?: boolean; suspendAdmission?: b
     throw new Error("managed command did not settle");
   };
   return { root, cwd, context, other, manager, call, start, poll, journal, verify, terminalSave, settled,
-    admission, terminal, delegateCalls: () => delegateCalls };
+    owner, pollEntered, cancelEntered, admission, terminal, delegateCalls: () => delegateCalls };
 }
 
 it.each([0, 7])("does not publish exit %i or release workspace/verification before terminal journaling", async (exitCode) => {
@@ -158,4 +167,88 @@ it("journals a deadline exhausted during admission before releasing the workspac
   expect((await f.settled(id)).output.state).toBe("timed_out");
   expect((await f.journal())[0]?.state).toBe("timed_out");
   expect(await readFile(join(f.cwd, "must-not-spawn")).catch(() => null)).toBe(null);
+});
+
+it("an interrupted poll preserves its token and undelivered output for the next call", async () => {
+  const f = await fixture();
+  const start = await f.start("process.stdout.write('RETAIN_中文')");
+  const jobId = start.output.jobId;
+  await f.terminalSave();
+  const poll = new AbortController();
+  const pending = f.call("exec_poll", { jobId, waitMs: 1500, pollToken: 0 }, { ...f.context, signal: poll.signal });
+  await f.pollEntered.pending;
+  poll.abort();
+  // Cancel only the observation. The journal and command are independently owned.
+  const interrupted = await pending;
+  expect(interrupted.status).toBe("cancelled");
+  expect(interrupted.output).toBeUndefined();
+  const jobs = await f.call("exec_jobs", {});
+  expect(jobs.output.jobs[0]).toMatchObject({ pollToken: 0, nextCursor: 0 });
+  f.terminal.release();
+  const result = await f.call("exec_poll", { jobId, waitMs: 3000, pollToken: 0 });
+  expect(result.output).toMatchObject({ state: "succeeded", pollToken: 1 });
+  expect(result.output.chunks.map((chunk: { text: string }) => chunk.text).join("")).toBe("RETAIN_中文");
+  expect((await f.poll(jobId)).output.chunks).toEqual([]);
+  expect((await f.verify()).passed).toBe(true);
+});
+
+it.each(["pending", "settled"])("a late cancel cannot reclassify owner cancellation while the journal is %s", async phase => {
+  const f = await fixture();
+  const jobId = (await f.start("setInterval(() => {}, 1000)")).output.jobId;
+  f.owner.abort();
+  await f.terminalSave();
+  const ctx = { ...f.context, signal: new AbortController().signal };
+  if (phase === "settled") {
+    f.terminal.release();
+    expect((await f.call("exec_poll", { jobId, waitMs: 1000 }, ctx)).output.state).toBe("cancelled");
+  }
+  expect((await f.verify()).passed).toBe(false);
+  const cancel = f.call("exec_cancel", { jobId }, ctx);
+  await f.cancelEntered.pending;
+  f.terminal.release();
+  expect((await cancel).output.state).toBe("cancelled");
+  expect((await f.journal())[0]?.state).toBe("cancelled");
+  expect((await f.verify()).passed).toBe(false);
+  expect(f.delegateCalls()).toBe(0);
+});
+
+it.each(["process-tree termination failed", "descendants still running"])("unconfirmed cleanup respects the terminal journal for %s", async error => {
+  const f = await fixture();
+  const outcome = {
+    status: "error" as const, exitCode: null, stdout: "", stderr: "", truncated: false,
+    durationMs: 1, error, cleanupFailed: true as const,
+  };
+  const run = vi.spyOn(ProcessExecutor.prototype, "runArgv").mockResolvedValueOnce(outcome);
+  try {
+    const id = (await f.start("process.exit(0)")).output.jobId;
+    await f.terminalSave();
+    expect(await f.poll(id)).toMatchObject({ status: "success", output: { state: "running" } });
+    expect((await f.verify()).passed).toBe(false);
+    f.terminal.release();
+    expect(await f.settled(id)).toMatchObject({ status: "failed", output: { state: "unknown" } });
+    expect((await f.call("write_file", { path: "blocked", content: "bad" })).status).toBe("denied");
+    expect((await f.verify()).passed).toBe(false);
+    await expect(f.manager.close()).rejects.toThrow("reconciliation required");
+  } finally {
+    run.mockRestore();
+  }
+});
+
+it("an interrupted cancel waits for cleanup without consuming the next observation", async () => {
+  const f = await fixture();
+  const jobId = (await f.start("setInterval(() => {}, 1000)")).output.jobId;
+  const controller = new AbortController();
+  let returned = false;
+  const pending = f.call("exec_cancel", { jobId }, { ...f.context, signal: controller.signal })
+    .then(result => { returned = true; return result; });
+  await f.cancelEntered.pending;
+  await f.terminalSave();
+  controller.abort();
+  expect((await f.verify()).passed).toBe(false);
+  expect(returned).toBe(false);
+  f.terminal.release();
+  expect((await pending).status).toBe("cancelled");
+  const retry = await f.call("exec_poll", { jobId, pollToken: 0 });
+  expect(retry.output).toMatchObject({ state: "cancelled", pollToken: 1 });
+  expect((await f.verify()).passed).toBe(true);
 });

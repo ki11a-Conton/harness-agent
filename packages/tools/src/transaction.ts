@@ -209,7 +209,7 @@ export class WorkspaceChangeTransaction {
     const actual = await this.checkedPath(p);
     let stat;
     try {
-      stat = await fs.lstat(actual);
+      stat = await fs.lstat(actual, { bigint: true });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return { exists: false };
       throw err;
@@ -217,13 +217,21 @@ export class WorkspaceChangeTransaction {
     if (!stat.isFile()) throw new NotAFileError(p);
     const file = await fs.open(actual, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
     try {
-      const opened = await file.stat();
+      const opened = await file.stat({ bigint: true });
       if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) throw new NotAFileError(p);
+      const sameVersion = (other: typeof opened) =>
+        other.dev === opened.dev && other.ino === opened.ino && other.mode === opened.mode &&
+        other.size === opened.size && other.mtimeNs === opened.mtimeNs && other.ctimeNs === opened.ctimeNs;
       const bytes = await file.readFile();
       const content = bytes.toString(this.encoding);
       if (!Buffer.from(content, this.encoding).equals(bytes)) throw new Error(`transaction cannot losslessly decode ${p} as ${this.encoding}`);
       await this.checkedPath(p);
-      return { exists: true, content, bytes: bytes.length, mode: opened.mode & 0o777 };
+      // Recheck the path as well as the open file. A rename can leave the
+      // descriptor readable even though rollback would target a different file.
+      const linked = await fs.lstat(actual, { bigint: true });
+      if (!sameVersion(stat) || !sameVersion(linked) || BigInt(bytes.length) !== opened.size)
+        throw new Error(`transaction source changed during snapshot: ${p}`);
+      return { exists: true, content, bytes: bytes.length, mode: Number(opened.mode & 0o777n) };
     } finally { await file.close(); }
   }
 

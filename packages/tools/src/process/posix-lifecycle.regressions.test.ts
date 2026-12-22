@@ -118,6 +118,7 @@ describe.runIf(process.platform !== "win32")("POSIX process lifecycle", () => {
       const outcome = await pending;
       expect(pid).toBeDefined();
       expect(outcome.status).toBe("error");
+      expect(outcome.cleanupFailed).toBe(true);
       expect(outcome.error).toContain("process-tree termination failed: fixture group signal denied");
       expect(outcome.exitCode).toBeNull();
       expect(JSON.parse(outcome.stdout)).toEqual({ pid, text: "stdout 中文🙂" });

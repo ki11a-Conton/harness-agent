@@ -243,7 +243,10 @@ export const execTool: ToolDefinition<ExecInput, ExecOutput> = {
           error: errorInfo((outcome.denial?.code ?? "SANDBOX_BACKEND_DENIED") as ErrorCode, outcome.denial?.reason ?? outcome.error ?? "execution denied by sandbox backend"),
         };
       default:
-        return { status: "failed", output: base, error: errorInfo("PROCESS_ERROR", outcome.error) };
+        return {
+          status: "failed", output: base, error: errorInfo("PROCESS_ERROR", outcome.error),
+          ...(outcome.cleanupFailed ? { metadata: { cleanupFailed: true } } : {}),
+        };
     }
   },
 };

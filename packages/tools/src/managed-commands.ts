@@ -361,8 +361,10 @@ export class ManagedCommands {
           sideEffect: false,
           retry: "safe" as const,
         },
-        execute: (args: z.infer<typeof authorizedHandle>) =>
-          this.operate(args, false),
+        execute: (
+          args: z.infer<typeof authorizedHandle>,
+          ctx: ToolExecutionContext,
+        ) => this.operate(args, false, ctx.signal),
       },
       {
         name: "exec_cancel",
@@ -371,8 +373,10 @@ export class ManagedCommands {
         inputSchema: authorizedHandle,
         risk: "elevated",
         metadata: { ...metadata, name: "exec_cancel" },
-        execute: (args: z.infer<typeof authorizedHandle>) =>
-          this.operate(args, true),
+        execute: (
+          args: z.infer<typeof authorizedHandle>,
+          ctx: ToolExecutionContext,
+        ) => this.operate(args, true, ctx.signal),
       },
       {
         name: "exec_jobs",
@@ -545,10 +549,7 @@ export class ManagedCommands {
           narrowed,
         );
         const status = job.result.status;
-        const cleanupFailed = /termination|taskkill|cleanup/i.test(
-          job.result.error?.message ?? "",
-        );
-        job.record.state = cleanupFailed
+        job.record.state = job.result.metadata?.cleanupFailed === true
           ? "unknown"
           : status === "success" && job.result.output?.exitCode === 0
             ? "succeeded"
@@ -592,10 +593,12 @@ export class ManagedCommands {
     // The per-call link is only for the admission operation. The owner link and
     // absolute command timer above intentionally survive its finally block.
     try {
-      await this.wait(job, yieldMs);
+      await this.wait(job, yieldMs, call.signal);
+      if (call.signal.aborted) return { status: "cancelled" };
+      const result = this.deliver(job);
+      if (result.status !== "success") return result;
       return {
-        status: "success",
-        output: this.deliver(job),
+        ...result,
         evidence: [
           {
             type: "command",
@@ -609,18 +612,22 @@ export class ManagedCommands {
       call.signal.removeEventListener("abort", abortCall);
     }
   }
-  private async wait(job: Job, ms: number): Promise<void> {
-    if (!ms || this.state(job) !== "running") return;
+  private async wait(job: Job, ms: number, signal: AbortSignal): Promise<void> {
+    if (!ms || signal.aborted || this.state(job) !== "running") return;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let wake!: () => void;
     try {
       await Promise.race([
         job.done,
         new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, ms);
+          wake = resolve;
+          timer = setTimeout(wake, ms);
+          signal.addEventListener("abort", wake, { once: true });
         }),
       ]);
     } finally {
       clearTimeout(timer);
+      signal.removeEventListener("abort", wake);
     }
   }
   private snapshot(job: Job, cursor: number) {
@@ -637,15 +644,28 @@ export class ManagedCommands {
       ...(job.supersededBy ? { supersededBy: job.supersededBy } : {}),
     };
   }
-  private deliver(job: Job, cursor = job.delivered) {
-    const result = this.snapshot(job, cursor);
-    job.delivered = Math.max(job.delivered, result.nextCursor);
-    return result;
+  private deliver(job: Job, cursor = job.delivered): ToolResult {
+    const output = this.snapshot(job, cursor);
+    job.delivered = Math.max(job.delivered, output.nextCursor);
+    if (output.state === "unknown")
+      return {
+        status: "failed",
+        output,
+        error:
+          job.result?.error ??
+          errorInfo(
+            "PROCESS_ERROR",
+            "managed cleanup/outcome is unconfirmed; reconcile before continuing",
+          ),
+      };
+    return { status: "success", output };
   }
   private async operate(
     args: z.infer<typeof handle>,
     cancel: boolean,
+    signal: AbortSignal,
   ): Promise<ToolResult> {
+    if (signal.aborted) return { status: "cancelled" };
     const job = this.lookup(args.jobId);
     if (job.busy) return denial("another operation already owns this job");
     if (args.pollToken !== undefined && args.pollToken !== job.pollToken)
@@ -657,24 +677,18 @@ export class ManagedCommands {
     job.busy = true;
     try {
       if (cancel) {
-        job.explicitCancel = true;
-        job.controller.abort();
+        // Only the call initiating shutdown can explain a cancelled exit.
+        // Terminal outcomes may still look running while the journal flushes.
+        if (job.record.state === "running" && !job.controller.signal.aborted) {
+          job.explicitCancel = true;
+          job.controller.abort();
+        }
         await job.done;
-      } else await this.wait(job, args.waitMs);
+      } else await this.wait(job, args.waitMs, signal);
+      // An interrupted observation has no recipient for its cursor or bytes.
+      if (signal.aborted) return { status: "cancelled" };
       job.pollToken++;
-      const output = this.deliver(job, args.cursor);
-      if (job.record.state === "unknown")
-        return {
-          status: "failed",
-          output,
-          error:
-            job.result?.error ??
-            errorInfo(
-              "PROCESS_ERROR",
-              "managed cleanup/outcome is unconfirmed; reconcile before continuing",
-            ),
-        };
-      return { status: "success", output };
+      return this.deliver(job, args.cursor);
     } finally {
       job.busy = false;
     }
