@@ -758,6 +758,10 @@ export class ManagedCommands {
       j.controller.abort();
     }
     await Promise.all(matching.map((j) => j.done));
+    // close() owns the final snapshot once it starts. A late turn cleanup
+    // must not enqueue a snapshot of other settled jobs behind that write,
+    // or discard the recovery journal after a failed close.
+    if (this.closing) return this.closing;
     // Preserve unknown entries and their workspace barrier for reconciliation.
     for (const j of matching)
       if (j.record.state !== "unknown") {

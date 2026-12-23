@@ -9,7 +9,7 @@ import { newEventId, newPromptId, type SandboxPolicy } from "@ar/contracts";
 import { unzipSync, strFromU8 } from "fflate";
 import { createHostTools } from "./host-tools.js";
 import { createFilesService, workspaceMkdirTool, workspaceReadTool } from "./files.js";
-import { createWorkspaceService } from "./workspace.js";
+import { createWorkspaceMetadataStore, createWorkspaceService } from "./workspace.js";
 import { createTerminalService } from "./terminal.js";
 import { createDeliverablesService } from "./deliverables.js";
 
@@ -365,4 +365,40 @@ it("the real Web file service routes bounded pages through the orchestrator and 
   expect(await s.files.call("workspaceFiles/read", { ...base, range: { offset: 100_002, limit: 3 } }, s.signal)).toMatchObject({ text: "last", lines: 1, eof: true });
   await writeFile(join(s.cwd, "many-lines.txt"), "visible\n" + "ghp_" + "a".repeat(36));
   await expect(s.files.call("workspaceFiles/read", { ...base, range: { offset: 1, limit: 1 } }, s.signal)).rejects.toMatchObject({ code: "gateway/forbidden" });
+});
+
+it("rejects oversized UTF-8 workspace updates without replacing the last readable revision", async () => {
+  const s = await setup();
+  const store = createWorkspaceMetadataStore(s.host);
+  const saved = await store.update(doc => doc.pinnedSessionIds.push("kept"), s.signal);
+  const before = await readFile(store.path, "utf8");
+  const tooLarge = "中".repeat(Math.ceil(8 * 1024 * 1024 / 3));
+  await expect(store.update(doc => doc.archivedSessionIds.push(tooLarge), s.signal).then(() => "saved"))
+    .rejects.toThrow(/size|too large|exceeds/i);
+  expect(await readFile(store.path, "utf8")).toBe(before);
+  expect(await createWorkspaceMetadataStore(s.host).read(s.signal)).toEqual(saved);
+  expect((await store.update(doc => doc.pinnedSessionIds.push("next"), s.signal)).revision).toBe(saved.revision + 1);
+});
+
+it("serializes workspace updates across two service instances using the same registry", async () => {
+  const s = await setup();
+  const operations: string[] = [];
+  const store = (name: string) => createWorkspaceMetadataStore({
+    ...s.host,
+    async executeHostTool(...args) {
+      operations.push(name + ":" + args[1].name);
+      return s.host.executeHostTool(...args);
+    },
+  });
+  const a = store("a"), b = store("b");
+  const results = await Promise.allSettled([
+    a.update(doc => doc.pinnedSessionIds.push("a"), s.signal),
+    b.update(doc => doc.pinnedSessionIds.push("b"), s.signal),
+  ]);
+  expect(operations).toEqual([
+    "a:web_workspace_metadata_read", "a:web_workspace_metadata_write",
+    "b:web_workspace_metadata_read", "b:web_workspace_metadata_write",
+  ]);
+  expect(results.map(r => r.status)).toEqual(["fulfilled", "fulfilled"]);
+  expect(await createWorkspaceMetadataStore(s.host).read(s.signal)).toMatchObject({ revision: 2, pinnedSessionIds: ["a", "b"] });
 });

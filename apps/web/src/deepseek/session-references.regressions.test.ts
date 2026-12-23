@@ -223,3 +223,20 @@ it("fork history carries the visible mention, not its model snapshot, even in re
   expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("Blueberry checklist");
   expect((await page(branch)).records.slice(0, history.records.length)).toEqual(history.records);
 });
+
+it("bounds UTF-8 reference excerpts including markers without splitting characters", async () => {
+  const s = await setup(), source = await s.create(), target = await s.create();
+  await s.prompt(source, "ab" + "汉🙂".repeat(600));
+  await s.prompt(source, "b" + "汉🙂".repeat(600), "more");
+  const refs = createSessionReferences(s.harness, async () => undefined);
+  const { text } = await refs.prepare(target, [{ text: sessionMention(source, "notes"), references: true }], s.signal);
+  const [snapshot] = JSON.parse(text.split("\n").at(-2)!) as Array<{
+    truncated: boolean; messages: Array<{ text: string }>;
+  }>;
+  const excerpts = snapshot!.messages.map(m => m.text);
+  expect(snapshot!.truncated).toBe(true);
+  expect(excerpts.join("")).toContain("[truncated]");
+  expect(excerpts.join("")).not.toContain("\uFFFD");
+  expect(Math.max(...excerpts.map(t => Buffer.byteLength(t)))).toBeLessThanOrEqual(3000);
+  expect(Buffer.byteLength(excerpts.join(""))).toBeLessThanOrEqual(6000);
+});

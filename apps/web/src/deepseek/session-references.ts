@@ -24,7 +24,16 @@ function parse(text: string) {
   if (references.size > 4) fail("session/reference-limit", "At most four session snapshots may be referenced per message");
   return { rendered, references };
 }
-const clip = (text: string, bytes: number) => Buffer.byteLength(text) <= bytes ? text : Buffer.from(text).subarray(0, bytes).toString("utf8") + "… [truncated]";
+const truncationMarker = "… [truncated]";
+const markerBytes = Buffer.byteLength(truncationMarker);
+function clip(text: string, bytes: number): string | undefined {
+  if (Buffer.byteLength(text) <= bytes) return text;
+  if (bytes < markerBytes) return undefined;
+  // Buffer.write stops at a complete code point even when only a few bytes remain.
+  const prefix = Buffer.alloc(bytes - markerBytes);
+  const length = prefix.write(text, "utf8");
+  return prefix.toString("utf8", 0, length) + truncationMarker;
+}
 export function createSessionReferences(harness: Harness, titleOf: (id: string, signal: AbortSignal) => Promise<string | undefined>) {
   async function owned(id: string) {
     const session = await harness.store.getSession(id as SessionId);
@@ -62,17 +71,19 @@ export function createSessionReferences(harness: Harness, titleOf: (id: string, 
       for (const [sourceId, label] of references) {
         signal.throwIfAborted(); if (sourceId === id) fail("session/reference-self", "A session cannot reference itself");
         const source = await owned(sourceId), messages = await harness.store.listMessages(source.id);
-        const visible = messages.filter(message => message.contextCheckpoint === undefined && (message.role === "user" || message.role === "assistant")).slice(-20);
-        let remaining = 6000;
-        const retained = visible.slice().reverse().flatMap(message => {
+        const visible = messages.filter(message => message.contextCheckpoint === undefined && (message.role === "user" || message.role === "assistant"));
+        let remaining = 6000, clipped = false;
+        const retained = visible.slice(-20).reverse().flatMap(message => {
           if (remaining <= 0) return [];
-          const content = clip(message.content, Math.min(remaining, 3000)); remaining -= Buffer.byteLength(content);
+          const content = clip(message.content, Math.min(remaining, 3000));
+          if (content === undefined) { remaining = 0; return []; }
+          clipped ||= content !== message.content;
+          remaining -= Buffer.byteLength(content);
           return [{ role: message.role, text: content, messageId: message.id }];
         }).reverse();
+        const omittedMessages = visible.length - retained.length;
         snapshots.push({ sessionId: source.id, label, capturedUpdatedAt: source.updatedAt,
-          omittedMessages: messages.filter(message => message.contextCheckpoint === undefined && (message.role === "user" || message.role === "assistant")).length - retained.length,
-          truncated: remaining < 0 || visible.some(message => Buffer.byteLength(message.content) > 3000) || retained.length < visible.length
-            || messages.filter(message => message.role === "user" || message.role === "assistant").length > visible.length, messages: retained });
+          omittedMessages, truncated: clipped || omittedMessages > 0, messages: retained });
       }
       signal.throwIfAborted();
       const json = JSON.stringify(snapshots).replace(/[<>&]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);

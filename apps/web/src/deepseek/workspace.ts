@@ -1,4 +1,4 @@
-import { atomicReplace } from "@ar/store-integrity";
+import { atomicReplace, withLock } from "@ar/store-integrity";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import type { Harness } from "@ar/harness";
 import type { SessionId, ToolDefinition, ToolResult } from "@ar/contracts";
+import { readMetadataFile } from "./metadata-file.js";
 import { exact, inside, record, text, toolValue, WorkspaceRemoteError, workspaceReadTool, type WorkspaceFileHost } from "./files.js";
 
 export interface WorkspaceView { workspaceId:string; path:string; title:string; sessionIds:string[]; createdAt:string; updatedAt:string }
@@ -18,6 +19,7 @@ export interface WorkspaceHost extends WorkspaceFileHost {
   sessionActivity?(sessionId:string,signal:AbortSignal):Promise<Array<{kind:string;items?:Array<{id:string;label?:string}>}>>;
   stopSessionActivity?(sessionId:string,signal:AbortSignal):Promise<void>;
 }
+const maxWorkspaceBytes = 8 * 1024 * 1024;
 const empty = ():WorkspaceDocument => ({version:1,revision:0,items:[],archivedSessionIds:[],pinnedSessionIds:[]});
 const documentSchema=z.object({version:z.literal(1),revision:z.number().int().nonnegative(),items:z.array(z.object({workspaceId:z.string().min(1),path:z.string().min(1),title:z.string().min(1),sessionIds:z.array(z.string()),createdAt:z.string().datetime(),updatedAt:z.string().datetime()}).strict()),archivedSessionIds:z.array(z.string()),pinnedSessionIds:z.array(z.string())}).strict();
 
@@ -25,6 +27,15 @@ const documentSchema=z.object({version:z.literal(1),revision:z.number().int().no
 export function createWorkspaceMetadataStore(host:WorkspaceHost) {
   const path=resolve(host.dataDir ?? host.cwd,"deepseek","workspace-metadata.json");
   let memory=empty(); let chain=Promise.resolve();
+  const lockKey = "web-workspace-metadata:" + (process.platform === "win32" ? path.toLowerCase() : path);
+  // Multiple service instances may share one file. Keep read, mutation,
+  // revision check and replacement in the same process-wide critical section.
+  function serialized(run: () => Promise<WorkspaceDocument>): Promise<WorkspaceDocument> {
+    if (host.dataDir !== undefined) return withLock(lockKey, run);
+    const result = chain.then(run);
+    chain = result.then(() => {}, () => {});
+    return result;
+  }
   async function directory(signal:AbortSignal,create=false) {
     signal.throwIfAborted();
     const root=await realpath(host.dataDir ?? host.cwd);
@@ -41,18 +52,20 @@ export function createWorkspaceMetadataStore(host:WorkspaceHost) {
     try {
       await directory(signal);
       const file=await open(path,constants.O_RDONLY | (process.platform==="win32" ? 0:constants.O_NOFOLLOW|constants.O_NONBLOCK));
-      try { const info=await file.stat();if(!info.isFile()||info.size>8*1024*1024)throw new Error("Invalid workspace metadata file");const raw=await file.readFile({encoding:"utf8",signal});return documentSchema.parse(JSON.parse(raw)); }
+      try { return documentSchema.parse(await readMetadataFile(file, maxWorkspaceBytes, "Workspace metadata", signal)); }
       finally{await file.close();}
     }catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return empty();throw error;}
   }
   async function save(document:WorkspaceDocument,signal:AbortSignal) {
+    const encoded = JSON.stringify(document);
+    if (Buffer.byteLength(encoded) > maxWorkspaceBytes) throw new Error("Workspace metadata exceeds its bounded storage policy");
     if(host.dataDir===undefined){signal.throwIfAborted();memory=structuredClone(document);return;}
     await directory(signal,true);
     try{if((await lstat(path)).isSymbolicLink())throw new Error("Workspace metadata file is a symlink");}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;}
     const temporary=`${path}.${randomUUID()}.tmp`;
     try {
       const file=await open(temporary,"wx",0o600);
-      try{await file.writeFile(JSON.stringify(document));await file.sync();}finally{await file.close();}
+      try{await file.writeFile(encoded);await file.sync();}finally{await file.close();}
       signal.throwIfAborted();await directory(signal);await atomicReplace(temporary,path,signal);
       if(process.platform!=="win32"){const handle=await open(dirname(path),"r");try{await handle.sync();}finally{await handle.close();}}
     }finally{await unlink(temporary).catch(error=>{if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;});}
@@ -67,9 +80,16 @@ export function createWorkspaceMetadataStore(host:WorkspaceHost) {
   }
   return {
     path,tools:[read,write],
-    async read(signal:AbortSignal){await chain;return invoke(read,{},signal);},
+    async read(signal:AbortSignal){return serialized(() => invoke(read, {}, signal));},
     async update(mutate:(document:WorkspaceDocument)=>void,signal:AbortSignal):Promise<WorkspaceDocument>{
-      const result=chain.then(async()=>{signal.throwIfAborted();const current=await invoke(read,{},signal);const expectedRevision=current.revision;mutate(current);current.revision++;return invoke(write,{expectedRevision,document:current},signal);});chain=result.then(()=>{},()=>{});return result;
+      return serialized(async () => {
+        signal.throwIfAborted();
+        const current = await invoke(read, {}, signal);
+        const expectedRevision = current.revision;
+        mutate(current);
+        current.revision++;
+        return invoke(write, { expectedRevision, document: current }, signal);
+      });
     }
   };
 }

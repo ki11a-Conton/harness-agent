@@ -603,6 +603,10 @@ it.each([
   ["job.go", "package job\nfunc (j Job) Run() int {\n  return 1\n}\n", 4, 2, 4, "Run"],
   ["view.tsx", "export const Run = () => (\n  <p>hello</p>\n);\nconst x = 9", 2, 1, 3, "Run"],
   ["job.cjs", "exports.run = function() {\n  return [1].map(n => n + 1);\n};\nexports.value = 0", 2, 1, 3, "run"],
+  ["literal.js", "function make() {\n  return {\n    run: n => {\n      return n + 1;\n    },\n    other: () => 0,\n  };\n}", 4, 3, 5, "run"],
+  ["checked.ts", "export const run = ((x: number) => {\n  return x + 1;\n}) satisfies Unary;\nconst y = 2;", 2, 1, 3, "run"],
+  ["wrapped.ts", "const load = (/* doc */ function() {\n  return 1;\n}) as Fn;\nconst y = 2;", 2, 1, 3, "load"],
+  ["wrapped.js", "function outer() {\n  const xs = [1].map((n => {\n    return n;\n  }));\n}", 3, 1, 5, "outer"],
   ["nested.js", "function outer() {\n  function inner() {\n\n    return 1;\n  }\n}", 3, 2, 5, "inner"],
 ] as const)("scopeLine handles %s declarations without adjacent source", async (path, source, scopeLine, startLine, endLine, name) => {
   await fs.writeFile(join(cwd, path), source);

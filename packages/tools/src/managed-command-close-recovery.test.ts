@@ -11,7 +11,7 @@ import { TaskVerifier } from "./verification/task-verifier.js";
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const clean of cleanups.splice(0).reverse()) await clean(); });
 
-async function fixture() {
+async function fixture(onDrain?: () => Promise<void>) {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "managed-close-recovery-")));
   cleanups.push(() => rm(cwd, { recursive: true, force: true }));
   const journal = join(cwd, "journal.json");
@@ -28,7 +28,8 @@ async function fixture() {
       maxJobMs: 5000,
       resolveAuthority: async (ctx) => ({ signal: ctx.signal, deadlineAt: Date.now() + 10000 }),
       save: async (records) => {
-        if (refuseDrain && records.length === 0) throw new Error("final-journal-write-failed");
+        if (records.length === 0) await onDrain?.();
+        if (refuseDrain && records.length === 0) { refuseDrain = false; throw new Error("final-journal-write-failed"); }
         await writeFile(journal, JSON.stringify(records));
         for (const record of records) lastSaved.set(record.id, record.state);
       },
@@ -109,6 +110,7 @@ it("refuses to acknowledge a clean close if the final journal write fails", asyn
   expect(durable).toHaveLength(1); expect(durable[0]?.state).toBe("succeeded");
   f.failFinalWrite();
   await expect(before.manager.close()).rejects.toThrow("final-journal-write-failed");
+  await expect(before.manager.endOwner(f.context.sessionId, f.context.turnId!)).rejects.toThrow("final-journal-write-failed");
   expect(await f.saved()).toEqual(durable);
   const recovered = f.create(await f.saved());
   expect((await recovered.start("require('node:fs').writeFileSync('replay','bad')")).status).toBe("denied");
@@ -133,4 +135,25 @@ it("retains unknown recovery records and their workspace/verification barriers a
   });
   expect(report.passed).toBe(false); expect(verificationRan).toBe(false);
   await expect(readFile(join(f.cwd, "replay"))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("a concurrent turn cleanup cannot put settled jobs back after the close journal drains", async () => {
+  let draining!: () => void, resume!: () => void;
+  const started = new Promise<void>(done => { draining = done; });
+  const gate = new Promise<void>(done => { resume = done; });
+  const f = await fixture(async () => { draining(); await gate; });
+  const before = f.create();
+  try {
+    const job = await before.start("console.log('done')");
+    expect((await before.settled(job.output.jobId)).output?.state).toBe("succeeded");
+    const close = before.manager.close();
+    await started;
+    // Another turn that never started a command also calls endOwner.
+    const ending = before.manager.endOwner(f.context.sessionId, newTurnId());
+    resume();
+    await Promise.all([close, ending]);
+  } finally { resume(); }
+  expect(await f.saved()).toEqual([]);
+  const after = f.create(await f.saved());
+  expect((await after.call("write_file", { path: "after-restart", content: "ok" })).status).toBe("success");
 });

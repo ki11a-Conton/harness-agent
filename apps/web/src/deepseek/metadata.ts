@@ -3,6 +3,7 @@ import { atomicReplace } from "@ar/store-integrity";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { readMetadataFile } from "./metadata-file.js";
 import { feedbackHistorySchema, type FeedbackHistory } from "./feedback-records.js";
 import { controlsSchema, type SessionControls } from "./controls-state.js";
 
@@ -34,6 +35,7 @@ export interface AnswerContinuation {
 }
 interface Document { version: 1; sessions: Record<string, SessionMetadata> }
 
+const maxSessionBytes = 32 * 1024 * 1024;
 const stores = new Map<string, SessionMetadataStore>();
 const emptySession = (): SessionMetadata => ({ revision: 0, requests: {}, answers: {} });
 
@@ -80,6 +82,7 @@ export class SessionMetadataStore {
       }
       mutate(current);
       current.revision += 1;
+      validateSession(current);
       document.sessions[sessionId] = current;
       await this.save(document);
       return structuredClone(current);
@@ -94,32 +97,10 @@ export class SessionMetadataStore {
       const file = await open(this.path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
       let raw: unknown;
       try {
-        const stat = await file.stat();
-        if (!stat.isFile() || stat.size > 32 * 1024 * 1024) throw new Error("Session metadata is not a bounded regular file");
-        raw = JSON.parse(await file.readFile("utf8"));
+        raw = await readMetadataFile(file, maxSessionBytes, "Session metadata");
       } finally { await file.close(); }
       if (!record(raw) || raw.version !== 1 || !record(raw.sessions)) throw new Error("Invalid session metadata document");
-      for (const value of Object.values(raw.sessions)) {
-        if (!record(value) || !Number.isSafeInteger(value.revision) || Number(value.revision) < 0
-          || (value.title !== undefined && typeof value.title !== "string") || !record(value.requests) || !record(value.answers)) {
-          throw new Error("Invalid session metadata row");
-        }
-        for (const receipt of Object.values(value.requests)) {
-          if (!record(receipt) || typeof receipt.fingerprint !== "string" || typeof receipt.text !== "string"
-            || (receipt.mode !== "queue" && receipt.mode !== "steer") || !Number.isFinite(receipt.startedAt)
-            || !Array.isArray(receipt.beforePromptIds) || receipt.beforePromptIds.some(id => typeof id !== "string")
-            || (receipt.status !== "admitting" && receipt.status !== "accepted")
-            || (receipt.promptId !== undefined && typeof receipt.promptId !== "string")) throw new Error("Invalid prompt receipt");
-        }
-        for (const answer of Object.values(value.answers)) {
-          if (!record(answer) || typeof answer.turnId !== "string" || !Number.isSafeInteger(answer.afterSequence)
-            || !["claimed", "started", "settled"].includes(String(answer.status))) throw new Error("Invalid answer continuation");
-        }
-        if (value.feedback !== undefined && !feedbackHistorySchema.safeParse(value.feedback).success) throw new Error("Invalid feedback history");
-        if (value.controls !== undefined && !controlsSchema.safeParse(value.controls).success) throw new Error("Invalid session controls");
-        if (value.displayTexts !== undefined && (!record(value.displayTexts) || Object.entries(value.displayTexts).some(([hash, text]) =>
-          !/^[a-f0-9]{64}$/.test(hash) || typeof text !== "string" || text.length > 64000))) throw new Error("Invalid session display text");
-      }
+      for (const value of Object.values(raw.sessions)) validateSession(value);
       return raw as unknown as Document;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, sessions: {} };
@@ -129,7 +110,7 @@ export class SessionMetadataStore {
 
   private async save(document: Document): Promise<void> {
     const encoded = JSON.stringify(document);
-    if (Buffer.byteLength(encoded) > 32 * 1024 * 1024) throw new Error("Session metadata exceeds its bounded storage policy");
+    if (Buffer.byteLength(encoded) > maxSessionBytes) throw new Error("Session metadata exceeds its bounded storage policy");
     if (this.path === undefined) { this.memory = structuredClone(document); return; }
     const directory = dirname(this.path);
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -152,4 +133,26 @@ export class SessionMetadataStore {
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateSession(value: unknown): void {
+  if (!record(value) || !Number.isSafeInteger(value.revision) || Number(value.revision) < 0
+    || (value.title !== undefined && typeof value.title !== "string") || !record(value.requests) || !record(value.answers)) {
+    throw new Error("Invalid session metadata row");
+  }
+  for (const receipt of Object.values(value.requests)) {
+    if (!record(receipt) || typeof receipt.fingerprint !== "string" || typeof receipt.text !== "string"
+      || (receipt.mode !== "queue" && receipt.mode !== "steer") || !Number.isFinite(receipt.startedAt)
+      || !Array.isArray(receipt.beforePromptIds) || receipt.beforePromptIds.some(id => typeof id !== "string")
+      || (receipt.status !== "admitting" && receipt.status !== "accepted")
+      || (receipt.promptId !== undefined && typeof receipt.promptId !== "string")) throw new Error("Invalid prompt receipt");
+  }
+  for (const answer of Object.values(value.answers)) {
+    if (!record(answer) || typeof answer.turnId !== "string" || !Number.isSafeInteger(answer.afterSequence)
+      || !["claimed", "started", "settled"].includes(String(answer.status))) throw new Error("Invalid answer continuation");
+  }
+  if (value.feedback !== undefined && !feedbackHistorySchema.safeParse(value.feedback).success) throw new Error("Invalid feedback history");
+  if (value.controls !== undefined && !controlsSchema.safeParse(value.controls).success) throw new Error("Invalid session controls");
+  if (value.displayTexts !== undefined && (!record(value.displayTexts) || Object.entries(value.displayTexts).some(([hash, text]) =>
+    !/^[a-f0-9]{64}$/.test(hash) || typeof text !== "string" || text.length > 64000))) throw new Error("Invalid session display text");
 }

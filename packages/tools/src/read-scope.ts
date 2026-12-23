@@ -26,16 +26,32 @@ const definitions = new Set([
 ]);
 const callable = new Set(["arrow_function", "function_expression", "generator_function"]);
 
+const expressionWrappers = new Set(["parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"]);
+
+// Follow only transparent JS/TS wrappers. A call, sequence or conditional
+// expression can contain callbacks without actually binding them here.
+function boundCallable(value: Node | null): Node | undefined {
+  for (let depth = 0; value && depth <= 160; depth++) {
+    if (callable.has(value.type)) return value;
+    if (!expressionWrappers.has(value.type)) return undefined;
+    let inner = value.firstNamedChild;
+    while (inner?.type === "comment") inner = inner.nextNamedSibling;
+    value = inner;
+  }
+  return undefined;
+}
+
 // Keep the binding of a JS callback assigned to a variable, field or export.
 // An anonymous callback passed to map(), for example, stays in the surrounding function.
 function describe(node: Node, range: LineRange): Declaration | undefined {
   let kind = node.type;
   let name = node.childForFieldName(kind === "impl_item" ? "type" : "name");
   if (!definitions.has(kind)) {
-    if (!["variable_declarator", "assignment_expression", "field_definition", "public_field_definition"].includes(kind))
+    if (!["variable_declarator", "assignment_expression", "field_definition", "public_field_definition", "pair"].includes(kind))
       return undefined;
-    const value = node.childForFieldName(kind === "assignment_expression" ? "right" : "value");
-    if (!value || !callable.has(value.type)) return undefined;
+    const value = boundCallable(node.childForFieldName(kind === "assignment_expression" ? "right" : "value"));
+    if (!value) return undefined;
+    if (kind === "pair") name = node.childForFieldName("key");
     const left = node.childForFieldName("left");
     name ??= left?.childForFieldName("property") ?? left ?? node.childForFieldName("property");
     kind = value.type;
