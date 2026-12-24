@@ -2,13 +2,14 @@ import type { FileHandle } from "node:fs/promises";
 import type { Node } from "@vscode/tree-sitter-wasm";
 import { fileSha256 } from "./file-coordination.js";
 import type { LineRange } from "./read-ranges.js";
-import { readSourceLines } from "./read-source.js";
+import { isScopeName, readSourceLines } from "./read-source.js";
 import { DEFAULT_READ_BYTES, DEFAULT_READ_LINES } from "./read-window.js";
 import { syntaxLanguageForFile, withSyntaxTree } from "./syntax-parser.js";
 
 interface Declaration extends LineRange { kind: string; name?: string }
 export interface ScopeExcerpt extends LineRange {
   scopeLine: number;
+  scopeSymbol?: string;
   scope: Declaration;
   parents: Declaration[];
   truncated: boolean;
@@ -24,6 +25,7 @@ const definitions = new Set([
   "class_definition", "function_definition", "function_item", "struct_item", "enum_item", "trait_item",
   "impl_item", "mod_item", "method_declaration", "type_spec",
 ]);
+const bindings = new Set(["variable_declarator", "assignment_expression", "field_definition", "public_field_definition", "pair"]);
 const callable = new Set(["arrow_function", "function_expression", "generator_function"]);
 
 const expressionWrappers = new Set(["parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"]);
@@ -45,10 +47,9 @@ function boundCallable(value: Node | null): Node | undefined {
 // An anonymous callback passed to map(), for example, stays in the surrounding function.
 function describe(node: Node, range: LineRange): Declaration | undefined {
   let kind = node.type;
+  if (!definitions.has(kind) && !bindings.has(kind)) return undefined;
   let name = node.childForFieldName(kind === "impl_item" ? "type" : "name");
   if (!definitions.has(kind)) {
-    if (!["variable_declarator", "assignment_expression", "field_definition", "public_field_definition", "pair"].includes(kind))
-      return undefined;
     const value = boundCallable(node.childForFieldName(kind === "assignment_expression" ? "right" : "value"));
     if (!value) return undefined;
     if (kind === "pair") name = node.childForFieldName("key");
@@ -56,14 +57,57 @@ function describe(node: Node, range: LineRange): Declaration | undefined {
     name ??= left?.childForFieldName("property") ?? left ?? node.childForFieldName("property");
     kind = value.type;
   }
-  const id = name && name.endIndex - name.startIndex <= 80 ? name.text : "";
-  return { ...range, kind, ...(/^#?[$_\p{ID_Start}][$_\p{ID_Continue}]*$/u.test(id) ? { name: id } : {}) };
+  const id = identifier(name);
+  return { ...range, kind, ...(id ? { name: id } : {}) };
 }
 
-function declarationsAt(root: Node, line: number, signal: AbortSignal, deadline: number): Declaration[] {
-  if (root.hasError) throw new Error("Cannot resolve scopeLine in a file with syntax errors. Use offset/limit.");
+function identifier(node: Node | null): string | undefined {
+  const id = node && node.endIndex - node.startIndex <= 80 ? node.text : "";
+  return isScopeName(id) ? id : undefined;
+}
+
+// An object binding qualifies its members without making the object itself
+// a scopeLine target. An anonymous object still separates its members from
+// outer names. Track at most three owner segments for a four-part selector.
+function pushOwner(path: Array<string | undefined>, node: Node): void {
+  let owner: Node | null = null;
+  if (node.type === "object") {
+    let parent = node.parent;
+    while (parent && expressionWrappers.has(parent.type)) parent = parent.parent;
+    if (parent && bindings.has(parent.type)) {
+      const field = parent.type === "pair" ? "key" : parent.type === "assignment_expression" ? "left" : "name";
+      owner = parent.childForFieldName(field) ?? parent.childForFieldName("property");
+    }
+  } else if (node.type === "assignment_expression") {
+    const left = node.childForFieldName("left");
+    if (left?.type !== "member_expression") return;
+    owner = left.childForFieldName("object");
+  } else return;
+  const parts: Array<string | undefined> = [];
+  while (owner?.type === "member_expression" && parts.length < 3) {
+    parts.push(identifier(owner.childForFieldName("property")));
+    owner = owner.childForFieldName("object");
+  }
+  if (parts.length < 3) parts.push(identifier(owner));
+  path.push(...parts.reverse());
+}
+
+export interface AmbiguousScope {
+  ambiguous: true;
+  candidateLines: number[];
+  more: boolean;
+}
+
+function declarationsAt(root: Node, selector: number | string, signal: AbortSignal, deadline: number): Declaration[] | AmbiguousScope {
+  const line = typeof selector === "number" ? selector : undefined;
+  const names = typeof selector === "string" ? selector.split(".").reverse() : undefined;
+  if (root.hasError) throw new Error("Cannot resolve " + (names ? "scopeSymbol" : "scopeLine") + " in a file with syntax errors. Use offset/limit.");
   let remaining = 50_000;
-  function visit(outer: Node, depth: number): Declaration[] {
+  const ancestors: Declaration[] = [];
+  const path: Array<string | undefined> = [];
+  const candidates: number[] = [];
+  let selected: Declaration[] = [];
+  function visit(outer: Node, depth: number): void {
     signal.throwIfAborted();
     if (depth > 160 || performance.now() > deadline) throw new Error("Scope traversal limit reached. Use offset/limit.");
     // Include decorators and exports even when they start before the declaration.
@@ -73,20 +117,40 @@ function declarationsAt(root: Node, line: number, signal: AbortSignal, deadline:
     if ((node.type === "lexical_declaration" || node.type === "variable_declaration") && node.namedChildCount === 1)
       node = node.namedChild(0) ?? node;
     if ((remaining -= node.namedChildCount) < 0) throw new Error("Scope traversal limit reached. Use offset/limit.");
-    let branch: Declaration[] = [];
-    for (const child of node.namedChildren) {
-      if (!child || child.startPosition.row >= line) break;
-      if (lastLine(child) < line) continue;
-      const found = visit(child, depth + 1);
-      if (!found.length) continue;
-      if (branch.length) throw new Error("Multiple declarations share scopeLine. Use offset/limit or ranges.");
-      branch = found;
-    }
     const declaration = describe(node, { startLine: outer.startPosition.row + 1, endLine: lastLine(outer) });
-    if (declaration) branch.push(declaration);
-    return branch;
+    const pathLength = path.length;
+    if (names && names.length > 1 && (node.type === "object" || declaration)) pushOwner(path, node);
+    if (declaration) {
+      ancestors.push(declaration);
+      if (names) {
+        path.push(declaration.name);
+        if (names.every((name, i) => path.at(-1 - i) === name)) {
+          candidates.push(declaration.startLine);
+          if (candidates.length === 1) selected = ancestors.slice(-5).reverse();
+        }
+      } else {
+        // Every declaration on a single line must be nested in the previous
+        // one. Siblings on the same line cannot be disambiguated by position.
+        if (selected.length && ancestors.at(-2) !== selected[0])
+          throw new Error("Multiple declarations share scopeLine. Use offset/limit or ranges.");
+        selected = ancestors.slice(-5).reverse();
+      }
+    }
+    for (const child of node.namedChildren) {
+      if (!child || candidates.length > 8) break;
+      if (line !== undefined) {
+        if (child.startPosition.row >= line) break;
+        if (lastLine(child) < line) continue;
+      }
+      visit(child, depth + 1);
+    }
+    if (declaration) ancestors.pop();
+    path.length = pathLength;
   }
-  return visit(root, 0);
+  visit(root, 0);
+  if (candidates.length > 1)
+    return { ambiguous: true, candidateLines: candidates.slice(0, 8), more: candidates.length > 8 };
+  return selected;
 }
 
 // Tree-sitter positions are zero-based and the end position is exclusive.
@@ -96,15 +160,21 @@ function lastLine(node: Node): number {
 }
 
 export async function readScopeFromHandle(handle: FileHandle, path: string, expectedBytes: number, signal: AbortSignal,
-  scopeLine: number, versioned = false, maxBytes = DEFAULT_READ_BYTES): Promise<ScopeExcerpt> {
+  selector: number | string, versioned = false, maxBytes = DEFAULT_READ_BYTES): Promise<ScopeExcerpt | AmbiguousScope> {
   const language = syntaxLanguageForFile(path);
-  if (!language) throw new Error("scopeLine supports JS/TS, JSX/TSX, Python, Rust and Go. Use offset/limit for other files.");
-  const { raw, text, line, excerpt, bytes } = await readSourceLines(handle, expectedBytes, signal, "scopeLine");
-  if (scopeLine > raw.length) throw new Error("scopeLine is past the last file line. Recheck the location.");
-  const [scope, ...parents] = await withSyntaxTree(text, language, signal,
-    (root, deadline) => declarationsAt(root, scopeLine, signal, deadline));
+  const mode = typeof selector === "number" ? "scopeLine" : "scopeSymbol";
+  if (!language) throw new Error(mode + " supports JS/TS, JSX/TSX, Python, Rust and Go. Use offset/limit for other files.");
+  const { raw, text, line, excerpt, bytes } = await readSourceLines(handle, expectedBytes, signal, mode);
+  if (typeof selector === "number" && selector > raw.length) throw new Error("scopeLine is past the last file line. Recheck the location.");
+  const match = await withSyntaxTree(text, language, signal,
+    (root, deadline) => declarationsAt(root, selector, signal, deadline));
   signal.throwIfAborted();
-  if (!scope) throw new Error("No supported declaration encloses scopeLine. Use offset/limit or ranges.");
+  if ("ambiguous" in match) return match;
+  const [scope, ...parents] = match;
+  if (!scope) throw new Error(typeof selector === "string"
+    ? "No supported declaration matches scopeSymbol. Check the name with symbol_search or use scopeLine."
+    : "No supported declaration encloses scopeLine. Use offset/limit or ranges.");
+  const scopeLine = typeof selector === "number" ? selector : scope.startLine;
 
   // Grow a contiguous window around the selected line. Each side stops at
   // its first over-budget neighbor. Count the original LF or CRLF exactly.
@@ -128,7 +198,8 @@ export async function readScopeFromHandle(handle: FileHandle, path: string, expe
   if (startLine > scope.startLine) omittedRanges.push({ startLine: scope.startLine, endLine: startLine - 1 });
   if (endLine < scope.endLine) omittedRanges.push({ startLine: endLine + 1, endLine: scope.endLine });
   return {
-    scopeLine, scope, parents: parents.slice(0, 4), startLine, endLine, truncated: omittedRanges.length > 0,
+    ...(typeof selector === "string" ? { scopeSymbol: selector } : {}),
+    scopeLine, scope, parents, startLine, endLine, truncated: omittedRanges.length > 0,
     ...(omittedRanges.length ? { omittedRanges } : {}),
     bytes: bytes.length, ...(versioned ? { sha256: fileSha256(bytes) } : {}),
     content: excerpt(startLine - 1, endLine),

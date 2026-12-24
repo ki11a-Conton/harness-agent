@@ -5,7 +5,8 @@ import { errorInfo, isNodeErrorCode } from "@ar/contracts";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { fileSha256, FileOperationCancelled, matchesFileSnapshot, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
 import { MAX_READ_PAGE_BYTES, readFileChanged, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
-import type { ScopeExcerpt } from "../read-scope.js";
+import { MAX_SYMBOL_PATH, validScopeSymbol } from "../read-source.js";
+import type { AmbiguousScope, ScopeExcerpt } from "../read-scope.js";
 import { readRangesFromHandle, type LineRange, type RangedRead } from "../read-ranges.js";
 import { MAX_READ_ANCHOR, readAnchorFromHandle, validReadAnchor, type AmbiguousAnchor, type AnchorExcerpt } from "../read-anchor.js";
 import { resolveSearchScope } from "../navigate.js";
@@ -17,6 +18,7 @@ export interface ReadFileInput {
   ranges?: LineRange[];
   anchor?: string;
   scopeLine?: number;
+  scopeSymbol?: string;
   offset?: number;
   limit?: number;
   maxBytes?: number;
@@ -63,16 +65,18 @@ function directoryHint(path: string): string {
 /** read_file: filesystem read tool (VS-001). Enforced via orchestrator sandbox. */
 export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   name: "read_file",
-  description: "Read text (full file up to 16 MiB). versioned=true hashes the entire raw file for conditional edits. "
-    + "For whole-line pages use offset (1-based), limit (<=2000) or maxBytes (<=1048576). scan=window stops early. "
-    + "An oversized first line gives empty content, firstLinePreview.text (<=1024 bytes) and a hint. "
-    + "For ranges, scopeLine or anchor, select just one with optional maxBytes and versioned. "
-    + "scopeLine and anchor require one searchable UTF-8 file up to 256 KiB and 8192 lines.",
+  description: "Read UTF-8 text (full ≤16 MiB). versioned=true hashes all raw bytes for edits. "
+    + "Page by offset (1-based), limit or maxBytes. scan=window stops early. "
+    + "An oversized first line gives empty content and firstLinePreview.text (≤1024 bytes). "
+    + "Or choose one of ranges, anchor, scopeLine, scopeSymbol with optional maxBytes and versioned. "
+    + "Anchors and scopes require a searchable file ≤256 KiB, ≤8192 lines.",
   inputSchema: z.object({ path: z.string().min(1), versioned: z.boolean().optional(),
     scopeLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional().describe(
-      "1-based diagnostic or grep line in JS/TS, JSX/TSX, Python, Rust or Go. Read the enclosing function, method or type. Check omittedRanges for missing lines."),
+      "1-based line inside a function, method or type (JS/TS, JSX/TSX, Python, Rust, Go)."),
+    scopeSymbol: z.string().min(1).max(MAX_SYMBOL_PATH).optional().describe(
+      "Unique declaration, e.g. run or Job.run (1–4 exact names). Same languages as scopeLine."),
     anchor: z.string().min(1).max(MAX_READ_ANCHOR).optional().describe(
-      "Requires versioned=true. Locate a unique exact block of 1–32 whole lines (LF/CRLF equivalent) with up to one neighbor per side."),
+      "Requires versioned=true. Exact block of 1–32 lines (LF/CRLF equivalent), up to one neighbor per side."),
     offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     limit: z.number().int().positive().max(2000).optional(),
     maxBytes: z.number().int().positive().max(MAX_READ_PAGE_BYTES).optional(),
@@ -99,11 +103,13 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
     if (context.signal.aborted) {
       return { status: "cancelled" };
     }
-    if (input.scopeLine !== undefined && (!Number.isSafeInteger(input.scopeLine) || input.scopeLine < 1
+    const scoped = input.scopeLine !== undefined || input.scopeSymbol !== undefined;
+    if (scoped && ((input.scopeLine !== undefined && (!Number.isSafeInteger(input.scopeLine) || input.scopeLine < 1))
+      || (input.scopeSymbol !== undefined && (input.scopeLine !== undefined || !validScopeSymbol(input.scopeSymbol)))
       || input.anchor !== undefined || input.ranges !== undefined || input.offset !== undefined
       || input.limit !== undefined || input.scan !== undefined)) {
       return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR",
-        "Use a positive scopeLine with path and optional versioned and maxBytes only.") };
+        "Use either a positive scopeLine or scopeSymbol (1–4 dot-separated identifiers of up to 80 characters each) with path and optional versioned and maxBytes only.") };
     }
     if (input.anchor !== undefined && (!input.versioned || !validReadAnchor(input.anchor)
       || input.ranges !== undefined || input.offset !== undefined || input.limit !== undefined || input.scan !== undefined)) {
@@ -125,11 +131,11 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
         // Opening a FIFO must not occupy a worker while waiting for a writer.
         // Inspect the opened object, not a path stat that can race a replacement.
         throwIfFileCancelled(context.signal);
-        const searched = input.anchor !== undefined || input.scopeLine !== undefined;
+        const searched = input.anchor !== undefined || scoped;
         if (searched) {
           const scope = await resolveSearchScope(context.cwd, input.path);
           throwIfFileCancelled(context.signal);
-          if (scope?.type !== "file") throw new Error((input.scopeLine !== undefined ? "Scope read" : "Anchor search") + " requires one non-ignored workspace file without symlinks.");
+          if (scope?.type !== "file") throw new Error((scoped ? "Scope read" : "Anchor search") + " requires one non-ignored workspace file without symlinks.");
         }
         const noFollow = searched && process.platform !== "win32" ? constants.O_NOFOLLOW : 0;
         const handle = await open(target, constants.O_RDONLY | noFollow | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
@@ -140,12 +146,12 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           if (!stat.isFile()) throw new Error(stat.isDirectory() ? directoryHint(input.path) : "read_file requires a regular file");
           const paged = input.scan === "window" || input.offset !== undefined || input.limit !== undefined || input.maxBytes !== undefined;
           const expectedBytes = Number(stat.size);
-          let output: ReadFileOutput | AmbiguousAnchor;
-          if (input.scopeLine !== undefined) {
+          let output: ReadFileOutput | AmbiguousAnchor | AmbiguousScope;
+          if (scoped) {
             const { readScopeFromHandle } = await import("../read-scope.js");
             const excerpt = await readScopeFromHandle(handle, target, expectedBytes, context.signal,
-              input.scopeLine, input.versioned, input.maxBytes);
-            output = { path: target, ...excerpt };
+              input.scopeLine ?? input.scopeSymbol!, input.versioned, input.maxBytes);
+            output = "ambiguous" in excerpt ? excerpt : { path: target, ...excerpt };
           } else if (input.anchor !== undefined) {
             const excerpt = await readAnchorFromHandle(handle, expectedBytes, context.signal, input.anchor, input.maxBytes);
             output = "ambiguous" in excerpt ? excerpt : { path: target, ...excerpt };
@@ -169,6 +175,10 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           if (!await matchesFileSnapshot(target, stat)) throw readFileChanged();
           throwIfFileCancelled(context.signal);
           if (typeof output !== "string" && "ambiguous" in output) {
+            if ("candidateLines" in output) {
+              throw new Error("Ambiguous scopeSymbol. Declaration start lines " + JSON.stringify(output.candidateLines)
+                + (output.more ? " and more." : ".") + " Qualify the name (e.g. Job.run) or inspect with scopeLine or ranges.");
+            }
             if (!output.ranges) throw new Error("Anchor is ambiguous. Include additional complete lines or inspect candidates with grep_search.");
             throw new Error("Anchor is ambiguous. To compare candidates, request read_file on the same path without anchor, "
               + `versioned=true, ranges=${JSON.stringify(output.ranges)}. `

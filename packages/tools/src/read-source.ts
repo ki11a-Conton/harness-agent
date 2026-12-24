@@ -4,10 +4,21 @@ import { fileChunks } from "./read-window.js";
 const MAX_SOURCE_BYTES = 256 * 1024;
 const MAX_SOURCE_LINES = 8192;
 
+export const MAX_SYMBOL_PATH = 4 * 80 + 3;
+export function isScopeName(name: string): boolean {
+  return name.length <= 80 && /^#?[$_\p{ID_Start}][$_\p{ID_Continue}]*$/u.test(name);
+}
+
+export function validScopeSymbol(value: string): boolean {
+  if (typeof value !== "string" || value.length > MAX_SYMBOL_PATH) return false;
+  const parts = value.split(".");
+  return parts.length <= 4 && parts.every(isScopeName);
+}
+
 /** An owned, bounded UTF-8 snapshot for reads that need the file's entire structure.
  * Indices are zero-based, with an exclusive end for excerpts. */
 export async function readSourceLines(handle: FileHandle, expectedBytes: number, signal: AbortSignal,
-  mode: "anchor" | "scopeLine") {
+  mode: "anchor" | "scopeLine" | "scopeSymbol") {
   if (expectedBytes > MAX_SOURCE_BYTES) throw new Error(`READ_FILE_TOO_LARGE: ${mode} requires a file up to 256 KiB; use offset/limit.`);
   const bytes = Buffer.allocUnsafe(expectedBytes);
   let offset = 0;
