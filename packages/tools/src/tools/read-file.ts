@@ -6,7 +6,7 @@ import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contr
 import { fileSha256, FileOperationCancelled, matchesFileSnapshot, throwIfFileCancelled, withFileLock } from "../file-coordination.js";
 import { MAX_READ_PAGE_BYTES, readFileChanged, readWindowFromHandle, type ReadWindow, type ScannedReadWindow } from "../read-window.js";
 import { MAX_SYMBOL_PATH, validScopeSymbol } from "../read-source.js";
-import type { AmbiguousScope, ScopeExcerpt } from "../read-scope.js";
+import type { ScopeProblem, ScopeExcerpt, SymbolExcerpts } from "../read-scope.js";
 import { readRangesFromHandle, type LineRange, type RangedRead } from "../read-ranges.js";
 import { MAX_READ_ANCHOR, readAnchorFromHandle, validReadAnchor, type AmbiguousAnchor, type AnchorExcerpt } from "../read-anchor.js";
 import { resolveSearchScope } from "../navigate.js";
@@ -19,6 +19,7 @@ export interface ReadFileInput {
   anchor?: string;
   scopeLine?: number;
   scopeSymbol?: string;
+  scopeSymbols?: string[];
   offset?: number;
   limit?: number;
   maxBytes?: number;
@@ -27,7 +28,7 @@ export interface ReadFileInput {
 export interface VersionedFileOutput { path: string; content: string; sha256: string; bytes: number }
 export interface PagedFileOutput extends ReadWindow { path: string; bytes: number; sha256?: string }
 export type WindowedFileOutput = { path: string } & Extract<ScannedReadWindow, { scanComplete: boolean }>;
-type ReadFileOutput = string | VersionedFileOutput | PagedFileOutput | WindowedFileOutput | ((RangedRead | AnchorExcerpt | ScopeExcerpt) & { path: string });
+type ReadFileOutput = string | VersionedFileOutput | PagedFileOutput | WindowedFileOutput | ((RangedRead | AnchorExcerpt | ScopeExcerpt | SymbolExcerpts) & { path: string });
 /** Full legacy reads retain their shape, but cannot allocate unbounded files. */
 export const MAX_FULL_READ_BYTES = 16 * 1024 * 1024;
 
@@ -65,18 +66,18 @@ function directoryHint(path: string): string {
 /** read_file: filesystem read tool (VS-001). Enforced via orchestrator sandbox. */
 export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   name: "read_file",
-  description: "Read UTF-8 text (full ≤16 MiB). versioned=true hashes all raw bytes for edits. "
-    + "Page by offset (1-based), limit or maxBytes. scan=window stops early. "
-    + "An oversized first line gives empty content and firstLinePreview.text (≤1024 bytes). "
-    + "Or choose one of ranges, anchor, scopeLine, scopeSymbol with optional maxBytes and versioned. "
-    + "Anchors and scopes require a searchable file ≤256 KiB, ≤8192 lines.",
+  description: "UTF-8 (full ≤16 MiB). versioned=true hashes all bytes. Page via offset/limit/maxBytes. scan=window stops early. "
+    + "Oversized first line gives firstLinePreview.text. Or pick one selector with optional versioned/maxBytes. "
+    + "Anchors/scopes need searchable files ≤256 KiB, ≤8192 lines.",
   inputSchema: z.object({ path: z.string().min(1), versioned: z.boolean().optional(),
     scopeLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional().describe(
-      "1-based line inside a function, method or type (JS/TS, JSX/TSX, Python, Rust, Go)."),
+      "Enclosing declaration at line (1-based). Scopes support JS/TS(X), Python, Rust, Go."),
     scopeSymbol: z.string().min(1).max(MAX_SYMBOL_PATH).optional().describe(
-      "Unique declaration, e.g. run or Job.run (1–4 exact names). Same languages as scopeLine."),
+      "Unique declaration, e.g. run or Job.run (1–4 parts)."),
+    scopeSymbols: z.array(z.string().min(1).max(MAX_SYMBOL_PATH)).min(2).max(8).optional().describe(
+      "2–8 distinct scopeSymbol names. scopes follow request order, merged ranges follow source order. All must resolve and fit."),
     anchor: z.string().min(1).max(MAX_READ_ANCHOR).optional().describe(
-      "Requires versioned=true. Exact block of 1–32 lines (LF/CRLF equivalent), up to one neighbor per side."),
+      "Exact 1–32 lines, LF/CRLF equivalent. Requires versioned=true."),
     offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     limit: z.number().int().positive().max(2000).optional(),
     maxBytes: z.number().int().positive().max(MAX_READ_PAGE_BYTES).optional(),
@@ -84,8 +85,8 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
       startLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
       endLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     }).refine(range => range.endLine >= range.startLine, "endLine must be at least startLine"))
-      .min(1).max(16).optional().describe("1–16 existing 1-based inclusive ranges. Overlaps merge in source order under a shared byte cap."),
-    scan: z.enum(["window"]).optional().describe("No versioned=true. Whole-file counts are omitted when scanComplete=false."),
+      .min(1).max(16).optional().describe("1-based inclusive. Merge overlaps in source order, shared byte cap."),
+    scan: z.enum(["window"]).optional().describe("No versioned=true or total counts."),
   }),
   risk: "readonly",
   metadata: {
@@ -103,13 +104,17 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
     if (context.signal.aborted) {
       return { status: "cancelled" };
     }
-    const scoped = input.scopeLine !== undefined || input.scopeSymbol !== undefined;
-    if (scoped && ((input.scopeLine !== undefined && (!Number.isSafeInteger(input.scopeLine) || input.scopeLine < 1))
-      || (input.scopeSymbol !== undefined && (input.scopeLine !== undefined || !validScopeSymbol(input.scopeSymbol)))
+    const { scopeLine, scopeSymbol, scopeSymbols } = input;
+    const scopeCount = [scopeLine, scopeSymbol, scopeSymbols].filter(value => value !== undefined).length;
+    const scoped = scopeCount > 0;
+    if (scoped && (scopeCount !== 1 || (scopeLine !== undefined && (!Number.isSafeInteger(scopeLine) || scopeLine < 1))
+      || (scopeSymbol !== undefined && !validScopeSymbol(scopeSymbol))
+      || (scopeSymbols !== undefined && (!Array.isArray(scopeSymbols) || scopeSymbols.length < 2 || scopeSymbols.length > 8
+        || new Set(scopeSymbols).size !== scopeSymbols.length || !scopeSymbols.every(validScopeSymbol)))
       || input.anchor !== undefined || input.ranges !== undefined || input.offset !== undefined
       || input.limit !== undefined || input.scan !== undefined)) {
       return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR",
-        "Use either a positive scopeLine or scopeSymbol (1–4 dot-separated identifiers of up to 80 characters each) with path and optional versioned and maxBytes only.") };
+        "Use one positive scopeLine, scopeSymbol or scopeSymbols (2–8 distinct names). Each name has 1–4 dot-separated identifiers of up to 80 characters each. Only path, versioned and maxBytes may accompany a scope.") };
     }
     if (input.anchor !== undefined && (!input.versioned || !validReadAnchor(input.anchor)
       || input.ranges !== undefined || input.offset !== undefined || input.limit !== undefined || input.scan !== undefined)) {
@@ -146,12 +151,12 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           if (!stat.isFile()) throw new Error(stat.isDirectory() ? directoryHint(input.path) : "read_file requires a regular file");
           const paged = input.scan === "window" || input.offset !== undefined || input.limit !== undefined || input.maxBytes !== undefined;
           const expectedBytes = Number(stat.size);
-          let output: ReadFileOutput | AmbiguousAnchor | AmbiguousScope;
+          let output: ReadFileOutput | AmbiguousAnchor | ScopeProblem;
           if (scoped) {
             const { readScopeFromHandle } = await import("../read-scope.js");
             const excerpt = await readScopeFromHandle(handle, target, expectedBytes, context.signal,
-              input.scopeLine ?? input.scopeSymbol!, input.versioned, input.maxBytes);
-            output = "ambiguous" in excerpt ? excerpt : { path: target, ...excerpt };
+              scopeLine ?? scopeSymbol ?? scopeSymbols!, input.versioned, input.maxBytes);
+            output = "scopeError" in excerpt ? excerpt : { path: target, ...excerpt };
           } else if (input.anchor !== undefined) {
             const excerpt = await readAnchorFromHandle(handle, expectedBytes, context.signal, input.anchor, input.maxBytes);
             output = "ambiguous" in excerpt ? excerpt : { path: target, ...excerpt };
@@ -174,11 +179,8 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           if (searched && (await resolveSearchScope(context.cwd, input.path))?.type !== "file") throw readFileChanged();
           if (!await matchesFileSnapshot(target, stat)) throw readFileChanged();
           throwIfFileCancelled(context.signal);
+          if (typeof output !== "string" && "scopeError" in output) throw new Error(output.scopeError);
           if (typeof output !== "string" && "ambiguous" in output) {
-            if ("candidateLines" in output) {
-              throw new Error("Ambiguous scopeSymbol. Declaration start lines " + JSON.stringify(output.candidateLines)
-                + (output.more ? " and more." : ".") + " Qualify the name (e.g. Job.run) or inspect with scopeLine or ranges.");
-            }
             if (!output.ranges) throw new Error("Anchor is ambiguous. Include additional complete lines or inspect candidates with grep_search.");
             throw new Error("Anchor is ambiguous. To compare candidates, request read_file on the same path without anchor, "
               + `versioned=true, ranges=${JSON.stringify(output.ranges)}. `

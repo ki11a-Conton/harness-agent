@@ -18,7 +18,7 @@ export function validScopeSymbol(value: string): boolean {
 /** An owned, bounded UTF-8 snapshot for reads that need the file's entire structure.
  * Indices are zero-based, with an exclusive end for excerpts. */
 export async function readSourceLines(handle: FileHandle, expectedBytes: number, signal: AbortSignal,
-  mode: "anchor" | "scopeLine" | "scopeSymbol") {
+  mode: "anchor" | "scopeLine" | "scopeSymbol" | "scopeSymbols") {
   if (expectedBytes > MAX_SOURCE_BYTES) throw new Error(`READ_FILE_TOO_LARGE: ${mode} requires a file up to 256 KiB; use offset/limit.`);
   const bytes = Buffer.allocUnsafe(expectedBytes);
   let offset = 0;

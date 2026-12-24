@@ -10,7 +10,7 @@ export interface RangedRead {
 }
 
 /** Source order lets every excerpt share a single forward scan. */
-function mergeOverlaps(input: readonly LineRange[]): LineRange[] {
+export function mergeOverlaps(input: readonly LineRange[]): LineRange[] {
   const ranges: LineRange[] = [];
   for (const next of [...input].sort((a, b) => a.startLine - b.startLine)) {
     const last = ranges.at(-1);

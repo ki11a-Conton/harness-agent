@@ -1,7 +1,7 @@
 import type { FileHandle } from "node:fs/promises";
 import type { Node } from "@vscode/tree-sitter-wasm";
 import { fileSha256 } from "./file-coordination.js";
-import type { LineRange } from "./read-ranges.js";
+import { mergeOverlaps, type LineRange, type RangedRead } from "./read-ranges.js";
 import { isScopeName, readSourceLines } from "./read-source.js";
 import { DEFAULT_READ_BYTES, DEFAULT_READ_LINES } from "./read-window.js";
 import { syntaxLanguageForFile, withSyntaxTree } from "./syntax-parser.js";
@@ -92,20 +92,28 @@ function pushOwner(path: Array<string | undefined>, node: Node): void {
   path.push(...parts.reverse());
 }
 
-export interface AmbiguousScope {
-  ambiguous: true;
-  candidateLines: number[];
-  more: boolean;
+export interface SymbolExcerpts extends RangedRead {
+  bytes: number;
+  scopes: Array<LineRange & { symbol: string; kind: string }>;
 }
 
-function declarationsAt(root: Node, selector: number | string, signal: AbortSignal, deadline: number): Declaration[] | AmbiguousScope {
+// Defer any hints until the caller has rechecked the path and file identity.
+export interface ScopeProblem { scopeError: string }
+type ScopeSelector = number | string | string[];
+
+function declarationsAt(root: Node, selector: ScopeSelector, signal: AbortSignal, deadline: number): Declaration[][] | ScopeProblem {
   const line = typeof selector === "number" ? selector : undefined;
-  const names = typeof selector === "string" ? selector.split(".").reverse() : undefined;
-  if (root.hasError) throw new Error("Cannot resolve " + (names ? "scopeSymbol" : "scopeLine") + " in a file with syntax errors. Use offset/limit.");
+  const symbols = typeof selector === "string" ? [selector] : Array.isArray(selector) ? selector : [];
+  const queries = symbols.map(symbol => ({
+    names: symbol.split(".").reverse(), candidates: [] as number[], selected: [] as Declaration[],
+  }));
+  const qualified = queries.some(q => q.names.length > 1);
+  if (root.hasError) throw new Error("Cannot resolve " + (Array.isArray(selector) ? "scopeSymbols" : symbols.length ? "scopeSymbol" : "scopeLine")
+    + " in a file with syntax errors. Use offset/limit.");
   let remaining = 50_000;
   const ancestors: Declaration[] = [];
   const path: Array<string | undefined> = [];
-  const candidates: number[] = [];
+  let saturated = 0;
   let selected: Declaration[] = [];
   function visit(outer: Node, depth: number): void {
     signal.throwIfAborted();
@@ -119,14 +127,16 @@ function declarationsAt(root: Node, selector: number | string, signal: AbortSign
     if ((remaining -= node.namedChildCount) < 0) throw new Error("Scope traversal limit reached. Use offset/limit.");
     const declaration = describe(node, { startLine: outer.startPosition.row + 1, endLine: lastLine(outer) });
     const pathLength = path.length;
-    if (names && names.length > 1 && (node.type === "object" || declaration)) pushOwner(path, node);
+    if (qualified && (node.type === "object" || declaration)) pushOwner(path, node);
     if (declaration) {
       ancestors.push(declaration);
-      if (names) {
+      if (queries.length) {
         path.push(declaration.name);
-        if (names.every((name, i) => path.at(-1 - i) === name)) {
-          candidates.push(declaration.startLine);
-          if (candidates.length === 1) selected = ancestors.slice(-5).reverse();
+        for (const query of queries) {
+          if (query.candidates.length > 8 || !query.names.every((name, i) => path.at(-1 - i) === name)) continue;
+          query.candidates.push(declaration.startLine);
+          if (query.candidates.length === 1) query.selected = ancestors.slice(-5).reverse();
+          if (query.candidates.length === 9) saturated++;
         }
       } else {
         // Every declaration on a single line must be nested in the previous
@@ -137,7 +147,9 @@ function declarationsAt(root: Node, selector: number | string, signal: AbortSign
       }
     }
     for (const child of node.namedChildren) {
-      if (!child || candidates.length > 8) break;
+      // Even after one query has enough hints, later declarations may
+      // resolve a different name or invalidate an apparent unique match.
+      if (!child || (queries.length > 0 && saturated === queries.length)) break;
       if (line !== undefined) {
         if (child.startPosition.row >= line) break;
         if (lastLine(child) < line) continue;
@@ -148,9 +160,38 @@ function declarationsAt(root: Node, selector: number | string, signal: AbortSign
     path.length = pathLength;
   }
   visit(root, 0);
-  if (candidates.length > 1)
-    return { ambiguous: true, candidateLines: candidates.slice(0, 8), more: candidates.length > 8 };
-  return selected;
+  if (!queries.length) return [selected];
+  const problems: string[] = [];
+  for (const [index, { candidates }] of queries.entries()) {
+    const label = Array.isArray(selector) ? "scopeSymbols[" + index + "]" : "scopeSymbol";
+    if (!candidates.length) problems.push("No supported declaration matches " + label + ".");
+    if (candidates.length > 1) problems.push("Ambiguous " + label + ". Declaration start lines "
+      + JSON.stringify(candidates.slice(0, 8)) + (candidates.length > 8 ? " and more." : "."));
+  }
+  if (problems.length) return { scopeError: problems.join(" ")
+    + " Check names with symbol_search, qualify them (e.g. Job.run) or inspect with scopeLine or ranges." };
+  return queries.map(query => query.selected);
+}
+
+// Keep request order for the mapping, source order for the text. Complete
+// excerpts share one byte and line budget. Never return a partial batch.
+function symbolExcerpts(symbols: string[], matches: Declaration[][],
+  source: Awaited<ReturnType<typeof readSourceLines>>, versioned: boolean, maxBytes: number): SymbolExcerpts {
+  const scopes = symbols.map((symbol, i) => {
+    const { kind, startLine, endLine } = matches[i]![0]!;
+    return { symbol, kind, startLine, endLine };
+  });
+  const merged = mergeOverlaps(scopes.map(({ startLine, endLine }) => ({ startLine, endLine })));
+  let remainingLines = DEFAULT_READ_LINES, remainingBytes = maxBytes;
+  const ranges = merged.map(({ startLine, endLine }) => {
+    remainingLines -= endLine - startLine + 1;
+    if (remainingLines < 0) throw new Error("Selected declarations exceed " + DEFAULT_READ_LINES + " lines. Split scopeSymbols or use scopeSymbol.");
+    const content = source.excerpt(startLine - 1, endLine);
+    remainingBytes -= Buffer.byteLength(content);
+    if (remainingBytes < 0) throw new Error("Selected declarations exceed maxBytes. Split scopeSymbols or increase maxBytes.");
+    return { startLine, endLine, content };
+  });
+  return { scopes, ranges, bytes: source.bytes.length, ...(versioned ? { sha256: fileSha256(source.bytes) } : {}) };
 }
 
 // Tree-sitter positions are zero-based and the end position is exclusive.
@@ -160,20 +201,20 @@ function lastLine(node: Node): number {
 }
 
 export async function readScopeFromHandle(handle: FileHandle, path: string, expectedBytes: number, signal: AbortSignal,
-  selector: number | string, versioned = false, maxBytes = DEFAULT_READ_BYTES): Promise<ScopeExcerpt | AmbiguousScope> {
+  selector: ScopeSelector, versioned = false, maxBytes = DEFAULT_READ_BYTES): Promise<ScopeExcerpt | SymbolExcerpts | ScopeProblem> {
   const language = syntaxLanguageForFile(path);
-  const mode = typeof selector === "number" ? "scopeLine" : "scopeSymbol";
+  const mode = typeof selector === "number" ? "scopeLine" : Array.isArray(selector) ? "scopeSymbols" : "scopeSymbol";
   if (!language) throw new Error(mode + " supports JS/TS, JSX/TSX, Python, Rust and Go. Use offset/limit for other files.");
-  const { raw, text, line, excerpt, bytes } = await readSourceLines(handle, expectedBytes, signal, mode);
+  const source = await readSourceLines(handle, expectedBytes, signal, mode);
+  const { raw, text, line, excerpt, bytes } = source;
   if (typeof selector === "number" && selector > raw.length) throw new Error("scopeLine is past the last file line. Recheck the location.");
   const match = await withSyntaxTree(text, language, signal,
     (root, deadline) => declarationsAt(root, selector, signal, deadline));
   signal.throwIfAborted();
-  if ("ambiguous" in match) return match;
-  const [scope, ...parents] = match;
-  if (!scope) throw new Error(typeof selector === "string"
-    ? "No supported declaration matches scopeSymbol. Check the name with symbol_search or use scopeLine."
-    : "No supported declaration encloses scopeLine. Use offset/limit or ranges.");
+  if ("scopeError" in match) return match;
+  if (Array.isArray(selector)) return symbolExcerpts(selector, match, source, versioned, maxBytes);
+  const [scope, ...parents] = match[0]!;
+  if (!scope) throw new Error("No supported declaration encloses scopeLine. Use offset/limit or ranges.");
   const scopeLine = typeof selector === "number" ? selector : scope.startLine;
 
   // Grow a contiguous window around the selected line. Each side stops at

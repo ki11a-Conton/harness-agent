@@ -77,3 +77,71 @@ it.each(["grep", "symbol"])("uses %s to read and conditionally edit only the req
     await rm(cwd, { recursive: true, force: true, maxRetries: 8 });
   }
 }, 30000);
+
+it.each([false, true])("reads and edits two methods at one version, concurrent change=%s", async changed => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "ar-scopes-edit-")));
+  const path = "rates.cjs", file = join(cwd, path);
+  const methods = ["  local() { return 500; }", "  express() { return 1200; }"];
+  const source = ["class Rates {", methods[0], "  untouched() { return 9000; }", methods[1], "}",
+    "module.exports = new Rates();", ""].join("\r\n");
+  const external = source.replace("9000", "9001");
+  await writeFile(file, source);
+  await writeFile(join(cwd, "check.cjs"), "const r = require('./rates.cjs'); if (r.local() !== 0 || r.express() !== 700 || r.untouched() !== "
+    + (changed ? "9001" : "9000") + ") process.exit(1);");
+  let step = 0;
+  const read = () => ScriptedModelProvider.toolCall("read_file", {
+    path, scopeSymbols: ["Rates.express", "Rates.local"], versioned: true,
+  });
+  const provider: ModelProvider = {
+    id: "multi-scope-replay",
+    listModels: async () => [{ id: "offline", capabilities: { contextWindowTokens: 128000 } }],
+    createClient: () => ({ async *generate(request) {
+      assertToolProtocol(request.messages);
+      const last = request.messages.filter(message => message.role === "tool").at(-1)?.content ?? "";
+      step++;
+      if (step === 1) {
+        expect(request.tools?.find(t => t.name === "read_file")?.inputSchema.properties).toHaveProperty("scopeSymbols");
+        yield* read();
+      } else if (step === 2 || (changed && step === 4)) {
+        const result = JSON.parse(last);
+        expect(result.sha256).toBe(createHash("sha256").update(step === 2 ? source : external).digest("hex"));
+        expect(result.ranges.map((r: { content: string }) => r.content)).toEqual(methods);
+        expect(last).not.toContain("untouched");
+        if (changed && step === 2) await writeFile(file, external);
+        yield* ScriptedModelProvider.toolCall("edit_file", { path, profile: "strict", expectedSha256: result.sha256,
+          edits: result.ranges.map(({ content }: { content: string }) => ({
+            oldText: content, newText: content.replace(/\d+/, value => String(Number(value) - 500)),
+          })) });
+      } else if (changed && step === 3) {
+        expect(last).toContain("version changed");
+        expect(await readFile(file, "utf8")).toBe(external);
+        yield* read();
+      } else {
+        expect(JSON.parse(last).replacements).toBe(2);
+        yield* ScriptedModelProvider.text("Check the discount on both rates.");
+      }
+    } }),
+  };
+  const harness = await createHarness({
+    cwd, dataDir: join(cwd, ".state"), profile: "test", modelProvider: provider,
+    model: { providerId: provider.id, modelId: "offline" },
+    featureFlags: { skills: false, mcp: false, memory: false, delegation: false, learning: false },
+    task: { id: "two-rates", goal: "Reduce both rates", completionPolicy: { requiresVerification: true, requiresChangedFile: true },
+      verification: [{ kind: "artifact", path, mustChange: true }, { kind: "command", command: process.execPath, args: ["check.cjs"] }] },
+  });
+  try {
+    const session = await harness.runtime.createSession({ agent: harness.agents[0]!, cwd });
+    const turn = await harness.runtime.startTurn(session.id, "In rates.cjs subtract 500 from Rates.local and Rates.express. Preserve all other changes.");
+    const result = await harness.runtime.runTurn(session.id, turn.id, new AbortController().signal);
+    expect(result.status, result.error?.message).toBe("completed");
+    expect(result.grade).toBe("verified_complete");
+    expect(await readFile(file, "utf8")).toBe((changed ? external : source).replace("500", "0").replace("1200", "700"));
+    const events = await harness.events.list(session.id);
+    const pair = ["read_file", "edit_file"];
+    expect(events.filter(e => e.type === "tool.requested").map(e => e.payload.name)).toEqual(changed ? [...pair, ...pair] : pair);
+    expect(events.some(e => e.type === "verification.step_completed" && e.payload.passed === true)).toBe(true);
+  } finally {
+    await harness.close();
+    await rm(cwd, { recursive: true, force: true, maxRetries: 8 });
+  }
+}, 30000);

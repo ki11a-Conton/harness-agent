@@ -502,6 +502,7 @@ it.skipIf(process.platform === "win32")("refuses anchor and scopeLine reads thro
     expect((await invoke({ path, anchor, versioned: true })).status).toBe("failed");
     expect((await invoke({ path, scopeLine: 1, versioned: true })).status).toBe("failed");
     expect((await invoke({ path, scopeSymbol: "job", versioned: true })).status).toBe("failed");
+    expect((await invoke({ path, scopeSymbols: ["job", "other"], versioned: true })).status).toBe("failed");
   }
   expect(meter.handles).toHaveLength(0);
 });
@@ -842,4 +843,111 @@ it("scopeSymbol keeps repeated member assignments ambiguous and respects anonymo
   expect((await invoke({ path, scopeSymbol: "api.call" })).error?.message).toContain("[4,5,6]");
   expect((await invoke({ path, scopeSymbol: "build.api.call" })).error?.message).toContain("[4,5]");
   expect((await invoke({ path, scopeSymbol: "other.api.call" })).output).toMatchObject({ startLine: 6 });
+});
+
+it("scopeSymbols reads distant declarations with one open, one parse and one exact file version", async () => {
+  const path = "rates.ts";
+  const first = "  quote() {\r\n    return '价🙂';\r\n  }";
+  const last = "export const finalFee = () => {\n  return 2;\n};";
+  const source = ["class Standard {", first, "}", "class Other { quote() { return 10; } }",
+    "// unrelated", last, "finalFee();"].join("\r\n");
+  await fs.writeFile(join(cwd, path), source);
+  const syntax = await import("./syntax-parser.js");
+  const parse = vi.spyOn(syntax, "withSyntaxTree");
+  const meter = measureReads();
+  const maxBytes = Buffer.byteLength(first + last);
+  const args = { path, scopeSymbols: ["finalFee", "Standard.quote"], maxBytes, versioned: true };
+  const result = await invoke(args);
+  expect(result.status, result.error?.message).toBe("success");
+  expect(result.output).toMatchObject({
+    scopes: [{ symbol: "finalFee", kind: "arrow_function", startLine: 8, endLine: 10 },
+      { symbol: "Standard.quote", kind: "method_definition", startLine: 2, endLine: 4 }],
+    ranges: [{ content: first, startLine: 2, endLine: 4 }, { content: last, startLine: 8, endLine: 10 }],
+    sha256: createHash("sha256").update(source).digest("hex"), bytes: Buffer.byteLength(source),
+  });
+  expect(JSON.stringify(result.output)).not.toMatch(/unrelated|Other/);
+  expect(meter.bytes()).toBe(Buffer.byteLength(source));
+  expect(meter.handles).toHaveLength(1);
+  expect(meter.handles[0]?.fd).toBe(-1);
+  expect(parse).toHaveBeenCalledTimes(1);
+  const short = await invoke({ ...args, maxBytes: maxBytes - 1 });
+  expect(short.status).toBe("failed");
+  expect(short.error?.message).toContain("maxBytes");
+  expect(short.output).toBeUndefined();
+  expect(short.evidence).toBeUndefined();
+});
+
+it("scopeSymbols counts overlapping declarations once against the byte budget", async () => {
+  const path = "nest.py";
+  const body = "class Carte:\n    @staticmethod\n    def price():\n        return '€'";
+  await fs.writeFile(join(cwd, path), body + "\n\n# unrelated\n");
+  const result = await invoke({ path, scopeSymbols: ["Carte.price", "Carte", "price"], maxBytes: Buffer.byteLength(body) });
+  expect(result.status, result.error?.message).toBe("success");
+  expect(result.output).toMatchObject({ scopes: [
+    { symbol: "Carte.price", startLine: 2, endLine: 4 }, { symbol: "Carte", startLine: 1, endLine: 4 },
+    { symbol: "price", startLine: 2, endLine: 4 }],
+    ranges: [{ content: body, startLine: 1, endLine: 4 }],
+  });
+  expect(result.output).not.toHaveProperty("sha256");
+});
+
+it("scopeSymbols reports every unresolved index without leaking a partial result or stopping after an ambiguous name", async () => {
+  const path = "group.js";
+  const classes = Array.from({ length: 12 }, (_, i) => "class C" + i + " { run() { return 'private'; } }");
+  await fs.writeFile(join(cwd, path), [...classes, "function ok() {}", "function again() {}", "function again() {}"].join("\n"));
+  const result = await invoke({ path, scopeSymbols: ["run", "ok", "missing", "again"], versioned: true });
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toMatch(/scopeSymbols\[0\].*\[1,2,3,4,5,6,7,8\].*more/);
+  expect(result.error?.message).toContain("scopeSymbols[2]");
+  expect(result.error?.message).toMatch(/scopeSymbols\[3\].*\[14,15\]/);
+  expect(result.error?.message).not.toMatch(/scopeSymbols\[1\]|private|function|missing/);
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+});
+
+it("scopeSymbols enforces the combined whole-line cap after merging", async () => {
+  const path = "long.js", args = { path, scopeSymbols: ["outer", "inner", "last"], maxBytes: 65536 };
+  const source = (extra: number) => "function outer() {\n  function inner() {}\n" + "// x\n".repeat(1996 + extra)
+    + "}\n// not selected\nfunction last() {}\n";
+  await fs.writeFile(join(cwd, path), source(0));
+  expect((await invoke(args)).status).toBe("success");
+  await fs.writeFile(join(cwd, path), source(1));
+  const result = await invoke(args);
+  expect(result.error?.message).toContain("2000");
+  expect(result.output).toBeUndefined();
+});
+
+it("scopeSymbols validates the entire request before opening the source", async () => {
+  const path = "jobs.js", scopeSymbols = ["run", "walk"], args = { path, scopeSymbols };
+  await fs.writeFile(join(cwd, path), "function run() {}\nfunction walk() {}\n");
+  await fs.mkdir(join(cwd, "node_modules"));
+  await fs.writeFile(join(cwd, "node_modules", path), "function run() {}\nfunction walk() {}\n");
+  const meter = measureReads();
+  for (const extra of [
+    ...[[], ["run"], ["run", "run"], ["run", "a..b"], ["run", 23], ["walk", "*"], Array.from({ length: 9 }, (_, i) => "a" + i)].map(scopeSymbols => ({ scopeSymbols })),
+    { scopeSymbol: "run" }, { scopeLine: 1 }, { offset: 1 }, { limit: 2 }, { ranges: firstRange },
+    { anchor: "function run() {}", versioned: true }, { scan: "window" },
+  ]) expect((await invoke({ ...args, ...extra })).error?.code).toBe("TOOL_SCHEMA_ERROR");
+  expect((await invoke(args, { deny: true })).status).toBe("denied");
+  expect((await invoke({ ...args, path: "../jobs.js" })).status).toBe("denied");
+  expect((await invoke({ ...args, path: "node_modules/jobs.js" })).status).toBe("failed");
+  expect(meter.handles).toHaveLength(0);
+});
+
+it.each(["change", "cancel", "ambiguous"])("scopeSymbols rechecks the shared snapshot on %s", async action => {
+  const ctrl = new AbortController(), path = "jobs.js", file = join(cwd, path);
+  await fs.writeFile(file, "function run() {}\nfunction walk() {}\n" + (action === "ambiguous" ? "function run() {}" : ""));
+  let done = false;
+  const meter = measureReads(async () => {
+    if (done) return;
+    done = true;
+    if (action === "cancel") ctrl.abort();
+    else { await fs.rename(file, join(cwd, "old.js")); await fs.writeFile(file, "function run() { return 2; }"); }
+  });
+  const result = await invoke({ path, scopeSymbols: ["run", "walk"], versioned: true }, { signal: ctrl.signal });
+  expect(done).toBe(true);
+  expect(result.status).toBe(action === "cancel" ? "cancelled" : "failed");
+  expect(result.error?.message ?? "").not.toContain("[1,3]");
+  expect(result.output).toBeUndefined();
+  expect(meter.handles[0]?.fd).toBe(-1);
 });

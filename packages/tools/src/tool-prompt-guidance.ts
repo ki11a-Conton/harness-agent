@@ -1,7 +1,7 @@
 /** Native operating advice, attached to the same definitions that own schemas.
  * Advice does not grant permissions or change execution semantics. */
 const nativeGuidance: Record<string, string[]> = {
-  read_file: ["Use scopeSymbol for a known name (Job.run), scopeLine for a hit, ranges for distant lines. Check omittedRanges. For edits use versioned=true and retain sha256."],
+  read_file: ["Use scopeSymbol (Job.run), scopeSymbols for several in one file, scopeLine for hits, ranges for lines. Check omittedRanges. Edit with versioned=true and sha256."],
   write_file: ["Create or replace deliberately; preserve unrelated content and use expectedSha256 when changing an existing file."],
   edit_file: ["Anchor focused changes in current content and pass expectedSha256. Use edits:[{oldText,newText},...] for multiple disjoint edits in one file from the SAME versioned read; all anchors match the original snapshot. Merge overlapping edits. For a repeated exact anchor, give the edit startLine from the same versioned read; the text must start once on that line. A successful edit returns sha256 for its written version: use it for the next guarded edit when the relevant content is known. On stale or ambiguous anchors, reread and recalculate. Identical final content is a no-op failure, not progress. The diff is a bounded preview; inspect omitted content before relying on it."],
   search_files: ["Find candidate paths with a narrow pattern before reading contents."],
