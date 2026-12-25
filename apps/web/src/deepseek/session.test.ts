@@ -14,10 +14,10 @@ import { createEventsService } from "./events.js";
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const action of cleanup.splice(0).reverse()) await action(); });
 async function setup(provider: ModelProvider = new ScriptedModelProvider([ScriptedModelProvider.text("actual answer")]),
-  dataStore: "jsonl" | "sqlite" = "jsonl") {
+  dataStore: "jsonl" | "sqlite" = "jsonl", checkpoint = true) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-session-live-")));
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
-  const harness = await createHarness({ cwd: directory, dataDir: directory, dataStore, profile: "interactive", modelProvider: provider,
+  const harness = await createHarness({ cwd: directory, dataDir: directory, dataStore, profile: "interactive", ...(checkpoint ? {} : { featureFlags: { checkpoint: false } }), modelProvider: provider,
     model: { providerId: provider.id, modelId: "scripted-model" } });
   cleanup.push(() => harness.close());
   const rpc = createRuntimeRpc(harness.runtime, { sessionService: harness.sessionService, sessions: harness.sessions,
@@ -374,6 +374,83 @@ it("an answer published before the pause checkpoint finishes waits for the origi
     expect(provider.calls).toHaveLength(2); expect(await stack.harness.store.listTurns(stack.id)).toHaveLength(1);
     expect((await stack.harness.store.listMessages(stack.id)).filter(message => message.askId === ask.id)).toHaveLength(1);
   } finally { release(); }
+});
+
+it.each([["jsonl", false], ["jsonl", true], ["sqlite", true]] as const)("%s (checkpoint %s): the official waterfall notices a waiting status committed after its journal/cache snapshot", async (dataStore, checkpoint) => {
+  const provider = new ScriptedModelProvider([
+    ScriptedModelProvider.toolCall("ask_user", { question: "Choose", reason: "choice_required", options: ["yes"] }),
+    ScriptedModelProvider.text("Resumed original turn"),
+  ]);
+  const stack = await setup(provider, dataStore, checkpoint), update = stack.harness.store.updateTurn.bind(stack.harness.store);
+  const list = stack.harness.events.list.bind(stack.harness.events);
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+  const updateSpy = vi.spyOn(stack.harness.store, "updateTurn").mockImplementation(async turn => {
+    if (turn.status === "waiting_for_user") { entered(); await gate; }
+    return update(turn);
+  });
+  let releaseCheckpoint!: () => void, savingCheckpoint!: () => void;
+  const checkpointGate = new Promise<void>(resolve => { releaseCheckpoint = resolve; });
+  const checkpointReady = new Promise<void>(resolve => { savingCheckpoint = resolve; });
+  const checkpoints = stack.harness.checkpointStore;
+  const save = checkpoints?.save.bind(checkpoints);
+  const saveSpy = checkpoints && vi.spyOn(checkpoints, "save").mockImplementation(async value => {
+    if (value.phase === "waiting_user") { savingCheckpoint(); await checkpointGate; }
+    return save!(value);
+  });
+  const controller = new AbortController();
+  const stream = stack.service.stream("$events", {}, controller.signal)[Symbol.asyncIterator]();
+  let pump: Promise<void> | undefined, restoreTail: (() => void) | undefined;
+  try {
+    await stack.call("session/prompt", send(stack.id)); await ready;
+    const ask = (await stack.harness.askUserStore!.listPending(stack.id))[0]!;
+    expect((await stack.harness.store.getTurn(ask.turnId!))?.status).toBe("running");
+    const journal = await list(stack.id), waiting = journal.findLast(event => event.type === "ask.turn_waiting");
+    expect(waiting?.payload.askId).toBe(ask.id);
+    const watermark = journal.at(-1)!.sequence;
+    let cachePolls = 0;
+    const tailSpy = vi.spyOn(stack.harness.events, "list").mockImplementation(async (id, options) => {
+      const rows = await list(id, options);
+      if (id === stack.id && options?.afterSequence === watermark && options.limit === 1 && rows.length === 0) cachePolls++;
+      return rows;
+    });
+    restoreTail = () => tailSpy.mockRestore();
+    const opened = (await stream.next()).value as { clientId: string };
+    const frames: Array<{ type: string; event?: string; eventId?: string; request?: { questions?: Array<{ id: string }> } }> = [];
+    pump = (async () => {
+      try { for (;;) { const frame = await stream.next(); if (frame.done) break; frames.push(frame.value as typeof frames[number]); } }
+      catch (error) { if (!controller.signal.aborted) throw error; }
+    })();
+    // Force the real cache to have seen the complete waiting event while the
+    // real durable turn is still running. No synthetic RPC result is returned.
+    await expect.poll(() => cachePolls, { timeout: 10000 }).toBeGreaterThanOrEqual(2);
+    expect(frames.filter(frame => frame.event === "user-questions/request")).toHaveLength(0);
+    release();
+    await eventually(() => stack.harness.store.getTurn(ask.turnId!), turn => turn?.status === "waiting_for_user");
+    // Default deployments next save a checkpoint (its journal event will
+    // eventually wake the old cache), but that IO can be slow. Without an
+    // optional checkpoint store there is no such later event at all.
+    if (checkpoint) await checkpointReady;
+    expect((await list(stack.id)).at(-1)!.sequence).toBe(watermark);
+    const afterCommit = cachePolls;
+    await expect.poll(() => cachePolls, { timeout: 10000 }).toBeGreaterThanOrEqual(afterCommit + 6);
+    const questions = frames.filter(frame => frame.event === "user-questions/request");
+    expect(questions).toMatchObject([{ type: "waterfall", request: { questions: [{ id: ask.id }] } }]);
+    // Answer through the original live generation, with no reload or extra
+    // journal write to unstick the cache. Retry must not duplicate execution.
+    const args = { clientId: opened.clientId, eventId: questions[0]!.eventId,
+      outcome: { kind: "result", value: { answers: [{ id: ask.id, selected: ["yes"] }] } } };
+    const answering = Promise.all([stack.service.call("$events/result", args, stack.signal), stack.service.call("$events/result", args, stack.signal)]);
+    if (checkpoint) expect(provider.calls).toHaveLength(1);
+    releaseCheckpoint(); await answering;
+    await expectAnswerSettled(stack, ask.turnId!);
+    expect(provider.calls).toHaveLength(2);
+    expect(await stack.harness.store.listTurns(stack.id)).toHaveLength(1);
+    expect((await stack.harness.store.listMessages(stack.id)).filter(message => message.askId === ask.id)).toHaveLength(1);
+    expect((await stack.harness.store.listMessages(stack.id)).filter(message => message.content === "Resumed original turn")).toHaveLength(1);
+  } finally {
+    release(); releaseCheckpoint(); controller.abort(); await pump; await stream.return?.(); restoreTail?.(); updateSpy.mockRestore(); saveSpy?.mockRestore();
+  }
 });
 
 it("cancelling a published question before its waiting status commits terminalizes the actual original turn", async () => {
