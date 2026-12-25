@@ -1,3 +1,4 @@
+import { RECEIPT_REVIEW_ADVICE, RECEIPT_REVIEW_POLICY, RECEIPT_REVIEW_PREFIX } from "./receipt-review.js";
 import { RANGES_GUIDANCE, RANGES_POLICY } from "./diagnostic-ranges.js";
 import { codingEvidence, EVIDENCE_POLICY } from "./coding-evidence.js";
 import { FOCUS_GUIDANCE, FOCUS_POLICY } from "./verification-focus.js";
@@ -11,6 +12,7 @@ import { HANDOFF_ADVICE, HANDOFF_POLICY, HANDOFF_PREFIX, HANDOFF_CHAIN_POLICY, H
 /** Persist actual compiled text, not just an identifier: the existing config
  * fingerprint then rejects silent same-version prompt changes on resume. */
 export interface AgentPromptPolicy {
+  readonly receiptReviewAdvice?: typeof RECEIPT_REVIEW_ADVICE;
   readonly handoffAdvice?: typeof HANDOFF_ADVICE;
   readonly version: string;
   readonly primary: string;
@@ -19,10 +21,14 @@ export interface AgentPromptPolicy {
   readonly readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
 }
 
-const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, HANDOFF_CHAIN_POLICY, RANGES_POLICY, COVERAGE_POLICY, EVIDENCE_POLICY] as const;
+const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, HANDOFF_CHAIN_POLICY, RANGES_POLICY, COVERAGE_POLICY, EVIDENCE_POLICY, RECEIPT_REVIEW_POLICY] as const;
 export type CodingPromptVersion = typeof versions[number];
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
+  if (version === RECEIPT_REVIEW_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    return Object.freeze({ ...base, version, primary: RECEIPT_REVIEW_PREFIX + base.primary, receiptReviewAdvice: RECEIPT_REVIEW_ADVICE });
+  }
   if (version === FOCUS_POLICY || version === HANDOFF_POLICY || version === HANDOFF_CHAIN_POLICY || version === RANGES_POLICY) {
     const base = createCodingPromptPolicy(CODING_PROMPT_V2);
     if (version === HANDOFF_POLICY || version === HANDOFF_CHAIN_POLICY) {

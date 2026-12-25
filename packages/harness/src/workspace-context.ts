@@ -1,3 +1,4 @@
+import { hasExactEditReceipt, RECEIPT_REVIEW_ADVICE, RECEIPT_REVIEW_POLICY, RECEIPT_REVIEW_PREFIX } from "./receipt-review.js";
 import { ContextPipeline } from "@ar/context";
 import { codingEvidence } from "./coding-evidence.js";
 import { diagnosticRangeBlock, RANGES_POLICY } from "./diagnostic-ranges.js";
@@ -5,6 +6,7 @@ import type { ContextPipelineBuildOptions, ContextPipelineDeps, ContextPipelineR
 import { PROGRESS_PREFIX, READ_CYCLE_FEEDBACK, startsReadCycle } from "./read-cycle-feedback.js";
 
 export interface WorkspaceContextDeps extends ContextPipelineDeps {
+  receiptReviewAdvice?: typeof RECEIPT_REVIEW_ADVICE;
   readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
   codingPromptVersion?: string;
   /** Older direct pipeline callers used true to select coding-v2-ranges. */
@@ -28,12 +30,14 @@ export function withWorkspaceContext(systemPrompt: string, cwd: string): string 
  * No shared cwd cache: simultaneous sessions can use different directories. */
 export class WorkspaceContextPipeline extends ContextPipeline {
   private readonly progressEnabled: boolean;
+  private readonly receiptReviewEnabled: boolean;
   private readonly rangeGuidance: string | undefined;
 
   constructor(deps: WorkspaceContextDeps = {}) {
     super(deps);
     const evidence = codingEvidence(deps.codingPromptVersion ?? (deps.diagnosticRanges === true ? RANGES_POLICY : undefined));
     this.rangeGuidance = evidence?.ranges ? evidence.guidance : undefined;
+    this.receiptReviewEnabled = deps.codingPromptVersion === RECEIPT_REVIEW_POLICY && deps.receiptReviewAdvice === RECEIPT_REVIEW_ADVICE;
     this.progressEnabled = deps.readCycleFeedback === READ_CYCLE_FEEDBACK;
   }
 
@@ -50,6 +54,11 @@ export class WorkspaceContextPipeline extends ContextPipeline {
     // Both the current launch and the frozen primary policy must opt in.
     if (this.progressEnabled && opts.systemPrompt.startsWith(PROGRESS_PREFIX) && startsReadCycle(opts.messages)) {
       const candidate = systemPrompt + "\n\n" + READ_CYCLE_FEEDBACK;
+      if (fits(candidate)) systemPrompt = candidate;
+    }
+    if (this.receiptReviewEnabled && opts.systemPrompt.startsWith(RECEIPT_REVIEW_PREFIX)
+        && hasExactEditReceipt(opts.cwd, opts.messages)) {
+      const candidate = systemPrompt + "\n\n" + RECEIPT_REVIEW_ADVICE;
       if (fits(candidate)) systemPrompt = candidate;
     }
     if (this.rangeGuidance && opts.systemPrompt.includes(this.rangeGuidance)) {

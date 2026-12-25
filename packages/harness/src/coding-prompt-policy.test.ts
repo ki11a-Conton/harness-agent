@@ -31,13 +31,14 @@ it("policy selector defaults to unchanged legacy and rejects unsupported/empty v
 
 it("keeps the SDK and environment selectors in sync for every opt-in coding variant", () => {
   const baseline = createCodingPromptPolicy("coding-v2");
-  for (const version of ["coding-v2-progress", "coding-v2-focus", "coding-v2-handoff", "coding-v2-handoff-chain", "coding-v2-ranges", "coding-v2-coverage"] as const) {
+  for (const version of ["coding-v2-progress", "coding-v2-focus", "coding-v2-handoff", "coding-v2-handoff-chain", "coding-v2-ranges", "coding-v2-coverage", "coding-v2-receipt-review"] as const) {
     const policy = createCodingPromptPolicy(version);
     expect(resolveAgentPromptPolicy(version)).toEqual(policy);
     expect(policy.version).toBe(version);
     expect(policy.readonlyWorker).toBe(baseline.readonlyWorker);
     expect(policy.writeWorker).toBe(baseline.writeWorker);
     expect(policy.readCycleFeedback !== undefined).toBe(version === "coding-v2-progress");
+    expect(policy.receiptReviewAdvice !== undefined).toBe(version === "coding-v2-receipt-review");
     expect(policy.handoffAdvice !== undefined).toBe(version === "coding-v2-handoff" || version === "coding-v2-handoff-chain");
     expect(() => resolveAgentPromptPolicy("unknown")).toThrow(version);
   }
