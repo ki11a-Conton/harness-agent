@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { isAskReason, type AgentEvent, type AskId, type AskUserRequest, type SessionId, type TurnId } from "@ar/contracts";
+import { isAskReason, type AgentEvent, type AskId, type AskUserRequest, type SessionId, type TurnId, type TurnStatus } from "@ar/contracts";
 import type { Harness } from "@ar/harness";
 import { webToolMessages } from "./tool-wire-ids.js";
 
@@ -59,7 +59,7 @@ export function createEventsService(host: RemoteEventHost) {
   // that produced no new event. The cache is validated by one bounded tail read
   // (`afterSequence` + `limit: 1`) and by the cheap mutable sources the projection
   // actually depends on: the approval store, the ask store, and the session status.
-  type AskCache = { lastSequence: number; approvals: string; asks: string; status: string; items: Pending[] };
+  type AskCache = { lastSequence: number; approvals: string; asks: string; status: string; items: Pending[]; awaitingPark: Map<TurnId, TurnStatus> };
   const askCache = new Map<SessionId, AskCache>();
 
   async function pending(): Promise<Pending[]> {
@@ -87,7 +87,7 @@ export function createEventsService(host: RemoteEventHost) {
       if (cached !== undefined) {
         const tail = await host.harness.events.list(session.id, { afterSequence: cached.lastSequence, limit: 1 });
         if (tail.length === 0 && cached.approvals === sessionApprovalSignature && cached.asks === askSignature
-          && cached.status === session.status && await stillWaiting(cached.items)) {
+          && cached.status === session.status && await unchangedParkState(cached)) {
           result.push(...cached.items);
           continue;
         }
@@ -95,31 +95,44 @@ export function createEventsService(host: RemoteEventHost) {
       const journal = await host.harness.events.list(session.id);
       const lastSequence = journal.at(-1)?.sequence ?? cached?.lastSequence ?? 0;
       const items: Pending[] = [...sessionApprovals];
+      const awaitingPark = new Map<TurnId, TurnStatus>();
       const ids = new Set(journal.flatMap(event => event.type === "ask.user_asked" && typeof event.payload.askId === "string" ? [event.payload.askId] : []));
       for (const question of questions) ids.add(question.id);
       for (const id of ids) {
         const question = await ownedQuestion(session.id, id, journal);
         if (question?.turnId === undefined) continue;
-        const turn = await host.harness.store.getTurn(question.turnId);
-        if (turn?.status !== "waiting_for_user") continue;
         const waiting = journal.findLast(event => event.type === "ask.turn_waiting" && event.turnId === question.turnId && event.payload.askId === id);
         if (waiting === undefined || journal.some(event => event.type === "model.started" && event.turnId === question.turnId && event.sequence > waiting.sequence)) continue;
+        const turn = await host.harness.store.getTurn(question.turnId);
+        if (turn?.status !== "waiting_for_user") {
+          // Runtime publishes the waiting journal event before committing the
+          // turn's paused status. An empty cached result is not yet final:
+          // status can change without another journal append (checkpointing
+          // is optional, and its IO may be slow). Track only nonterminal
+          // candidates that already own a real park event.
+          if (turn?.status === "running" || turn?.status === "waiting_for_approval") awaitingPark.set(question.turnId, turn.status);
+          continue;
+        }
         // An answer can commit before the continuation owner starts (including
         // an IO-failure window). Keep that original ask retryable until a real
         // continuation model.started, rather than leaving an invisible pause.
         items.push({ kind: "ask", id, sessionId: session.id, turnId: question.turnId, question, snapshotSequence: lastSequence });
       }
       askCache.set(session.id, { lastSequence,
-        approvals: sessionApprovalSignature, asks: askSignature, status: session.status, items });
+        approvals: sessionApprovalSignature, asks: askSignature, status: session.status, items, awaitingPark });
       result.push(...items);
     }
     for (const id of [...askCache.keys()]) if (!visible.has(id)) askCache.delete(id);
     return result;
   }
 
-  /** A cached ask is valid only while its turn is still parked on the same owner. */
-  async function stillWaiting(items: readonly Pending[]): Promise<boolean> {
-    for (const item of items) {
+  /** Check included asks and previously excluded, not-yet-committed parks.
+   * Idle and historical terminal turns add no per-poll read. */
+  async function unchangedParkState(cached: AskCache): Promise<boolean> {
+    for (const [turnId, status] of cached.awaitingPark) {
+      if ((await host.harness.store.getTurn(turnId))?.status !== status) return false;
+    }
+    for (const item of cached.items) {
       if (item.kind !== "ask") continue;
       if ((await host.harness.store.getTurn(item.turnId))?.status !== "waiting_for_user") return false;
     }
