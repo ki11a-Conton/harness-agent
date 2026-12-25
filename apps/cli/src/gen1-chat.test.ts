@@ -707,6 +707,34 @@ it("does not summarize a rejected earlier answer when the retry hits the output 
     expect(provider.calls).toHaveLength(2);
     expect(result.lines).toContain("termination: context_limit");
     expect(result.lines).toContain("summary: (no assistant text)");
+    expect(result.lines).toContainEqual(expect.stringMatching(/^verification: failed:/));
+    expect(result.exitCode).toBe(1);
+    expect(result.lines).toContain("remaining issues: required verification did not pass");
+  } finally { await deps.close?.(); }
+});
+
+it("a capped chat turn cannot inherit a previous turn's passing check or report success on exit", async () => {
+  const cwd = await root();
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text("first answer"), [
+    { type: "completed", timestamp: 0, result: { finishReason: "length", text: "check passed" } },
+  ]]);
+  const deps = await createDefaultDeps({ cwd, provider, task: { id: "chat-exit", goal: "check",
+    verification: [{ kind: "command", command: process.execPath, args: ["-e", "process.exit(0)"] }] } });
+  try {
+    const host = scriptedHost(["first task", "next task", "/quit"]); deps.chatHost = host;
+    const result = await runCommand(["chat", cwd], deps);
+    expect(provider.calls).toHaveLength(2);
+    expect(host.output.filter(line => line.startsWith("verification:"))).toEqual(["verification: passed", "verification: not run"]);
+    expect(host.output).toContain("summary: check passed");
+    const session = (await deps.store.listSessions())[0]!;
+    expect(await deps.store.listTurns(session.id)).toMatchObject([
+      { status: "completed", terminalOutcome: { grade: "verified_complete" } },
+      { status: "completed", terminalOutcome: { grade: "unverified_complete", terminationReason: "context_limit" } },
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(host.output.filter(line => line.startsWith("remaining issues:"))).toEqual([
+      "remaining issues: (none)", "remaining issues: required verification did not pass",
+    ]);
   } finally { await deps.close?.(); }
 });
 
