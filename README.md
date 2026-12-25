@@ -221,8 +221,11 @@ node /path/to/harness-agent/apps/cli/dist/main.js --data-dir /path/to/sessions r
 
 The verification command uses the same approval and sandbox gates as model tools.
 A failure feeds protected compiler/test output back to the model for bounded
-repair attempts. Only a passing gate produces `grade: verified_complete`; without
-`--verify`, completion is explicitly unverified. For ongoing chat and follow-up
+repair attempts. With a required check, `run` exits 0 only for a completed turn
+with `grade: verified_complete`. If the model hits its output limit before the
+check passes, the turn still shows `status: completed` so you can continue, but
+the exit code is 1. Chat uses the same rule for its last turn. Without a check,
+completion is explicitly unverified. For ongoing chat and follow-up
 messages, use the [Web console](docs/web-ui.md).
 
 ### Offline smoke (no API key, no network)

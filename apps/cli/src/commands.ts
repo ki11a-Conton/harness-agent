@@ -693,14 +693,17 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
       m.role === "assistant" && m.toolCalls === undefined && m.contextCheckpoint === undefined)?.content;
     const files = outcome.state?.filesChanged ?? [];
     const task = deps.resolvedConfig?.value.task;
-    const verification = verificationLine(events, (task?.verification?.length ?? 0) > 0 || task?.completionPolicy?.requiresVerification === true);
-    const issues =
-      outcome.status === "completed"
-        ? "(none)"
-        : `${outcome.status}${outcome.error !== undefined ? `: ${outcome.error.code} — ${outcome.error.message}` : ""}`;
+    const verificationRequired = (task?.verification?.length ?? 0) > 0 || task?.completionPolicy?.requiresVerification === true;
+    const verification = verificationLine(events, verificationRequired);
+    // A capped reply ends the turn as "completed" so chat can continue.
+    // That alone cannot satisfy a required check, even after a retry.
+    const success = outcome.status === "completed" && (!verificationRequired || outcome.grade === "verified_complete");
+    const issues = outcome.status !== "completed"
+      ? `${outcome.status}${outcome.error !== undefined ? `: ${outcome.error.code} — ${outcome.error.message}` : ""}`
+      : success ? "(none)" : "required verification did not pass";
 
     return {
-      exitCode: outcome.status === "completed" ? 0 : 1,
+      exitCode: success ? 0 : 1,
       lines: [
         `run: session ${session.id} turn ${turnId}`,
         `status: ${outcome.status}`,
