@@ -2130,7 +2130,29 @@ export class AgentRuntime {
       // session and turn; the same ask id elsewhere is not authorization.
       const history = await this.store.listMessages(sessionId);
       const priorReplies = history.filter(message => message.askId === askId);
-      if (priorReplies.some(message => message.role === "user" && message.sessionId === sessionId && message.turnId === turnId)) {
+      const committedReply = priorReplies.find(message => message.role === "user" && message.sessionId === sessionId && message.turnId === turnId);
+      if (committedReply !== undefined) {
+        // Message commit and journal publication are distinct durable writes.
+        // An append-then-error (or a failed reply event append) must not
+        // acknowledge the retry while leaving replay with a missing answer.
+        const journal = await this.events.list(sessionId);
+        const published = journal.some(event => event.sessionId === sessionId && event.turnId === turnId
+          && event.type === "ask.user_replied" && event.payload.askId === askId);
+        if (!published) {
+          if (priorReplies.length !== 1) return { resumed: false, message: `ask ${askId} has conflicting reply history` };
+          const answeredAt = pending?.answeredAt ?? committedReply.createdAt;
+          // Recover the original text from the answered request, or the
+          // canonical default transcript when there is no surviving ask row.
+          // Never recover text from the retried caller's potentially different
+          // input, or guess a custom lifecycle's unrecoverable message format.
+          const prefix = defaultAskUserLifecycle.resumePrompt({ requestId: askId, text: "", answeredAt }).content;
+          const originalText = typeof pending?.answerText === "string" ? pending.answerText
+            : committedReply.content.startsWith(prefix) ? committedReply.content.slice(prefix.length) : undefined;
+          if (originalText === undefined || this.askUserLifecycle.resumePrompt({ requestId: askId, text: originalText, answeredAt }).content !== committedReply.content) {
+            return { resumed: false, message: `ask ${askId} reply journal needs recovery; original answer text cannot be established` };
+          }
+          await this.emit(sessionId, "ask.user_replied", { askId, turnId, text: originalText }, turnId);
+        }
         return { resumed: true, message: `already resumed for ask ${askId}` };
       }
       if (priorReplies.length > 0) {

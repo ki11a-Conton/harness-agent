@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { AgentDefinition, AskId, AskUserReply, AskUserRequest, AskUserStore, Message, SessionId } from "@ar/contracts";
-import { newAgentId, newAskId } from "@ar/contracts";
+import type { AgentDefinition, AskId, AskUserLifecycle, AskUserReply, AskUserRequest, AskUserStore, Message, SessionId } from "@ar/contracts";
+import { defaultAskUserLifecycle, newAgentId, newAskId } from "@ar/contracts";
 import { ScriptedModelProvider } from "@ar/model";
 import { AgentRuntime } from "./runtime.js";
 import { MemoryEventStore, MemorySessionStore, defaultTestToolCatalog } from "../test/fakes.js";
@@ -36,7 +36,7 @@ class CrashStore extends MemorySessionStore {
     if (crash === "after") throw new Error("controlled crash after reply append");
   }
 }
-function setup(durable: boolean, store = new CrashStore()) {
+function setup(durable: boolean, store = new CrashStore(), askUserLifecycle?: AskUserLifecycle) {
   const asks = durable ? new AskStore() : undefined;
   const events = new MemoryEventStore();
   const provider = new ScriptedModelProvider([
@@ -44,7 +44,7 @@ function setup(durable: boolean, store = new CrashStore()) {
   ]);
   const makeRuntime = () => new AgentRuntime({ store, events, modelProvider: provider,
     orchestrator: new FakeOrchestrator(), agents: [agent], toolRegistry: defaultTestToolCatalog(),
-    ...(asks === undefined ? {} : { askUserStore: asks }), maxIterationsPerTurn: 1,
+    ...(asks === undefined ? {} : { askUserStore: asks }), askUserLifecycle, maxIterationsPerTurn: 1,
   });
   return { store, asks, events, makeRuntime, runtime: makeRuntime() };
 }
@@ -119,10 +119,29 @@ describe("ask answer identity and durable retry boundary", () => {
     const replyEvents = (await input.events.list(a.session.id)).filter(event => event.type === "ask.user_replied");
     expect(replyEvents).toHaveLength(1); expect(replyEvents[0]!.payload.text).toBe("persisted answer");
   });
-  it("keeps append-committed crash retries exactly once", async () => {
-    const input = setup(true); const a = await park(input); input.store.failNextReply = "after";
+  it.each([true, false])("keeps append-committed crash retries exactly once and repairs the journal (durable ask store=%s)", async durable => {
+    const input = setup(durable); const a = await park(input); input.store.failNextReply = "after";
     await expect(input.runtime.submitUserAnswer(a.session.id, a.turn.id, a.askId, "committed answer")).rejects.toThrow("controlled crash");
-    expect((await input.makeRuntime().submitUserAnswer(a.session.id, a.turn.id, a.askId, "retry")).resumed).toBe(true);
+    const restored = input.makeRuntime();
+    expect((await restored.submitUserAnswer(a.session.id, a.turn.id, a.askId, "retry")).resumed).toBe(true);
+    expect((await restored.submitUserAnswer(a.session.id, a.turn.id, a.askId, "retry again")).resumed).toBe(true);
+    expect(await replies(input, a.session.id)).toHaveLength(1);
+    const events = (await input.events.list(a.session.id)).filter(event => event.type === "ask.user_replied");
+    expect(events).toHaveLength(1);
+    expect(events[0]!.payload).toMatchObject({ askId: a.askId, turnId: a.turn.id, text: "committed answer" });
+  });
+  it.each([true, false])("only repairs a custom rendered message when the original answer is recoverable (durable ask store=%s)", async durable => {
+    const custom: AskUserLifecycle = { ...defaultAskUserLifecycle, resumePrompt: reply => ({
+      content: "[custom redacted reply]", askId: reply.requestId,
+    }) };
+    const input = setup(durable, new CrashStore(), custom); const a = await park(input);
+    input.store.failNextReply = "after";
+    await expect(input.runtime.submitUserAnswer(a.session.id, a.turn.id, a.askId, "original private text")).rejects.toThrow("controlled crash");
+    const result = await input.makeRuntime().submitUserAnswer(a.session.id, a.turn.id, a.askId, "different retry");
+    expect(result.resumed).toBe(durable);
+    const events = (await input.events.list(a.session.id)).filter(event => event.type === "ask.user_replied");
+    expect(events).toHaveLength(durable ? 1 : 0);
+    if (durable) expect(events[0]!.payload.text).toBe("original private text");
     expect(await replies(input, a.session.id)).toHaveLength(1);
   });
   it("refuses withdrawn asks", async () => {
