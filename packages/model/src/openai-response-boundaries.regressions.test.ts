@@ -120,6 +120,28 @@ describe("OpenAI error-body and stream protocol boundaries", () => {
     expect(JSON.stringify(terminal(events))).not.toContain("private_payload");
   });
 
+  it.each([
+    { choices: [{ index: 1, delta: { tool_calls: [{ index: 0, function: { arguments: "{}" } }] } }] },
+    { choices: [{ index: 0, delta: {} }, { index: 1, delta: { content: "private_payload" } }] },
+    { choices: [{ index: "0", delta: {} }] },
+    { choices: [{ index: null, delta: {} }] },
+  ])("rejects unsupported choice identities instead of merging independent completions: %j", async bad => {
+    const events = await collect(new Response(text + tool + frame(bad) + frame({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }) + done));
+    expect(events.filter(event => event.type === "tool_call_delta" || event.type === "retry")).toEqual([]);
+    expect(terminal(events)).toMatchObject([{ type: "completed", result: {
+      finishReason: "error", text: "kept", error: { provider: { kind: "protocol" }, retryable: false, safeToRetry: false },
+    } }]);
+    expect(JSON.stringify(terminal(events))).not.toContain("private_payload");
+  });
+
+  it("accepts a single explicitly indexed choice with ordinary implicit continuations", async () => {
+    const body = frame({ choices: [{ index: 0, delta: { content: "explicit " } }] })
+      + frame({ choices: [{ delta: { content: "implicit" } }] })
+      + frame({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + done;
+    const events = await collect(new Response(body));
+    expect(terminal(events)).toMatchObject([{ type: "completed", result: { finishReason: "stop", text: "explicit implicit" } }]);
+  });
+
   it("accepts comments, null text fields, role-only deltas and a usage-only footer", async () => {
     const body = ": heartbeat\n\n" + frame({ choices: [{ delta: { role: "assistant", content: null, reasoning_content: null } }] })
       + text + stop + frame({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 2 } }) + done;
