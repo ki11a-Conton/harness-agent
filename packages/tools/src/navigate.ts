@@ -21,7 +21,7 @@
 import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
 import { promises as fs, type Dirent } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { matchNormalizedSearchGlob, normalizePath } from "@ar/security";
+import { searchGlob } from "./search-glob.js";
 import { IndexedSourceError, readIndexedSource } from "./indexed-source-reader.js";
 import { GrepCounts, type GrepCountOutput } from "./grep-counts.js";
 import { RegexCountScanner, RegexScanner, SymbolRegexScanner, type GrepMatchPosition } from "./regex-scanner.js";
@@ -228,22 +228,6 @@ export async function walkFiles(
     return true;
   }
   await visit(rel === "" ? "." : rel);
-}
-
-/** A slash anchors a glob to the selected directory (or the selected file's
- * parent). Keep POSIX backslashes in native file names intact. */
-function searchGlob(raw: string) {
-  const pattern = normalizePath(raw);
-  const usePath = pattern.includes("/");
-  const prefix = pattern.startsWith("./") ? "./" : "";
-  return {
-    pattern,
-    prefix,
-    matches: (path: string, name: string) => matchNormalizedSearchGlob(pattern, usePath ? prefix + path : name),
-    // A terminal globstar can consume every remaining descendant. A matching
-    // directory name alone (e.g. "test") must never hide its children.
-    excludesTree: (dir: string) => pattern.endsWith("/**") && matchNormalizedSearchGlob(pattern, prefix + dir),
-  };
 }
 
 export function grepFiles(input: GrepFilesInput & { outputMode: "count" }): Promise<GrepCountOutput>;
