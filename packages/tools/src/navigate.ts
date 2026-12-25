@@ -503,6 +503,7 @@ export interface RepoTreeInput {
   relPath?: string;
   depth?: number;
   depthBase?: "workspace" | "scope";
+  traversal?: "depth-first" | "breadth-first";
   maxEntries?: number;
   signal?: AbortSignal;
   /** Caller-owned diagnostics; the utility's legacy array shape is unchanged. */
@@ -534,6 +535,8 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
   const cap = input.maxEntries ?? 500;
   const summary = input.summary ?? createRepoTreeSummary();
   const out: RepoTreeEntry[] = [];
+  const breadthFirst = input.traversal === "breadth-first";
+  const queuedDirectories: string[] = [];
 
   // Preserve the old subpath output's ancestors, but verify real directories
   // instead of synthesizing them from a filename. The trusted root itself may
@@ -589,6 +592,18 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
 
   async function visit(relDir: string): Promise<boolean> {
     input.signal?.throwIfAborted();
+    // An explicitly selected ignored directory remains selectable, as before.
+    // Queued children were normal directories when their parent was listed,
+    // but may have changed in the meantime. Revalidate all descendants before
+    // the deferred read so a discovered symlink replacement is not followed.
+    if (breadthFirst && relDir !== ".") {
+      const scope = await resolveSearchScope(base, relDir, new Set<string>());
+      input.signal?.throwIfAborted();
+      if (scope?.type !== "directory") {
+        summary.complete = false; summary.unreadableDirectories += 1;
+        return true;
+      }
+    }
     let entries: Dirent<Buffer>[];
     try {
       entries = await fs.readdir(join(base, relDir), byteDirectoryOptions);
@@ -598,6 +613,9 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
       return true;
     }
     input.signal?.throwIfAborted();
+    // The new order has deterministic tie-breaking among siblings without
+    // changing the encounter order of legacy depth-first selection.
+    if (breadthFirst) entries.sort((a, b) => Buffer.compare(a.name, b.name));
     for (const entry of entries) {
       input.signal?.throwIfAborted();
       if (!entry.isDirectory() && !entry.isFile()) continue;
@@ -612,12 +630,20 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
       // cannot qualify, so never list them. A filled cap also stops globally.
       if (entry.isDirectory()) {
         if (depth >= maxDepth) { summary.complete = false; summary.depthLimitReached = true; }
+        else if (breadthFirst) queuedDirectories.push(path);
         else if (!(await visit(path))) return false;
       }
     }
     return true;
   }
-  await visit(startRel);
+  if (breadthFirst) {
+    // Only queued directories that already occupy an output entry are kept: the
+    // queue is bounded by maxEntries and stops on the same conservative cap.
+    queuedDirectories.push(startRel);
+    for (let next = 0; next < queuedDirectories.length; next++) {
+      if (!(await visit(queuedDirectories[next]!))) break;
+    }
+  } else await visit(startRel);
   out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return out;
 }
