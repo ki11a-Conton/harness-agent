@@ -11,7 +11,7 @@ import { acceptPrompt, admittedSince, promptOwners } from "./prompt-receipts.js"
 import { pageSessionHistory, projectSessionHistory, type PageProjection } from "./projections.js";
 import { codingStatusOf } from "./coding-status.js";
 import { createFeedbackService, type FeedbackAction } from "./feedback.js";
-import { createSessionReferences } from "./session-references.js";
+import { createSessionReferences, displayTextOf } from "./session-references.js";
 import { controlProjections, defaultControls } from "./controls-state.js";
 
 export interface SessionHost {
@@ -36,10 +36,6 @@ export interface SessionHost {
     file: { attachmentId: string; name: string; bytes: number };
     text: string;
   }>;
-}
-
-function displayTextOf(details: SessionMetadata, content: string): string | undefined {
-  return details.displayTexts?.[createHash("sha256").update(content).digest("hex")];
 }
 
 /** indexOf returns UTF-16 units in the lowercased string. Keep whole-string
@@ -260,14 +256,8 @@ export function createSessionService(host: SessionHost) {
 
   const events = createEventsService({ harness: host.harness, pollDelayMs: host.pollDelayMs, answerAsk, summary: (id, signal) => summary(id, signal) });
   const references = createSessionReferences(host.harness, async (id, signal) => {
-    const first = (await host.harness.store.listMessages(id as SessionId)).find(message => message.role === "user");
-    // Read presentation metadata after messages: admission persists its display
-    // mapping before the immutable expanded message can become visible.
-    const details = await meta(id, signal);
-    if (details.title) return details.title;
-    if (!first) return undefined;
-    const text = displayTextOf(details, first.content) ?? first.content;
-    return text.trim().replace(/\s+/gu, " ").slice(0, 80);
+    const { title, displayTexts } = await meta(id, signal);
+    return { title, displayTexts };
   });
 
   async function prompt(request: Record<string, unknown>, signal: AbortSignal): Promise<{ accepted: true }> {

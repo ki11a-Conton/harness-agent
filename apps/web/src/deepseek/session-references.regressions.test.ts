@@ -82,6 +82,74 @@ it("mention submission reaches the real model with a bounded quoted snapshot and
   expect((await s.harness.store.listMessages(target)).find(message => message.role === "user")?.content).not.toContain("LATER_CHANGE");
 });
 
+it.each(["original", "fork"])("a chained @ mention budgets the visible %s conversation, not its nested snapshots", async variant => {
+  const s = await setup(), notes = await s.create(), review = await s.create(), target = await s.create();
+  await s.prompt(notes, "DETAIL_FROM_NOTES " + "界".repeat(1000));
+  // Six short messages fit comfortably in the snapshot. Two expanded @ prompts
+  // would consume the entire budget and displace the original requirement.
+  await s.prompt(review, "Keep the export format unchanged.");
+  const mention = sessionMention(notes, "Notes");
+  await s.prompt(review, "Compare " + mention, "compare");
+  await s.prompt(review, "Check " + mention, "check");
+  const source = variant === "original" ? review : (await s.call("session/fork", { request: { sessionId: review } })).sessionId;
+  const before = await s.harness.store.listMessages(source);
+  expect(before.filter(message => message.content.includes("DETAIL_FROM_NOTES"))).toHaveLength(2);
+
+  const text = "Continue " + sessionMention(source, "Review");
+  await s.prompt(target, text);
+  expect(s.requests).toHaveLength(5);
+  const input = s.requests.at(-1)!.messages.find(message => message.role === "user")!.content;
+  const snapshots = JSON.parse(input.split("\n").at(-2)!);
+  expect(snapshots).toMatchObject([{ sessionId: source, omittedMessages: 0, truncated: false }]);
+  const answer = "A real prior assistant answer";
+  expect(snapshots[0].messages).toEqual([
+    "Keep the export format unchanged.", answer, "Compare @Notes", answer, "Check @Notes", answer,
+  ].map((text, i) => ({ text, role: before[i]!.role, messageId: before[i]!.id })));
+  expect(input).not.toContain("DETAIL_FROM_NOTES");
+  const originalBytes = Buffer.byteLength(snapshots[0].messages.map((message: { text: string }) => message.text).join(""));
+  expect(originalBytes).toBeLessThanOrEqual(6000);
+  // Reopening and retrying the same request must not reread/re-admit any
+  // historical model text or turn, even after its source is edited.
+  await s.prompt(source, "SOURCE_CHANGED_AFTER_CAPTURE", "after-capture");
+  expect(s.requests).toHaveLength(6);
+  const reopened = createSessionService(s.host);
+  cleanup.push(() => reopened.close());
+  await reopened.call("session/prompt", { request: { sessionId: target, requestId: "once", mode: "queue", content: [{ type: "text", text }] } }, s.signal);
+  expect(s.requests).toHaveLength(6);
+  expect(await s.harness.store.listTurns(target)).toHaveLength(1);
+  expect((await s.harness.store.listMessages(target)).find(message => message.role === "user")?.content).not.toContain("SOURCE_CHANGED_AFTER_CAPTURE");
+  expect((await s.harness.store.listMessages(source)).slice(0, before.length)).toEqual(before);
+});
+
+it("does not fall back to expanded model input when the source presentation read fails", async () => {
+  const s = await setup(), source = await s.create(), target = await s.create();
+  await s.prompt(source, "Draft notes");
+  const unavailable = createSessionService({ ...s.host, async executeHostTool(id, tool, args, signal) {
+    if (id === source && tool.name === "web_session_metadata") throw Error("Source metadata unavailable");
+    return s.host.executeHostTool!(id, tool, args, signal);
+  } });
+  cleanup.push(() => unavailable.close());
+  const request = { sessionId: target, requestId: "retry", mode: "queue",
+    content: [{ type: "text", text: sessionMention(source, "Notes") }] };
+  await expect(unavailable.call("session/prompt", { request }, s.signal)).rejects.toThrow("Source metadata unavailable");
+  expect(await s.harness.inbox.listAll(target)).toEqual([]);
+  expect(s.requests).toHaveLength(1);
+  await s.prompt(target, request.content[0]!.text, request.requestId);
+  expect(s.requests).toHaveLength(2);
+});
+
+it("a reference still reports every omitted visible message beyond its 20-message window", async () => {
+  const s = await setup(), source = await s.create(), target = await s.create();
+  for (let n = 0; n < 11; n++) await s.prompt(source, `History step ${n}`, `history-${n}`);
+  const visible = await s.harness.store.listMessages(source);
+  expect(visible).toHaveLength(22);
+  await s.prompt(target, "Continue " + sessionMention(source, "History"));
+  const input = s.requests.at(-1)!.messages.find(message => message.role === "user")!.content;
+  const snapshots = JSON.parse(input.split("\n").at(-2)!);
+  expect(snapshots).toMatchObject([{ sessionId: source, omittedMessages: 2, truncated: true }]);
+  expect(snapshots[0].messages).toEqual(visible.slice(-20).map(message => ({ role: message.role, text: message.content, messageId: message.id })));
+});
+
 it("content search matches visible prompts, not the quoted model context, including after a fork", async () => {
   const s = await setup(), source = await s.create(), target = await s.create();
   await s.prompt(source, "Blueberry checklist");
@@ -109,7 +177,7 @@ it("malformed, self and unknown references never admit a task or issue a model c
 });
 
 it("the four-source cap applies across all text blocks before source reads, and snapshots visibly mark omissions", async () => {
-  const s = await setup(), id = await s.create(), reference = createSessionReferences(s.harness, async () => undefined);
+  const s = await setup(), id = await s.create(), reference = createSessionReferences(s.harness, async () => ({}));
   const texts = Array.from({ length: 5 }, (_, index) => ({ text: sessionMention("session_other" + index, "source"), references: true }));
   await expect(reference.prepare(id, texts, s.signal)).rejects.toMatchObject({ code: "session/reference-limit" });
   const source = await s.create(); await s.prompt(source, "界".repeat(5000));
@@ -228,7 +296,7 @@ it("bounds UTF-8 reference excerpts including markers without splitting characte
   const s = await setup(), source = await s.create(), target = await s.create();
   await s.prompt(source, "ab" + "汉🙂".repeat(600));
   await s.prompt(source, "b" + "汉🙂".repeat(600), "more");
-  const refs = createSessionReferences(s.harness, async () => undefined);
+  const refs = createSessionReferences(s.harness, async () => ({}));
   const { text } = await refs.prepare(target, [{ text: sessionMention(source, "notes"), references: true }], s.signal);
   const [snapshot] = JSON.parse(text.split("\n").at(-2)!) as Array<{
     truncated: boolean; messages: Array<{ text: string }>;
