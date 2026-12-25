@@ -540,3 +540,20 @@ it("lineEdits lets only one writer commit the shared version", async () => {
   expect(runs.find(r => r.status === "success")?.output?.sha256).toBe(hash(bytes));
   expect(writes.count).toBe(1);
 });
+
+it.each(["\r\n", "\n"])("lineEdits preserves the selected final separator on append and undo, inner EOL=%j", async inner => {
+  const boundary = inner === "\n" ? "\r\n" : "\n";
+  const original = "first" + inner + "last" + boundary;
+  const f = await fixture(original);
+  const append = await editFileTool.execute({
+    path: f.path, expectedSha256: f.expectedSha256,
+    lineEdits: [lineEdit(1, 2, "first\nlast\nadded")],
+  }, f.context);
+  expect(append.status).toBe("success");
+  expect(await readFile(f.path, "utf8")).toBe(original + "added" + boundary);
+  const undo = await editFileTool.execute({
+    path: f.path, expectedSha256: append.output!.sha256, lineEdits: [lineEdit(3, 3, "")],
+  }, f.context);
+  expect(undo.output?.sha256).toBe(f.expectedSha256);
+  expect(await readFile(f.path, "utf8")).toBe(original);
+});

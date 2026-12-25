@@ -150,7 +150,7 @@ function alignedPrefix(short: string, long: string, delta: number): number {
 
 /** A copied read may mix LF and CRLF. Map each original separator once,
  * using the local EOL at the insertion point for additional lines. */
-function replacementEol(text: string, original: string, fallback: string): string {
+function replacementEol(text: string, original: string, fallback: string, boundary?: string): string {
   if (!text.includes("\n") || text === original) return text;
   let extra = breakCount(text) - breakCount(original);
   const split = extra > 0 ? alignedPrefix(original, text, extra)
@@ -164,8 +164,10 @@ function replacementEol(text: string, original: string, fallback: string): strin
     if (line === split) {
       while (extra < 0) { oldLF = original.indexOf("\n", oldLF + 1); extra++; }
     }
-    // At the end of a block inherit the last touched separator, never the untouched tail.
+    // Whole-line edits know the selected last line's terminator. Reuse it
+    // when growing that line instead of inheriting a different inner EOL.
     if (oldLF >= 0) eol = original[oldLF - 1] === "\r" ? "\r\n" : "\n";
+    else if (boundary) eol = boundary;
     if (cr !== (eol === "\r\n")) {
       parts.push(text.slice(cursor, end), eol);
       cursor = lf + 1;
@@ -479,7 +481,8 @@ export function applyLineEdits(content: string, edits: readonly LineEdit[]): App
     // For a replacement, leave the final separator in the untouched tail.
     let end = lf < 0 ? body.length : lf - Number(body[lf - 1] === "\r");
     const raw = bom && start === 0 && edit.replacement.startsWith(bom) ? edit.replacement.slice(1) : edit.replacement;
-    const text = replacementEol(raw, body.slice(start, end), localEol(body, start));
+    const boundary = lf < 0 ? undefined : body.slice(end, lf + 1);
+    const text = replacementEol(raw, body.slice(start, end), localEol(body, start), boundary);
     if (!text) {
       // Deleting consecutive final lines must consume only one preceding
       // separator when the original file had no final newline.
