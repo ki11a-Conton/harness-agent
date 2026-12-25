@@ -66,6 +66,10 @@ readonly worker 只调查并交接路径/证据/不确定性；write worker 在�
 
 设置 `HARNESS_AGENT_PROMPT=coding-v2-ranges`，让主 Agent 在宿主验收失败后看到同一个 TypeScript 文件中多处报错的行号范围。它可以申请一次版本化读取来核对这些位置。行号只是不可信的线索，不自动读写文件，不增加验收次数。见[支持范围和离线对照](../tasks/CODING-DIAGNOSTIC-RANGES-20261215.md)。
 
+## 可选的多文件交付检查提示
+
+新会话可选 `HARNESS_AGENT_PROMPT=coding-v2-handoff-chain`。沿用已有 handoff 提示的宿主检查约束，额外识别失败复现后最多四组连续的不同路径版本化读取和编辑。在任务已完成且无明确手动复测要求时提示模型不要重复同一个交付检查；仍必须等待宿主审批、实际运行和通过。它不修改默认或原策略。见[触发条件与离线对照](../tasks/CODING-MULTI-EDIT-HANDOFF-20261225.md)。
+
 ## 验收与效果边界
 
 ```bash
