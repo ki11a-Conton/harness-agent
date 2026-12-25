@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { questionAnswerProblem } from "@ar/gateway";
 import type { CommandDeps } from "./commands.js";
-import { terminalText } from "./terminal-text.js";
+import { terminalJson, terminalText } from "./terminal-text.js";
 
 /** A single input owner routes lines to either the composer or one approval.
  * There are never two readline interfaces competing for stdin. */
@@ -52,8 +52,8 @@ export function createTerminalChatHost(options: { input?: Readable; output?: Wri
           else if (event.type === "run.limit_reached") output.write(`[limit] ${JSON.stringify(event.payload.limit)}\n`);
         },
         async approve(request, signal) {
-          error.write(`approval ${request.id}: ${JSON.stringify(request.action)} ${JSON.stringify(request.target)}\nreason: ${JSON.stringify(request.reason)}\n`);
-          if (request.capability !== undefined) error.write(`capability: ${JSON.stringify(request.capability)}\n`);
+          error.write(`approval ${request.id}: ${terminalJson(request.action)} ${terminalJson(request.target)}\nreason: ${terminalJson(request.reason)}\n`);
+          if (request.capability !== undefined) error.write(`capability: ${terminalJson(request.capability)}\n`);
           error.write("allow/deny> ");
           const value = (await read(signal))?.trim().toLowerCase();
           const allowed = value === "allow" && !signal.aborted;
