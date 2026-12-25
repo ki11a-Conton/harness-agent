@@ -310,7 +310,7 @@ describe("file discovery boundaries", () => {
     const raw = Buffer.concat([Buffer.from(join(root, "bytes", "rate")), Buffer.from([0xff]), Buffer.from(".ts")]);
     await fs.writeFile(raw, "export const OtherValue = 1;");
     const summary = { complete: false, unrepresentableEntries: 1 };
-    for (const args of [{ pattern: "*.ts" }, { pattern: "rate�.ts", mode: "similar" }]) {
+    for (const args of [{ pattern: "*.ts" }, { pattern: "rate�.ts", mode: "similar" }, { pattern: "rate", mode: "fuzzy" }]) {
       expect((await invoke("search_files", { ...args, path: "bytes", includeSummary: true })).output)
         .toMatchObject({ hits: [valid], summary });
     }
@@ -330,5 +330,111 @@ describe("file discovery boundaries", () => {
     expect(map.complete).toBe(false);
     expect(map.files.filter(f => f.path.startsWith("bytes/")).map(f => f.path)).toEqual([valid]);
     expect((await invoke("discover_commands", { path: "bytes" })).output).toMatchObject({ traversal: summary });
+  });
+});
+
+describe("search_files fuzzy path grounding", () => {
+  const query = { mode: "fuzzy", path: "modules", pattern: "Invoice Fee" };
+
+  it("ranks the whole scope before capping, preserves native names and does not read files", async () => {
+    for (const file of ["a/invoice-old-fees.ts", "b/invoice-fee.spec.ts", "z/invoice/Fee.ts", "x/Invoice_Fee.ts", "w/Invoice-Fee.ts"]) {
+      await write("modules/" + file, "untrusted file contents");
+    }
+    await write("InvoiceFee.ts", "wrong root");
+    const reads = vi.spyOn(fs, "readFile");
+    const result = await invoke("search_files", { ...query, maxResults: 3 });
+    expect(result.output).toMatchObject({
+      hits: ["modules/w/Invoice-Fee.ts", "modules/x/Invoice_Fee.ts", "modules/z/invoice/Fee.ts"],
+      summary: { complete: false, limitReached: true },
+    });
+    expect(reads).not.toHaveBeenCalled();
+    expect((await invoke("search_files", query)).output).toMatchObject({
+      hits: [...(result.output as { hits: string[] }).hits, "modules/b/invoice-fee.spec.ts", "modules/a/invoice-old-fees.ts"],
+      summary: { complete: true, limitReached: false },
+    });
+  });
+
+  it("matches ordered fragments below path, not the scope itself; requires a new permission to read", async () => {
+    const file = "modules/résumé/计费规则.ts";
+    await write(file, "real source");
+    const ctx = context(root, { rules: [{ action: "read", resource: "file", pattern: "modules", effect: "allow" }], defaultEffect: "deny" });
+    const result = await invoke("search_files", { ...query, pattern: "RésUMé 计规".normalize("NFD") }, ctx);
+    expect(result.output).toMatchObject({ summary: { complete: true } });
+    const [path] = (result.output as { hits: string[] }).hits;
+    expect(path?.normalize("NFC")).toBe(file);
+    expect((await invoke("read_file", { path }, ctx)).status).toBe("denied");
+    expect((await invoke("read_file", { path })).output).toBe("real source");
+    for (const pattern of ["modules", "规则计"]) {
+      expect((await invoke("search_files", { ...query, pattern })).output).toMatchObject({ hits: [], summary: { complete: true } });
+    }
+  });
+
+  it("skips links and dependencies, reports unreadable descendants, and fails on a missing root", async () => {
+    for (const dir of [".git", "node_modules", "visible", "gone"]) await write("modules/" + dir + "/invoicefee.ts", "");
+    await fs.writeFile(join(outside, "InvoiceFee.ts"), "");
+    await fs.symlink(outside, join(root, "modules", "linked"), process.platform === "win32" ? "junction" : "dir");
+    const original = fs.opendir.bind(fs);
+    const dirs = vi.spyOn(fs, "opendir").mockImplementation(async (path, options) => {
+      if (String(path) === join(root, "modules/gone")) throw Object.assign(new Error("unreadable"), { code: "EACCES" });
+      return original(path, options);
+    });
+    expect((await invoke("search_files", query)).output).toMatchObject({
+      hits: ["modules/visible/invoicefee.ts"], summary: { complete: false, unreadableDirectories: 1, limitReached: false },
+    });
+    expect(dirs).toHaveBeenCalledTimes(3);
+    expect((await invoke("search_files", { ...query, path: "missing" })).status).toBe("failed");
+  });
+
+  it("never enumerates a denied scope or invalid search", async () => {
+    await write("modules/invoicefee.ts", "");
+    const dirs = vi.spyOn(fs, "opendir");
+    const denied = context(root, { rules: [], defaultEffect: "deny" });
+    expect((await invoke("search_files", query, denied)).status).toBe("denied");
+    expect((await invoke("search_files", { ...query, path: outside })).status).toBe("denied");
+    for (const pattern of ["*.ts", "a?b", "../", " ", "a\n", "x".repeat(129)]) {
+      expect((await invoke("search_files", { ...query, pattern })).error?.code).toBe("TOOL_SCHEMA_ERROR");
+    }
+    expect((await invoke("search_files", { ...query, maxResults: 51 })).error?.code).toBe("TOOL_SCHEMA_ERROR");
+    expect(dirs).not.toHaveBeenCalled();
+  });
+
+  it("applies the UTF-8 hit budget without splitting a path", async () => {
+    await write("modules/invoicefee.ts", "");
+    const names = Array.from({ length: 50 }, (_, i) => "invoicefee" + "名".repeat(150) + i);
+    const entries = (async function* () {
+      for (const name of names) yield { name, isDirectory: () => false, isFile: () => true };
+    })();
+    vi.spyOn(fs, "opendir").mockResolvedValueOnce(entries as unknown as import("node:fs").Dir);
+    const result = await invoke("search_files", { ...query, maxResults: 50 });
+    expect(result.output).toMatchObject({ summary: { complete: false, entriesScanned: 50, limitReached: true } });
+    const { hits } = result.output as { hits: string[] };
+    expect(hits).toEqual(names.slice(0, hits.length).map(name => "modules/" + name));
+    expect(Buffer.byteLength(JSON.stringify(hits))).toBeLessThanOrEqual(16_384);
+    expect(Buffer.byteLength(JSON.stringify([...hits, "modules/" + names[hits.length]]))).toBeGreaterThan(16_384);
+  });
+
+  it("distinguishes a full scan from a partial scan and closes the iterator on cancellation", async () => {
+    await write("modules/invoicefee.ts", "");
+    for (const count of [8192, 8193, -1]) {
+      const abort = new AbortController();
+      let closed = false;
+      const entries = (async function* () {
+        try {
+          if (count === -1) abort.abort();
+          for (let i = 0; i < Math.max(1, count); i++) yield { name: "other", isDirectory: () => false, isFile: () => true };
+        } finally { closed = true; }
+      })();
+      vi.spyOn(fs, "opendir").mockResolvedValueOnce(entries as unknown as import("node:fs").Dir);
+      const result = await invoke("search_files", query, { ...context(), signal: abort.signal });
+      if (count === -1) {
+        expect(result.status).toBe("cancelled");
+        expect(result.output).toBeUndefined();
+      } else {
+        expect(result.output).toEqual({ hits: [], summary: {
+          complete: count === 8192, entriesScanned: 8192, limitReached: false, ...(count > 8192 ? { entryLimitReached: true } : {}),
+        } });
+      }
+      expect(closed).toBe(true);
+    }
   });
 });

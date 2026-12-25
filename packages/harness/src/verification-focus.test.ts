@@ -78,6 +78,7 @@ it("only adds an index to a complete, permitted, in-scope result and leaves lega
   expect((await search(cwd, "elsewhere/test_a.py")(query)).output).toEqual(expected);
   expect((await focus({ ...query, includeSummary: false })).output).toEqual([target]);
   expect((await focus({ ...query, mode: "similar", pattern: "test_a.py" })).output).not.toHaveProperty("summary.verificationTargetIndex");
+  expect((await focus({ ...query, mode: "fuzzy", pattern: "test_a.py" })).output).not.toHaveProperty("summary.verificationTargetIndex");
   const capped = { pattern: "*.py", includeSummary: true, maxResults: 1 };
   const partial = (await baseline(capped)).output as { hits: string[] };
   expect((await search(cwd, partial.hits[0]!)(capped)).output).toEqual(partial);

@@ -48,7 +48,7 @@ function focusedSearch(deps: ProductionToolDeps): typeof searchFilesTool {
   return { ...searchFilesTool, async execute(input, context) {
     const result = await searchFilesTool.execute(input, context);
     const output = result.output;
-    if (result.status !== "success" || !input.includeSummary || input.mode === "similar"
+    if (result.status !== "success" || !input.includeSummary || (input.mode ?? "glob") !== "glob"
         || deps.workspaceRoot?.() !== context.cwd || !output || Array.isArray(output)
         || !output.summary.complete || output.hits.length > 128) return result;
     const index = output.hits.indexOf(target);
