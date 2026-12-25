@@ -17,6 +17,12 @@ export interface SearchFilesInput {
   includeSummary?: boolean;
 }
 
+const EXCLUSION_MODE_ERROR = "excludeGlobs requires mode=glob.";
+
+function validExclusionMode(input: SearchFilesInput): boolean {
+  return input.excludeGlobs === undefined || (input.mode ?? "glob") === "glob";
+}
+
 export interface FileSearchSummary {
   /** Optional host hint: position in hits, not execution or a verdict. */
   verificationTargetIndex?: number;
@@ -63,8 +69,7 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
     excludeGlobs: z.array(z.string().min(1).max(256)).min(1).max(8).optional().describe("Glob mode only. Exclude basenames or paths relative to the selected directory before collecting hits, e.g. *.test.ts or **/generated/**. Returns excludedFiles and excludedDirectories in summary."),
     maxResults: z.number().int().positive().max(10_000).optional(),
     includeSummary: z.boolean().optional().describe("Return readable matches with complete, limitReached, and counts for unreadable directories or names that cannot be represented as UTF-8."),
-  }).refine(input => input.mode !== "similar" || input.excludeGlobs === undefined,
-    { message: "excludeGlobs requires mode=glob." }),
+  }).refine(validExclusionMode, { message: EXCLUSION_MODE_ERROR }),
   risk: "readonly",
   metadata: {
     name: "search_files",
@@ -79,16 +84,15 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
   },
   async execute(input: SearchFilesInput, context: ToolExecutionContext): Promise<ToolResult<FileSearchOutput>> {
     if (context.signal.aborted) return { status: "cancelled" };
+    if (!validExclusionMode(input)) {
+      return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", EXCLUSION_MODE_ERROR) };
+    }
     try {
       const { readdir } = await import("node:fs/promises");
       const { join, relative, resolve, sep } = await import("node:path");
       const maxResults = input.maxResults ?? 1000;
       const root = resolve(context.cwd, input.path ?? ".");
       if (input.mode === "fuzzy") {
-        // Keep filters exclusive to glob mode if a glob-filter schema is present.
-        if ("excludeGlobs" in input && input.excludeGlobs !== undefined) {
-          return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "excludeGlobs requires mode=glob.") };
-        }
         const query = fuzzyQuery(input.pattern);
         const limit = input.maxResults ?? 5;
         if (!query || limit > 50) {
@@ -99,9 +103,6 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
           evidence: [{ type: "file", description: "search_files: " + output.hits.length + " fuzzy path(s)", source: input.pattern, timestamp: Date.now() }] };
       }
       if (input.mode === "similar") {
-        if (input.excludeGlobs !== undefined) {
-          return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "excludeGlobs requires mode=glob.") };
-        }
         if (!isSimilarBasename(input.pattern)) {
           return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "Similar search needs one literal basename of up to 512 UTF-16 units. Set path to its parent directory.") };
         }

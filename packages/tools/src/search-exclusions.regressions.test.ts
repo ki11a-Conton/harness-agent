@@ -88,10 +88,16 @@ describe("search_files opt-in exclusions", () => {
     expect(reads).not.toHaveBeenCalled();
   });
 
-  it("rejects filters combined with sibling similarity", async () => {
-    const result = await invoke({ path: "src", pattern: "main.ts", mode: "similar", excludeGlobs: ["*.ts"] });
+  it.each(["similar", "fuzzy"] as const)("rejects filters in %s mode before enumeration", async mode => {
+    const args = { path: "src", pattern: "main.ts", mode, excludeGlobs: ["*.ts"] };
+    expect(searchFilesTool.inputSchema.safeParse(args).success).toBe(false);
+    const reads = vi.spyOn(fs, "readdir");
+    const opens = vi.spyOn(fs, "opendir");
+    const result = await invoke(args);
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("TOOL_SCHEMA_ERROR");
+    expect(reads).not.toHaveBeenCalled();
+    expect(opens).not.toHaveBeenCalled();
   });
 
   it("retains sandbox scope, permission and cancel gates", async () => {
