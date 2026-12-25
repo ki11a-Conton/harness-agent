@@ -15,7 +15,8 @@ import {
 } from "@ar/tools";
 import { Delegator, ParallelDelegator } from "@ar/agents";
 import { READONLY_TOOL_NAMES } from "../tool-names.js";
-import { COVERAGE_POLICY, withEmptySuiteObservation } from "../empty-suite.js";
+import { codingEvidence } from "../coding-evidence.js";
+import { withEmptySuiteObservation } from "../empty-suite.js";
 import { withVerificationFeedback } from "../verification-feedback.js";
 import { workerAgentDefinition } from "../worker-agent.js";
 import { createDelegationTools } from "../delegation-tools.js";
@@ -52,6 +53,7 @@ export function composeTools(
   // or explicitly by their config section — config intent wins.
   const delegationEnabled = features.delegation || config.delegation?.enabled === true;
   const memoryEnabled = features.memory || config.memory?.enabled === true;
+  const observeEmptySuite = codingEvidence(config.agentPromptPolicy?.version)?.coverage;
   const productionTools = createProductionTools({
     networkMode: () => "deny",
     verificationTarget: config.agentPromptPolicy?.version === FOCUS_POLICY
@@ -62,7 +64,7 @@ export function composeTools(
     harnessProfile: () => config.profile,
   }).map(tool => {
     const native = config.dataDir === undefined ? tool : withVerificationFeedback(tool, config.task?.verification);
-    return config.agentPromptPolicy?.version === COVERAGE_POLICY ? withEmptySuiteObservation(native) : native;
+    return observeEmptySuite ? withEmptySuiteObservation(native) : native;
   });
   for (const tool of productionTools) registry.register(tool);
 

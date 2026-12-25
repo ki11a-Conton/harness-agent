@@ -1,4 +1,5 @@
 import { RANGES_GUIDANCE, RANGES_POLICY } from "./diagnostic-ranges.js";
+import { codingEvidence, EVIDENCE_POLICY } from "./coding-evidence.js";
 import { FOCUS_GUIDANCE, FOCUS_POLICY } from "./verification-focus.js";
 import { buildCodingSystemPrompt, buildCodingV2SystemPrompt, CODING_PROMPT_VERSION, CODING_PROMPT_V2 } from "@ar/agents";
 import { createProductionTools } from "@ar/tools";
@@ -18,7 +19,7 @@ export interface AgentPromptPolicy {
   readonly readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
 }
 
-const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, HANDOFF_CHAIN_POLICY, RANGES_POLICY, COVERAGE_POLICY] as const;
+const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, HANDOFF_CHAIN_POLICY, RANGES_POLICY, COVERAGE_POLICY, EVIDENCE_POLICY] as const;
 export type CodingPromptVersion = typeof versions[number];
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
@@ -43,6 +44,11 @@ export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-
   if (version === COVERAGE_POLICY) {
     const base = createCodingPromptPolicy(CODING_PROMPT_V2);
     return Object.freeze({ ...base, version, primary: base.primary + "\n\n" + COVERAGE_GUIDANCE });
+  }
+  if (version === EVIDENCE_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    const guidance = codingEvidence(version)!.guidance;
+    return Object.freeze({ ...base, version, primary: base.primary + "\n\n" + guidance });
   }
   if (version !== CODING_PROMPT_VERSION) throw new TypeError("unsupported coding prompt version");
   return Object.freeze({

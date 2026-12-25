@@ -47,6 +47,18 @@ it("prices a one-step untrusted numeric block, preserving the receipt, original 
   expect(stderr.blocks).toEqual(hinted.blocks);
 });
 
+it("requires a matching combined primary and sufficient context, not just a ranges-capable launch", async () => {
+  const mixed = new WorkspaceContextPipeline({ discovery: { async discover() { return []; } }, codingPromptVersion: "coding-v2-evidence" });
+  const trace = history();
+  const active = await build(trace, mixed, "coding-v2-evidence");
+  expect(active.blocks[1]).toEqual((await build(trace)).blocks[1]);
+  expect((await build(trace, mixed, "coding-v2-evidence", 5800)).blocks).toHaveLength(1);
+  expect((await build(trace, pipeline, "coding-v2-evidence")).blocks).toHaveLength(1);
+  for (const other of ["coding-v2", "coding-v2-ranges", "coding-v2-coverage"]) {
+    expect((await build(trace, mixed, other)).blocks).toHaveLength(1);
+  }
+});
+
 it("skips stale, unrelated, unpaired, manual and unavailable checks", async () => {
   const [ask, answer, gate] = history() as [Entry, Entry, Entry];
   const trace = [ask, answer, gate];

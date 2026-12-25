@@ -126,3 +126,26 @@ it("worker prompt improvements leave actual tool permissions and limits unchange
   }
   expect(subagentDefinition(improved).systemPrompt).not.toMatch(/^- (write_file|edit_file|exec|update_plan):/m);
 });
+
+
+it("fits both evidence signals in the primary reserve while preserving the existing individual prompts and workers", () => {
+  const mixed = resolveAgentPromptPolicy("coding-v2-evidence")!;
+  const base = createCodingPromptPolicy("coding-v2");
+  expect(mixed).toEqual(createCodingPromptPolicy("coding-v2-evidence"));
+  expect(mixed.version).toBe("coding-v2-evidence");
+  expect(() => resolveAgentPromptPolicy("unknown")).toThrow("coding-v2-evidence");
+  expect(mixed.primary.startsWith(base.primary)).toBe(true);
+  expect(mixed.readonlyWorker).toBe(base.readonlyWorker);
+  expect(mixed.writeWorker).toBe(base.writeWorker);
+  expect(mixed.readCycleFeedback).toBeUndefined();
+  expect(mixed.handoffAdvice).toBeUndefined();
+  expect(DEFAULT_TOKEN_ESTIMATOR.estimate(mixed.primary)).toBeLessThanOrEqual(DEFAULT_CONTEXT_BUDGET.reserved.system);
+  for (const [version, gap, ranges] of [
+    ["coding-v2", false, false], ["coding-v2-coverage", true, false],
+    ["coding-v2-ranges", false, true], ["coding-v2-evidence", true, true],
+  ] as const) {
+    const { primary } = createCodingPromptPolicy(version);
+    expect(primary.includes("exec.testObservation")).toBe(gap);
+    expect(primary.includes("diagnosticRanges")).toBe(ranges);
+  }
+});
