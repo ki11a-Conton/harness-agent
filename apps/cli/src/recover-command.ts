@@ -37,11 +37,13 @@ export async function recoverListCmd(deps: {
   const sessions = await deps.store.listSessions();
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const active = sessions.filter((s) => s.status === "active");
-  // "Unfinished": active sessions with no completed/failed terminal turn.
+  // An active session may have many turns. A settled earlier turn cannot
+  // certify a still-running or waiting turn (including an older unresolved
+  // lineage). Preserve reporting empty active sessions as unfinished.
   for (const session of active) {
     const turns = await deps.store.listTurns(session.id);
-    const terminal = turns.some((t) => t.status === "completed" || t.status === "failed" || t.status === "cancelled");
-    if (!terminal) {
+    const allSettled = turns.length > 0 && turns.every((t) => t.status === "completed" || t.status === "failed" || t.status === "cancelled");
+    if (!allSettled) {
       scan.unfinishedSessions.push({
         sessionId: session.id,
         status: session.status,
