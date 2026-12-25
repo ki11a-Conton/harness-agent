@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:net';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
@@ -77,5 +77,35 @@ it('the selected fresh directory remains authoritative on restart and malformed 
     expect(await readFixtureDirectory(root)).toBe(directory);
     await writeFile(join(root, 'evidence/fixture-root.json'), JSON.stringify({ schemaVersion: 1, directory: '../other' }));
     await expect(readFixtureDirectory(root)).rejects.toThrow(/Invalid fixture directory record/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+const { runPortableDoctor } = await import(new URL('../../../scripts/release/portable-doctor.mjs', import.meta.url).href) as {
+  runPortableDoctor(launcher: string, cwd: string, env: NodeJS.ProcessEnv, cleanroom: string): Promise<{ dataDir: string; value: string }>;
+};
+
+it.each(['busy', 'partial', 'unrelated', 'wrong-exit'])('portable doctor isolates startup failures (%s)', async mode => {
+  const root = await mkdtemp(join(tmpdir(), 'portable doctor '));
+  try {
+    const launcher = join(root, 'agent.mjs');
+    await writeFile(launcher, `
+      import { appendFileSync } from 'node:fs';
+      import { basename } from 'node:path';
+      const slot = basename(process.env.HARNESS_DATA_DIR);
+      appendFileSync('attempts', slot + '\\n');
+      if (process.argv[2] !== 'doctor') process.exitCode = 9;
+      else if (slot === 'doctor-data') {
+        if (process.env.MODE === 'partial') console.log('started');
+        console.error(process.env.MODE === 'unrelated' ? 'bad config' : 'HARNESS_DATA_DIR_IN_USE: busy fixture');
+        process.exitCode = process.env.MODE === 'wrong-exit' ? 2 : 1;
+      } else console.log('0 error(s)');
+    `);
+    const result = runPortableDoctor(launcher, root, { ...process.env, MODE: mode }, root);
+    if (mode === 'busy') {
+      await expect(result).resolves.toMatchObject({ dataDir: join(root, 'doctor-data-1'), value: expect.stringContaining('0 error(s)') });
+    } else {
+      await expect(result).rejects.toThrow(mode === 'unrelated' ? /bad config/ : /HARNESS_DATA_DIR_IN_USE/);
+    }
+    expect(await readFile(join(root, 'attempts'), 'utf8')).toBe(mode === 'busy' ? 'doctor-data\ndoctor-data-1\n' : 'doctor-data\n');
   } finally { await rm(root, { recursive: true, force: true }); }
 });

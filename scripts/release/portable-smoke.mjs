@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { digest, verifyPortable } from './portable-lib.mjs';
 import { run, verifyArchive } from './portable.mjs';
+import { runPortableDoctor } from './portable-doctor.mjs';
 import { runCodingAcceptance } from '../research/coding-audit-20261007/acceptance.mjs';
 import { runEditReceiptAcceptance } from './edit-receipts-fixture.mjs';
 
@@ -27,7 +28,7 @@ try {
   const launcher = join(root, 'agent.mjs');
   const version = run(process.execPath, [launcher, '--version'], { cwd, env: environment });
   assert.ok(version.includes(`harness-agent ${values.version} source=${values['source-sha']}`));
-  const doctor = run(process.execPath, [launcher, 'doctor'], { cwd, env: environment });
+  const { value: doctor } = await runPortableDoctor(launcher, cwd, environment, cleanroom);
   assert.ok(doctor.includes('0 error(s)'), 'installed doctor has no errors');
   await writeFile(join(output, 'version.log'), version); await writeFile(join(output, 'doctor.log'), doctor);
   // The shared runner invokes only extracted application entries, plain Node,

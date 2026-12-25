@@ -17,13 +17,58 @@ type Frame={type:"snapshot";sequence:number;screen:string;info:WebTerminalInfo}|
 const MAX_INPUT=64*1024, MAX_BUFFER=2*1024*1024;
 function identity(value:unknown,name:string):string {const result=text(value,name);if(!/^[\w-]{1,128}$/u.test(result))throw new WorkspaceRemoteError("gateway/bad-request",`Invalid ${name}`);return result;}
 function dimensions(cols:unknown,rows:unknown):{cols:number;rows:number}{return{cols:integer(cols,"cols",2,500),rows:integer(rows,"rows",1,200)};}
-class Follower {
-  queue:Frame[]=[];bytes=0;ended=false;error:Error|undefined;wake:(()=>void)|undefined;
-  push(frame:Frame){if(this.ended)return;this.bytes+=Buffer.byteLength(JSON.stringify(frame));if(this.bytes>MAX_BUFFER){this.close(new WorkspaceRemoteError("terminal/unavailable","Terminal output consumer exceeded its buffer"));return;}this.queue.push(frame);this.wake?.();}
-  close(error?:Error){this.ended=true;this.error=error;this.wake?.();}
-  async *read(signal:AbortSignal):AsyncIterable<Frame>{const abort=()=>this.close();signal.addEventListener("abort",abort,{once:true});try{while(!signal.aborted){const next=this.queue.shift();if(next){this.bytes-=Buffer.byteLength(JSON.stringify(next));yield next;continue;}if(this.ended){if(this.error)throw this.error;return;}await new Promise<void>(done=>{this.wake=done;});this.wake=undefined;}}finally{signal.removeEventListener("abort",abort);this.close();}}
+export class TerminalFollower {
+  private readonly queue: Frame[] = [];
+  private bytes = 0;
+  private ended = false;
+  private error?: Error;
+  private wake: (() => void) | undefined;
+
+  push(frame: Frame) {
+    if (this.ended) return;
+    const bytes = Buffer.byteLength(JSON.stringify(frame));
+    if (this.bytes + bytes > MAX_BUFFER) {
+      this.close(new WorkspaceRemoteError("terminal/unavailable", "Terminal output consumer exceeded its buffer"));
+      return;
+    }
+    this.bytes += bytes;
+    this.queue.push(frame);
+    this.wake?.();
+  }
+
+  close(error?: Error) {
+    // Cleanup must not turn a previously reported overflow into a clean EOF.
+    if (this.ended) return;
+    this.ended = true;
+    if (error) this.error = error;
+    this.wake?.();
+  }
+
+  async *read(signal: AbortSignal): AsyncIterable<Frame> {
+    const abort = () => this.close();
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      while (!signal.aborted) {
+        const next = this.queue.shift();
+        if (next) {
+          this.bytes -= Buffer.byteLength(JSON.stringify(next));
+          yield next;
+          continue;
+        }
+        if (this.ended) {
+          if (this.error) throw this.error;
+          return;
+        }
+        await new Promise<void>(done => { this.wake = done; });
+        this.wake = undefined;
+      }
+    } finally {
+      signal.removeEventListener("abort", abort);
+      this.close();
+    }
+  }
 }
-interface OwnedTerminal {info:WebTerminalInfo;pty:IPty;screen:HeadlessTerminal;serializer:Serializer;sequence:number;followers:Set<Follower>;controller?:Follower;tail:Promise<void>;exited:Promise<void>;resolveExit:()=>void;timer?:ReturnType<typeof setTimeout>;closed:boolean;processExited:boolean;bufferedBytes:number;closing?:Promise<void>}
+interface OwnedTerminal {info:WebTerminalInfo;pty:IPty;screen:HeadlessTerminal;serializer:Serializer;sequence:number;followers:Set<TerminalFollower>;controller?:TerminalFollower;tail:Promise<void>;exited:Promise<void>;resolveExit:()=>void;timer?:ReturnType<typeof setTimeout>;closed:boolean;processExited:boolean;bufferedBytes:number;closing?:Promise<void>}
 /** Browser PTYs are private host tools; no ordinary chat process is exposed here. */
 export interface TerminalHost extends WorkspaceHost {
   externalSessionId?(nativeId:string):string;
@@ -172,7 +217,7 @@ export function createTerminalService(host:TerminalHost) {
   async function* stream(endpoint:string,args:unknown,signal:AbortSignal):AsyncIterable<unknown>{
     signal.throwIfAborted();
     if(endpoint==="terminal/retain"){const a=exact(args,["sessionId","id"]);const session=await requireFileSession(host,a.sessionId);lookup(session.id,identity(a.id,"terminal id"));yield{type:"retained"};await new Promise<void>(done=>{if(signal.aborted)done();else signal.addEventListener("abort",()=>done(),{once:true});});return;}
-    if(endpoint!=="terminal/follow")throw new WorkspaceRemoteError("gateway/not-found","Unknown terminal stream");const a=exact(args,["agentId","id","attachmentId"]);const session=await requireFileSession(host,a.agentId);const id=identity(a.id,"terminal id"),attachmentId=identity(a.attachmentId,"attachment id");const terminal=lookup(session.id,id);const follower=new Follower();
+    if(endpoint!=="terminal/follow")throw new WorkspaceRemoteError("gateway/not-found","Unknown terminal stream");const a=exact(args,["agentId","id","attachmentId"]);const session=await requireFileSession(host,a.agentId);const id=identity(a.id,"terminal id"),attachmentId=identity(a.attachmentId,"attachment id");const terminal=lookup(session.id,id);const follower=new TerminalFollower();
     const baseline=await enqueue(terminal,()=>{
       signal.throwIfAborted();
       if(terminal.closed)throw new WorkspaceRemoteError("terminal/unavailable","Terminal closed during attachment");

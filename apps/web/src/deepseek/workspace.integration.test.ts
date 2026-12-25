@@ -402,3 +402,35 @@ it("serializes workspace updates across two service instances using the same reg
   expect(results.map(r => r.status)).toEqual(["fulfilled", "fulfilled"]);
   expect(await createWorkspaceMetadataStore(s.host).read(s.signal)).toMatchObject({ revision: 2, pinnedSessionIds: ["a", "b"] });
 });
+
+it("workspace reconciliation cannot erase a session registered during a stale listing", async () => {
+  const s = await setup();
+  await s.workspace.call("workspace/create", { request: { path: s.cwd } }, s.signal);
+  const stale = await s.harness.store.listSessions();
+  const newer = await s.harness.runtime.createSession({ agent: s.harness.agents[0]!, cwd: s.cwd });
+  const second = createWorkspaceMetadataStore(s.host);
+  let registration!: Promise<unknown>;
+  const spy = vi.spyOn(s.harness.store, "listSessions").mockImplementationOnce(async () => {
+    // A different client records a new session and its chosen order while the listing is in flight.
+    registration = second.update(document => { document.items[0]!.sessionIds.push(newer.id); }, s.signal);
+    return stale;
+  });
+  try {
+    await s.workspace.workspace(undefined, s.signal);
+    await registration;
+  } finally { spy.mockRestore(); }
+  const snapshot = await second.read(s.signal);
+  expect(snapshot.items[0]!.sessionIds).toEqual([s.session.id, newer.id]);
+  await s.workspace.workspace(undefined, s.signal);
+  expect(await second.read(s.signal)).toEqual(snapshot);
+});
+
+it("workspace follow stops between two deltas from the same refresh", async () => {
+  const s = await setup(), ctrl = new AbortController();
+  const feed = s.workspace.stream("workspace/follow", {}, ctrl.signal)[Symbol.asyncIterator]();
+  expect((await feed.next()).value).toMatchObject({ type: "baseline" });
+  await s.workspace.call("workspace/create", { request: { path: s.cwd } }, s.signal);
+  expect((await feed.next()).value).toMatchObject({ type: "upsert" });
+  ctrl.abort();
+  expect((await feed.next()).done).toBe(true);
+});

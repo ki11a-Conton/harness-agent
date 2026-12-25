@@ -188,3 +188,15 @@ it("shows the principal native managed process as well as its real verifier thro
     }
   }
 }, 30000);
+
+it("editor links keep backslashes distinct from path separators on POSIX", () => {
+  const f = fixture();
+  const paths = ["src\\report #1%.ts", "src/report #1%.ts"];
+  for (const path of paths) f.call("write_file", { path, content: "ok" }, {});
+  const files = f.status().files;
+  expect(files.map(file => file.path)).toEqual(paths);
+  const targets = files.map(file => decodeURIComponent(new URL(file.editorUri).pathname));
+  const first = process.platform === "win32" ? paths[1] : paths[0];
+  expect(targets[0]!.endsWith("/" + first + ":1")).toBe(true);
+  expect(targets[1]!.endsWith("/" + paths[1] + ":1")).toBe(true);
+});

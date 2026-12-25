@@ -951,3 +951,45 @@ it.each(["change", "cancel", "ambiguous"])("scopeSymbols rechecks the shared sna
   expect(result.output).toBeUndefined();
   expect(meter.handles[0]?.fd).toBe(-1);
 });
+
+it("scopeSymbol resolves static quoted keys and ignores dynamic lookups", async () => {
+  const path = "keys.ts";
+  await fs.writeFile(join(cwd, path), [
+    'const a = { "run"() {} };',
+    "const b = { ['nested']: { [/* key */ 'run']: () => 2 } };",
+    'api["sub"].run = function() {};',
+    'api.sub["run"] = () => 4;',
+    'const dynamic = { [run]() {} };',
+    'dynamic[run] = () => 6;',
+    'api[key].run = () => 7;',
+    'api["extra"] = { "run": () => 8 };',
+  ].join("\n"));
+  for (const [scopeSymbol, startLine] of [["a.run", 1], ["b.nested.run", 2], ["api.extra.run", 8]] as const)
+    expect((await invoke({ path, scopeSymbol })).output).toMatchObject({ scopeSymbol, startLine });
+  expect((await invoke({ path, scopeSymbol: "api.sub.run" })).error?.message).toContain("[3,4]");
+  expect((await invoke({ path, scopeSymbol: "run" })).error?.message).toContain("[1,2,3,4,7,8]");
+  for (const scopeSymbol of ["dynamic.run", "api.key.run"])
+    expect((await invoke({ path, scopeSymbol })).status).toBe("failed");
+});
+
+it("scopeSymbols rejects an ambiguous bracket reassignment as a whole", async () => {
+  const path = "reassign.js";
+  await fs.writeFile(join(cwd, path), 'const api = { run() {} };\napi["run"] = () => 1;\nfunction save() {}');
+  const result = await invoke({ path, scopeSymbols: ["api.run", "save"], versioned: true });
+  expect(result.status).toBe("failed");
+  expect(result.error?.message).toMatch(/scopeSymbols\[0\].*\[1,2\]/);
+  expect(result.output).toBeUndefined();
+  expect(result.evidence).toBeUndefined();
+});
+
+it("scopeSymbol follows TypeScript angle assertions only to the bound value", async () => {
+  const path = "assertions.ts";
+  await fs.writeFile(join(cwd, path), [
+    "const run = <Runner> /* comment */ (() => 1);",
+    "const api = <Api>{ run: () => 2 };",
+    "const wrapped = <Runner>factory(() => 3);",
+  ].join("\n"));
+  expect((await invoke({ path, scopeSymbol: "run" })).error?.message).toContain("[1,2]");
+  expect((await invoke({ path, scopeSymbol: "api.run" })).output).toMatchObject({ startLine: 2 });
+  expect((await invoke({ path, scopeSymbol: "wrapped" })).status).toBe("failed");
+});

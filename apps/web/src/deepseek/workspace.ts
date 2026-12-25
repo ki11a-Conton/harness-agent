@@ -78,18 +78,23 @@ export function createWorkspaceMetadataStore(host:WorkspaceHost) {
     if(result.status!=="success")throw new WorkspaceRemoteError(result.status==="cancelled"?"gateway/cancelled":"gateway/internal",result.error?.message??"Workspace metadata operation failed");
     return documentSchema.parse(result.output);
   }
+  function updateIfChanged(mutate: (document: WorkspaceDocument) => Promise<boolean>, signal: AbortSignal) {
+    return serialized(async () => {
+      const current = await invoke(read, {}, signal);
+      const expectedRevision = current.revision;
+      const changed = await mutate(current);
+      signal.throwIfAborted();
+      if (!changed) return current;
+      current.revision++;
+      return invoke(write, { expectedRevision, document: current }, signal);
+    });
+  }
   return {
     path,tools:[read,write],
     async read(signal:AbortSignal){return serialized(() => invoke(read, {}, signal));},
-    async update(mutate:(document:WorkspaceDocument)=>void,signal:AbortSignal):Promise<WorkspaceDocument>{
-      return serialized(async () => {
-        signal.throwIfAborted();
-        const current = await invoke(read, {}, signal);
-        const expectedRevision = current.revision;
-        mutate(current);
-        current.revision++;
-        return invoke(write, { expectedRevision, document: current }, signal);
-      });
+    updateIfChanged,
+    update(mutate:(document:WorkspaceDocument)=>void,signal:AbortSignal):Promise<WorkspaceDocument>{
+      return updateIfChanged(async document => { mutate(document); return true; }, signal);
     }
   };
 }
@@ -116,12 +121,32 @@ export function createWorkspaceService(host:WorkspaceHost) {
       if(!row.sessionIds.includes(sessionId)){row.sessionIds.unshift(sessionId);row.updatedAt=now();}
     },signal);
   }
-  async function reconcile(signal:AbortSignal) {
-    const sessions=await host.harness.store.listSessions();const document=await metadata.read(signal);
-    if(document.items.some(row=>sessions.some(session=>session.cwd===row.path&&session.status!=="failed"&&!row.sessionIds.includes(session.id)) || row.sessionIds.some(id=>!sessions.some(session=>session.id===id&&session.cwd===row.path&&session.status!=="failed")))) {
-      return metadata.update(current=>{for(const row of current.items){const ids=new Set(row.sessionIds);for(const session of sessions.sort((a,b)=>a.createdAt-b.createdAt)){if(session.cwd===row.path&&session.status!=="failed"&&!ids.has(session.id)){row.sessionIds.unshift(session.id);ids.add(session.id);row.updatedAt=now();}}row.sessionIds=row.sessionIds.filter(id=>sessions.some(s=>s.id===id&&s.cwd===row.path&&s.status!=="failed"));}},signal);
-    }
-    return document;
+  function reconcile(signal: AbortSignal) {
+    // List inside the same critical section as registration. A stale listing
+    // must never remove an ID that a concurrent writer has just accounted for.
+    return metadata.updateIfChanged(async document => {
+      if (!document.items.length) return false;
+      const sessions = await host.harness.store.listSessions();
+      signal.throwIfAborted();
+      const byPath = new Map<string, Set<string>>();
+      for (const session of sessions.filter(s => s.status !== "failed").sort((a, b) => a.createdAt - b.createdAt)) {
+        const ids = byPath.get(session.cwd);
+        if (ids) ids.add(session.id);
+        else byPath.set(session.cwd, new Set([session.id]));
+      }
+      let changed = false;
+      for (const row of document.items) {
+        const valid = byPath.get(row.path);
+        const retained = row.sessionIds.filter(id => valid?.has(id));
+        const known = new Set(retained);
+        const added = Array.from(valid ?? []).filter(id => !known.has(id)).reverse();
+        if (!added.length && retained.length === row.sessionIds.length) continue;
+        row.sessionIds = [...added, ...retained];
+        row.updatedAt = now();
+        changed = true;
+      }
+      return changed;
+    }, signal);
   }
   async function activity(id:string,signal:AbortSignal):Promise<Array<{kind:string;items?:Array<{id:string;label?:string}>}>> {
     if(host.sessionActivity)return host.sessionActivity(id,signal);
@@ -181,15 +206,43 @@ export function createWorkspaceService(host:WorkspaceHost) {
     }
     throw new WorkspaceRemoteError("gateway/not-found","Unknown workspace endpoint");
   }
-  async function* stream(endpoint:string,args:unknown,signal:AbortSignal):AsyncIterable<unknown> {
-    if(endpoint!=="workspace/follow")throw new WorkspaceRemoteError("gateway/not-found","Unknown workspace stream");exact(args,[]);signal.throwIfAborted();
-    let prior=await reconcile(signal);yield{type:"baseline",value:{items:prior.items,archivedSessionIds:prior.archivedSessionIds,pinnedSessionIds:prior.pinnedSessionIds}};
-    while(!signal.aborted){await new Promise<void>(done=>{const timer=setTimeout(finish,350);function finish(){clearTimeout(timer);signal.removeEventListener("abort",finish);done();}signal.addEventListener("abort",finish,{once:true});});if(signal.aborted)return;const next=await reconcile(signal);if(next.revision===prior.revision)continue;
-      for(const row of prior.items)if(!next.items.some(item=>item.workspaceId===row.workspaceId))yield{type:"remove",workspaceId:row.workspaceId};
-      for(const row of next.items)if(JSON.stringify(row)!==JSON.stringify(prior.items.find(item=>item.workspaceId===row.workspaceId)))yield{type:"upsert",workspace:row};
-      if(JSON.stringify(next.items.map(row=>row.workspaceId))!==JSON.stringify(prior.items.map(row=>row.workspaceId)))yield{type:"order",workspaceIds:next.items.map(row=>row.workspaceId)};
-      if(JSON.stringify(next.archivedSessionIds)!==JSON.stringify(prior.archivedSessionIds))yield{type:"archived",archivedSessionIds:next.archivedSessionIds};
-      if(JSON.stringify(next.pinnedSessionIds)!==JSON.stringify(prior.pinnedSessionIds))yield{type:"pinned",pinnedSessionIds:next.pinnedSessionIds};prior=next;
+  function* changes(prior: WorkspaceDocument, next: WorkspaceDocument) {
+    const before = new Map(prior.items.map(row => [row.workspaceId, row]));
+    const after = new Map(next.items.map(row => [row.workspaceId, row]));
+    for (const workspaceId of before.keys()) {
+      if (!after.has(workspaceId)) yield { type: "remove", workspaceId };
+    }
+    for (const row of next.items) {
+      if (JSON.stringify(row) !== JSON.stringify(before.get(row.workspaceId))) yield { type: "upsert", workspace: row };
+    }
+    const workspaceIds = [...after.keys()];
+    if (JSON.stringify(workspaceIds) !== JSON.stringify([...before.keys()])) yield { type: "order", workspaceIds };
+    if (JSON.stringify(next.archivedSessionIds) !== JSON.stringify(prior.archivedSessionIds))
+      yield { type: "archived", archivedSessionIds: next.archivedSessionIds };
+    if (JSON.stringify(next.pinnedSessionIds) !== JSON.stringify(prior.pinnedSessionIds))
+      yield { type: "pinned", pinnedSessionIds: next.pinnedSessionIds };
+  }
+  async function* stream(endpoint: string, args: unknown, signal: AbortSignal): AsyncIterable<unknown> {
+    if (endpoint !== "workspace/follow") throw new WorkspaceRemoteError("gateway/not-found", "Unknown workspace stream");
+    exact(args, []);
+    signal.throwIfAborted();
+    let prior = await reconcile(signal);
+    if (signal.aborted) return;
+    yield { type: "baseline", value: { items: prior.items, archivedSessionIds: prior.archivedSessionIds, pinnedSessionIds: prior.pinnedSessionIds } };
+    while (!signal.aborted) {
+      await new Promise<void>(done => {
+        const timer = setTimeout(finish, 350);
+        function finish() { clearTimeout(timer); signal.removeEventListener("abort", finish); done(); }
+        signal.addEventListener("abort", finish, { once: true });
+      });
+      if (signal.aborted) return;
+      const next = await reconcile(signal);
+      if (next.revision === prior.revision) continue;
+      for (const change of changes(prior, next)) {
+        if (signal.aborted) return;
+        yield change;
+      }
+      prior = next;
     }
   }
   return {endpoints,call,stream,accountSession,metadata,async workspace(id?:string,signal:AbortSignal=new AbortController().signal){const document=await reconcile(signal);const row=id===undefined?document.items[0]:workspace(document,id);if(!row)throw new WorkspaceRemoteError("workspace/not-found","No workspace registered");return{id:row.workspaceId,path:row.path,title:row.title};},async getArchivedIds(signal:AbortSignal=new AbortController().signal){return(await metadata.read(signal)).archivedSessionIds;}};

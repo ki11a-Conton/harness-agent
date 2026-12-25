@@ -1,4 +1,4 @@
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSecrets } from "@ar/security";
 import type { PageProjection, JsonValue } from "./projections.js";
 
@@ -22,9 +22,12 @@ export interface CodingStatus {
 function editorUri(cwd: string, value: string): string | undefined {
   if (!value || /[\x00-\x1f]/.test(value)) return undefined;
   const absolute = resolve(cwd, value), rel = relative(resolve(cwd), absolute);
-  if (isAbsolute(rel) || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\")) return undefined;
+  if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) return undefined;
   const url = new URL("vscode://file/");
-  url.pathname = (absolute.startsWith("/") ? "" : "/") + absolute.replace(/\\/g, "/").replaceAll("%", "%25") + ":1";
+  // A POSIX backslash is a filename byte. Escape percent signs first so
+  // a literal "%5C" cannot turn into a backslash when the URI is decoded.
+  const path = absolute.replaceAll("%", "%25").replaceAll("\\", sep === "\\" ? "/" : "%5C");
+  url.pathname = (path.startsWith("/") ? "" : "/") + path + ":1";
   return url.href;
 }
 

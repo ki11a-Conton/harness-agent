@@ -28,7 +28,7 @@ const definitions = new Set([
 const bindings = new Set(["variable_declarator", "assignment_expression", "field_definition", "public_field_definition", "pair"]);
 const callable = new Set(["arrow_function", "function_expression", "generator_function"]);
 
-const expressionWrappers = new Set(["parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"]);
+const expressionWrappers = new Set(["parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression", "type_assertion"]);
 
 // Follow only transparent JS/TS wrappers. A call, sequence or conditional
 // expression can contain callbacks without actually binding them here.
@@ -36,8 +36,9 @@ function boundCallable(value: Node | null): Node | undefined {
   for (let depth = 0; value && depth <= 160; depth++) {
     if (callable.has(value.type)) return value;
     if (!expressionWrappers.has(value.type)) return undefined;
-    let inner = value.firstNamedChild;
-    while (inner?.type === "comment") inner = inner.nextNamedSibling;
+    const typeFirst = value.type === "type_assertion";
+    let inner = typeFirst ? value.lastNamedChild : value.firstNamedChild;
+    while (inner?.type === "comment") inner = typeFirst ? inner.previousNamedSibling : inner.nextNamedSibling;
     value = inner;
   }
   return undefined;
@@ -54,15 +55,32 @@ function describe(node: Node, range: LineRange): Declaration | undefined {
     if (!value) return undefined;
     if (kind === "pair") name = node.childForFieldName("key");
     const left = node.childForFieldName("left");
-    name ??= left?.childForFieldName("property") ?? left ?? node.childForFieldName("property");
+    name ??= left ? memberKey(left) : node.childForFieldName("property");
     kind = value.type;
   }
   const id = identifier(name);
   return { ...range, kind, ...(id ? { name: id } : {}) };
 }
 
+// Only literal keys are statically known. In particular, obj[key] and
+// { [key]() {} } do not declare a member named "key".
+function literalKey(node: Node | null): Node | null {
+  return node?.type === "string" || node?.type === "template_string" ? node : null;
+}
+
+function memberKey(node: Node): Node | null {
+  if (node.type === "subscript_expression") return literalKey(node.childForFieldName("index"));
+  return node.childForFieldName("property") ?? node;
+}
+
 function identifier(node: Node | null): string | undefined {
-  const id = node && node.endIndex - node.startIndex <= 80 ? node.text : "";
+  if (node?.type === "computed_property_name") {
+    let key = node.firstNamedChild;
+    while (key?.type === "comment") key = key.nextNamedSibling;
+    node = literalKey(key);
+  }
+  if (!node || node.endIndex - node.startIndex > 82) return undefined;
+  const id = literalKey(node) ? node.text.slice(1, -1) : node.text;
   return isScopeName(id) ? id : undefined;
 }
 
@@ -80,12 +98,12 @@ function pushOwner(path: Array<string | undefined>, node: Node): void {
     }
   } else if (node.type === "assignment_expression") {
     const left = node.childForFieldName("left");
-    if (left?.type !== "member_expression") return;
+    if (left?.type !== "member_expression" && left?.type !== "subscript_expression") return;
     owner = left.childForFieldName("object");
   } else return;
   const parts: Array<string | undefined> = [];
-  while (owner?.type === "member_expression" && parts.length < 3) {
-    parts.push(identifier(owner.childForFieldName("property")));
+  while ((owner?.type === "member_expression" || owner?.type === "subscript_expression") && parts.length < 3) {
+    parts.push(identifier(memberKey(owner)));
     owner = owner.childForFieldName("object");
   }
   if (parts.length < 3) parts.push(identifier(owner));
