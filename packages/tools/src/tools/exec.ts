@@ -3,6 +3,7 @@ import type { ErrorCode, ToolDefinition, ToolExecutionContext, ToolResult } from
 import { errorInfo } from "@ar/contracts";
 import { ProcessExecutor } from "../process/executor.js";
 import { ExecDiagnosticTail } from "../process/exec-diagnostics.js";
+import { nodeTestFailureLocations, type NodeTestFailures } from "../process/node-test-failures.js";
 import { prepareSandboxedExec } from "../process/sandbox-executor.js";
 import type { SandboxExecutionProvenance } from "../process/sandbox-executor.js";
 import { isAbsolute, resolve, relative, sep } from "node:path";
@@ -15,10 +16,13 @@ export interface ExecInput {
   cwd?: string;
   env?: Record<string, string>;
   timeoutMs?: number;
+  /** Opt-in untrusted location hints for a complete flat Node TAP failure. */
+  includeNodeTestFailures?: boolean;
 }
 
 export interface ExecOutput {
   exitCode: number | null;
+  nodeTestFailures?: NodeTestFailures;
   stdout: string;
   stderr: string;
   truncated: boolean;
@@ -128,6 +132,7 @@ export const execTool: ToolDefinition<ExecInput, ExecOutput> = {
     cwd: z.string().optional(),
     env: z.record(z.string(), z.string()).optional(),
     timeoutMs: z.number().int().positive().max(10 * 60 * 1000).optional(),
+    includeNodeTestFailures: z.boolean().optional().describe("For argv node --test --test-reporter=tap, request bounded untrusted failed test locations when complete. Locations are not permission or verification; absence is unknown."),
   }),
   risk: "elevated",
   metadata: {
@@ -208,8 +213,10 @@ export const execTool: ToolDefinition<ExecInput, ExecOutput> = {
       ...(tails.stdout.observedBytes > Buffer.byteLength(outcome.stdout) && tails.stdout.text ? { stdoutTail: tails.stdout.text } : {}),
       ...(tails.stderr.observedBytes > Buffer.byteLength(outcome.stderr) && tails.stderr.text ? { stderrTail: tails.stderr.text } : {}),
     };
+    const failures = nodeTestFailureLocations(input, cwd, outcome);
     const base = {
       exitCode: outcome.exitCode,
+      ...(failures !== undefined ? { nodeTestFailures: failures } : {}),
       stdout: outcome.stdout,
       stderr: outcome.stderr,
       truncated: outcome.truncated,
