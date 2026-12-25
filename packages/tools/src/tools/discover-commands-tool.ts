@@ -14,6 +14,7 @@ import { discoverCommands, summarize, type CommandDiscoveryResult } from "../com
 export interface DiscoverCommandsToolInput {
   path?: string;
   packageFile?: string;
+  scriptName?: string;
   includeInvocations?: boolean;
 }
 
@@ -25,8 +26,11 @@ const inputSchema = z.object({
       part !== "" && part !== "." && part !== ".." && !/[\\:*?\u0000-\u001f]/u.test(part));
   }, "Expected an exact relative package.json path.").optional()
     .describe("Only scripts from this exact manifest relative to path (apps/web/package.json). Keeps workspace runner evidence; check packageSelection.resolved and omittedCommands."),
+  scriptName: z.string().min(1).max(128).refine(name => /^[A-Za-z0-9]/u.test(name) && !/[^A-Za-z0-9_.:-]/u.test(name), "Expected an exact safe script key.").optional()
+    .describe("Requires packageFile. Select an exact recognized verification/build script name before the 60-command limit; check scriptSelection.resolved. No wildcard or command execution."),
   includeInvocations: z.boolean().optional().describe("Add exec {command,args,cwd} for Make targets and scripts with a known runner to preserve dependencies and lifecycle."),
-});
+}).refine(input => input.scriptName === undefined || input.packageFile !== undefined,
+  { message: "scriptName requires packageFile." });
 
 export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, CommandDiscoveryResult & { summary: Partial<Record<string, string>> }> = {
   name: "discover_commands",
@@ -49,7 +53,7 @@ export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, Com
     try {
       const root = resolve(context.cwd, input.path ?? ".");
       const result = await discoverCommands(root, {
-        includeInvocations: input.includeInvocations === true, packageFile: input.packageFile, signal: context.signal,
+        includeInvocations: input.includeInvocations === true, packageFile: input.packageFile, scriptName: input.scriptName, signal: context.signal,
       });
       context.signal.throwIfAborted();
       return {

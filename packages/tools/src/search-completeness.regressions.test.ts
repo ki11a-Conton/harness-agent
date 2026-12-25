@@ -347,3 +347,104 @@ describe("discover_commands exact package selection", () => {
     expect(reads).not.toHaveBeenCalled();
   });
 });
+
+describe("discover_commands exact verification script selection", () => {
+  const packageFile = "apps/prices/package.json";
+  const scriptName = "test:zz-display";
+  async function pkg(dir: string, body: object) {
+    await fs.mkdir(join(root, dir), { recursive: true });
+    await fs.writeFile(join(root, dir, "package.json"), JSON.stringify(body));
+  }
+  async function workspace(scripts: Record<string, unknown>, extras: object = {}) {
+    await pkg(".", { workspaces: ["apps/*"], packageManager: "npm@11.0.0", scripts: { [scriptName]: "node wrong-root.cjs" } });
+    await pkg("apps/prices", { scripts, ...extras });
+    await pkg("apps/other", { scripts: { [scriptName]: "node wrong-other.cjs" } });
+  }
+
+  it("returns the exact script omitted by the cap with inherited runner evidence", async () => {
+    const scripts = Object.fromEntries(Array.from({ length: 65 }, (_, i) => ["test:" + String(i).padStart(2, "0"), "node other.cjs"]));
+    await workspace({ ...scripts, test: "node standard.cjs", [scriptName]: "node actual.cjs" });
+    const invoke = setup();
+    const broad = await invoke("discover_commands", { packageFile, includeInvocations: true });
+    expect(broad.status).toBe("success");
+    const rows = (broad.output as { discovered: { scriptName?: string }[] }).discovered;
+    expect(rows).toHaveLength(60);
+    expect(rows.some(row => row.scriptName === scriptName)).toBe(false);
+    expect(broad.output).not.toHaveProperty("scriptSelection");
+    const reads = vi.spyOn(fs, "readFile");
+    const focused = await invoke("discover_commands", { packageFile, scriptName, includeInvocations: true });
+    expect(focused.status).toBe("success");
+    expect(focused.output).toMatchObject({
+      packageSelection: { file: packageFile, resolved: true, omittedCommands: 66 },
+      scriptSelection: { name: scriptName, resolved: true },
+      sourceFilesChecked: ["package.json", packageFile],
+      discovered: [{ kind: "test", file: packageFile, command: "node actual.cjs", scriptName, invocation: {
+        command: "npm", args: ["run", scriptName], cwd: join(root, "apps/prices"),
+      } }],
+      summary: { test: "node actual.cjs" },
+    });
+    expect((focused.output as { discovered: unknown[] }).discovered).toHaveLength(1);
+    expect(reads.mock.calls.map(([file]) => String(file))).not.toContain(join(root, "apps/other/package.json"));
+  });
+
+  it("does not substitute same-named sibling/root scripts, casing or an unclassified script", async () => {
+    await workspace({ "test:ZZ-display": "node case.cjs", custom: "node custom.cjs", "test:empty": "", "test:invalid": 4 });
+    for (const name of [scriptName, "custom", "test:empty", "test:invalid"]) {
+      const result = await setup()("discover_commands", { packageFile, scriptName: name, includeInvocations: true });
+      expect(result.output).toMatchObject({
+        packageSelection: { file: packageFile, resolved: true, omittedCommands: 1 },
+        scriptSelection: { name, resolved: false }, discovered: [], summary: {},
+      });
+    }
+    const result = await setup()("discover_commands", { packageFile: "apps/missing/package.json", scriptName });
+    expect(result.output).toMatchObject({
+      packageSelection: { resolved: false }, scriptSelection: { name: scriptName, resolved: false }, discovered: [], summary: {},
+    });
+  });
+
+  it("preserves the partial-scan guard against suggesting an inferred invocation", async () => {
+    await workspace({ [scriptName]: "node actual.cjs" });
+    await fs.mkdir(join(root, "blocked"));
+    const actual = fs.readdir.bind(fs);
+    vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof fs.readdir>) => {
+      if (String(args[0]) === join(root, "blocked")) throw new Error("unreadable");
+      return actual(...args);
+    }) as typeof fs.readdir);
+    const result = await setup()("discover_commands", { packageFile, scriptName, includeInvocations: true });
+    expect(result.output).toMatchObject({
+      scriptSelection: { name: scriptName, resolved: true }, traversal: { complete: false, unreadableDirectories: 1 },
+      discovered: [{ scriptName, command: "node actual.cjs" }],
+    });
+    expect(result.output).not.toHaveProperty("discovered.0.invocation");
+  });
+
+  it("supports a known script without guessing an unavailable runner", async () => {
+    await workspace({ [scriptName]: "node actual.cjs" }, { packageManager: "unsupported" });
+    for (const includeInvocations of [true, false]) {
+      const result = await setup()("discover_commands", { packageFile, scriptName, includeInvocations });
+      expect(result.output).toMatchObject({ scriptSelection: { resolved: true }, discovered: [{ scriptName }] });
+      expect(result.output).not.toHaveProperty("discovered.0.invocation");
+    }
+  });
+
+  it("rejects missing package or unsafe names before reading any file", async () => {
+    const dirs = vi.spyOn(fs, "readdir"), reads = vi.spyOn(fs, "readFile");
+    for (const args of [{ scriptName }, ...["", "*", "test:?", "-test", "test;echo", "test fake", "x".repeat(129)].map(name => ({ packageFile, scriptName: name }))]) {
+      const result = await setup()("discover_commands", args);
+      expect(result.status).toBe("failed");
+      expect(result.error?.code).toBe("TOOL_SCHEMA_ERROR");
+    }
+    expect(dirs).not.toHaveBeenCalled();
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it("retains permission, scope and cancellation gates for an exact script", async () => {
+    const dirs = vi.spyOn(fs, "readdir"), reads = vi.spyOn(fs, "readFile");
+    const args = { packageFile, scriptName };
+    expect((await setup(undefined, false)("discover_commands", args)).status).toBe("denied");
+    expect((await setup()("discover_commands", { ...args, path: ".." })).status).toBe("denied");
+    expect((await setup(AbortSignal.abort())("discover_commands", args)).status).toBe("cancelled");
+    expect(dirs).not.toHaveBeenCalled();
+    expect(reads).not.toHaveBeenCalled();
+  });
+});

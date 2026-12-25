@@ -43,6 +43,8 @@ export interface CommandDiscoveryResult {
   sourceFilesChecked: string[];
   /** Explicit manifest filter only. Unresolved is not evidence that the package has no tests. */
   packageSelection?: { file: string; resolved: boolean; omittedCommands: number };
+  /** Exact recognized script filter within packageSelection, not an execution receipt. */
+  scriptSelection?: { name: string; resolved: boolean };
   /** Directory enumeration did not visit every reachable subtree/file. */
   traversal?: { complete: false; unreadableDirectories: number; unrepresentableEntries?: number; fileLimitReached: boolean };
 }
@@ -136,7 +138,7 @@ interface PackageManifest {
   scripts?: Record<string, unknown>;
   packageManager?: unknown;
 }
-interface CommandDiscoveryOptions { includeInvocations?: boolean; packageFile?: string; signal?: AbortSignal }
+interface CommandDiscoveryOptions { includeInvocations?: boolean; packageFile?: string; scriptName?: string; signal?: AbortSignal }
 
 function parsePackageJson(text: string): PackageManifest | null {
   try {
@@ -340,7 +342,7 @@ export function parseCiRuns(text: string, file: string): DiscoveredCommand[] {
 async function discoverFromFiles(root: string, options: CommandDiscoveryOptions): Promise<CommandDiscoveryResult> {
   const discovered: DiscoveredCommand[] = [];
   const sourceFilesChecked: string[] = [];
-  const { signal, packageFile } = options;
+  const { signal, packageFile, scriptName } = options;
   const packageSelection = packageFile === undefined ? undefined : { file: packageFile, resolved: false };
   const { files, unreadableDirectories, unrepresentableEntries, fileLimitReached } = await listFiles(root, signal);
 
@@ -413,12 +415,13 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
   }
 
   signal?.throwIfAborted();
-  discovered.sort(compareDiscovered);
+  const eligible = scriptName === undefined ? discovered : discovered.filter(row => row.scriptName === scriptName);
+  eligible.sort(compareDiscovered);
   // Root (or explicitly selected package) entrypoints must survive even with
   // more than 60 workspace or variant commands. The reserved set has at most
   // one canonical script per kind; fill remaining capacity in the same order.
-  const retained = new Set(discovered.filter(row => packageSelection ? row.scriptName === row.kind : isRootCanonical(row)));
-  for (const command of discovered) {
+  const retained = new Set(eligible.filter(row => packageSelection ? row.scriptName === row.kind : isRootCanonical(row)));
+  for (const command of eligible) {
     if (retained.size >= MAX_DISCOVERED) break;
     retained.add(command);
   }
@@ -427,6 +430,7 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     discovered: [...retained].sort(compareDiscovered),
     sourceFilesChecked,
     ...(packageSelection ? { packageSelection: { ...packageSelection, omittedCommands: discovered.length - retained.size } } : {}),
+    ...(scriptName === undefined ? {} : { scriptSelection: { name: scriptName, resolved: eligible.length > 0 } }),
     ...(partial ? { traversal: {
       complete: false, unreadableDirectories, fileLimitReached, ...(unrepresentableEntries ? { unrepresentableEntries } : {}),
     } } : {}),
@@ -496,5 +500,6 @@ export function mergeIntoWorkingState(state: WorkingState, result: CommandDiscov
 }
 
 export async function discoverCommands(root: string, options: CommandDiscoveryOptions = {}): Promise<CommandDiscoveryResult> {
+  if (options.scriptName !== undefined && options.packageFile === undefined) throw new Error("scriptName requires packageFile.");
   return discoverFromFiles(root, options);
 }
