@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import type { SessionId } from "@ar/contracts";
 import type { Harness } from "@ar/harness";
+import type { SessionMetadata } from "./metadata.js";
 import { fail, keys, string } from "./events.js";
 
 // Canonical URI/mention encoding adapted from DeepSeek Harness's MIT
@@ -34,7 +36,23 @@ function clip(text: string, bytes: number): string | undefined {
   const length = prefix.write(text, "utf8");
   return prefix.toString("utf8", 0, length) + truncationMarker;
 }
-export function createSessionReferences(harness: Harness, titleOf: (id: string, signal: AbortSignal) => Promise<string | undefined>) {
+type Presentation = Pick<SessionMetadata, "title" | "displayTexts">;
+
+export function displayTextOf(details: Presentation, content: string): string | undefined {
+  return details.displayTexts?.[createHash("sha256").update(content).digest("hex")];
+}
+
+export function createSessionReferences(harness: Harness, readPresentation: (id: string, signal: AbortSignal) => Promise<Presentation>) {
+  async function titleOf(id: SessionId, signal: AbortSignal) {
+    const first = (await harness.store.listMessages(id)).find(message => message.role === "user");
+    // Read presentation metadata after messages: admission persists its display
+    // mapping before the immutable expanded message can become visible.
+    const details = await readPresentation(id, signal);
+    if (details.title) return details.title;
+    if (!first) return undefined;
+    const text = displayTextOf(details, first.content) ?? first.content;
+    return text.trim().replace(/\s+/gu, " ").slice(0, 80);
+  }
   async function owned(id: string) {
     const session = await harness.store.getSession(id as SessionId);
     if (!session || session.status === "failed") fail("session/not-found", "Referenced session is unavailable");
@@ -71,13 +89,18 @@ export function createSessionReferences(harness: Harness, titleOf: (id: string, 
       for (const [sourceId, label] of references) {
         signal.throwIfAborted(); if (sourceId === id) fail("session/reference-self", "A session cannot reference itself");
         const source = await owned(sourceId), messages = await harness.store.listMessages(source.id);
+        // Read the source mapping after its messages, as for candidate titles.
+        // Budget the visible prompt, not an earlier mention's model-only snapshot.
+        // A failed metadata read must stop the referring prompt before admission.
+        const details = await readPresentation(source.id, signal);
         const visible = messages.filter(message => message.contextCheckpoint === undefined && (message.role === "user" || message.role === "assistant"));
         let remaining = 6000, clipped = false;
         const retained = visible.slice(-20).reverse().flatMap(message => {
           if (remaining <= 0) return [];
-          const content = clip(message.content, Math.min(remaining, 3000));
+          const text = message.role === "user" ? displayTextOf(details, message.content) ?? message.content : message.content;
+          const content = clip(text, Math.min(remaining, 3000));
           if (content === undefined) { remaining = 0; return []; }
-          clipped ||= content !== message.content;
+          clipped ||= content !== text;
           remaining -= Buffer.byteLength(content);
           return [{ role: message.role, text: content, messageId: message.id }];
         }).reverse();
