@@ -1,12 +1,7 @@
 import type { EventStore, Session, SessionStore } from "@ar/contracts";
+import { terminalText } from "./terminal-text.js";
 
 const unavailable = "reply: no final answer for the latest turn";
-
-/** Preserve code indentation and emoji sequences, not terminal commands. */
-function display(text: string): string {
-  return text.replaceAll("\r\n", "\n").replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,
-    ch => ch === "\n" || ch === "\t" ? ch : `\\u{${ch.codePointAt(0)!.toString(16)}}`);
-}
 
 /** The journal attests finality; only the matching stored message is displayed.
  * Never search backwards for an older success, even within the same turn. */
@@ -52,5 +47,5 @@ export async function chatReply(session: Pick<Session, "id">, deps: {
   if (answer?.role !== "assistant" || !answer.model || answer.sessionId !== session.id || answer.turnId !== turn.id || answer.incomplete !== undefined
     || answer.toolCalls !== undefined || answer.toolCallId !== undefined || answer.contextCheckpoint !== undefined
     || typeof answer.content !== "string" || !answer.content.trim() || answer.content !== final.payload.text) return unavailable;
-  return `reply:\n${display(answer.content)}`;
+  return `reply:\n${terminalText(answer.content)}`;
 }

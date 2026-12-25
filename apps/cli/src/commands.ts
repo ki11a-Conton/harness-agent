@@ -32,6 +32,7 @@ import { recoverListCmd } from "./recover-command.js";
 import { configExplainCmd } from "./config-command.js";
 import { releaseGateCmd, releaseVerifyCmd } from "./release-command.js";
 import { chatResumeLines } from "./chat-resume.js";
+import { terminalText } from "./terminal-text.js";
 
 /** Minimal RPC client surface (InMemoryTransport matches structurally). */
 export interface RpcClient {
@@ -660,7 +661,7 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
         const answered = await answerQuestion(continuation.question);
         if (answered !== "answered") return { exitCode: 1, lines: [`run: session ${session.id} turn ${turnId}`,
           `status: ${answered === "eof" ? "waiting_for_user" : "cancelled"}`,
-          `question ${continuation.question.id}: ${continuation.question.question}`,
+          `question ${continuation.question.id}: ${terminalText(continuation.question.question)}`,
           ...chatResumeLines(session, deps)] };
       }
       outcome = await run();
@@ -703,14 +704,14 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
       lines: [
         `run: session ${session.id} turn ${turnId}`,
         `status: ${outcome.status}`,
-        ...(outcome.pendingAsk ? [`question ${outcome.pendingAsk.id}: ${outcome.pendingAsk.question}`, ...chatResumeLines(session, deps)] : []),
+        ...(outcome.pendingAsk ? [`question ${outcome.pendingAsk.id}: ${terminalText(outcome.pendingAsk.question)}`, ...chatResumeLines(session, deps)] : []),
         `grade: ${outcome.grade ?? "ungraded"}`,
         `termination: ${outcome.terminationReason ?? "unknown"}`,
-        `summary: ${summary ?? "(no assistant text)"}`,
+        `summary: ${terminalText(summary ?? "(no assistant text)")}`,
         `files changed: ${files.length === 0 ? "(none)" : files.join(", ")}`,
-        `tests: ${verification}`,
-        `verification: ${verification}`,
-        `remaining issues: ${issues}`,
+        `tests: ${terminalText(verification)}`,
+        `verification: ${terminalText(verification)}`,
+        `remaining issues: ${terminalText(issues)}`,
         `tool calls: ${outcome.toolCalls}`,
         `iterations: ${outcome.iterations}`,
       ],
