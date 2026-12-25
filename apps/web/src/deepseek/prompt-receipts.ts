@@ -6,10 +6,12 @@ function matches(id: SessionId, receipt: PromptReceipt, row: AdmittedPrompt): bo
     && row.kind === (receipt.mode === "queue" ? "followup" : "steer");
 }
 
-/** Only a live, serialized actor call has a known before/after boundary. */
+/** The captured inbox IDs are the before/after boundary. Wall-clock times
+ * are not an admission fence: a rollback can make a real new prompt look
+ * older, or hide an overlapping claim and falsely resolve an ambiguity. */
 export function admittedSince(id: SessionId, receipt: PromptReceipt, inbox: readonly AdmittedPrompt[]) {
   const before = new Set(receipt.beforePromptIds);
-  return inbox.filter(row => !before.has(row.id) && row.admittedAt >= receipt.startedAt && matches(id, receipt, row));
+  return inbox.filter(row => !before.has(row.id) && matches(id, receipt, row));
 }
 
 /** Recovery and history must agree on the same one-to-one ownership. Explicit
