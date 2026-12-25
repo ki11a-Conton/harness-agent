@@ -7,6 +7,7 @@ import { ScriptedModelProvider } from "@ar/model";
 import type { ModelRequest } from "@ar/contracts";
 import { createHarness, DEFAULT_MAIN_SYSTEM_PROMPT } from "./create-harness.js";
 import { createCodingPromptPolicy, resolveAgentPromptPolicy } from "./coding-prompt-policy.js";
+import { HANDOFF_ADVICE } from "./final-check-followthrough.js";
 import { subagentDefinition, workerAgentDefinition } from "./worker-agent.js";
 import { DEFAULT_CONTEXT_BUDGET, type HarnessConfig } from "./config.js";
 
@@ -30,17 +31,22 @@ it("policy selector defaults to unchanged legacy and rejects unsupported/empty v
 
 it("keeps the SDK and environment selectors in sync for every opt-in coding variant", () => {
   const baseline = createCodingPromptPolicy("coding-v2");
-  for (const version of ["coding-v2-progress", "coding-v2-focus", "coding-v2-handoff", "coding-v2-ranges", "coding-v2-coverage"] as const) {
+  for (const version of ["coding-v2-progress", "coding-v2-focus", "coding-v2-handoff", "coding-v2-handoff-chain", "coding-v2-ranges", "coding-v2-coverage"] as const) {
     const policy = createCodingPromptPolicy(version);
     expect(resolveAgentPromptPolicy(version)).toEqual(policy);
     expect(policy.version).toBe(version);
     expect(policy.readonlyWorker).toBe(baseline.readonlyWorker);
     expect(policy.writeWorker).toBe(baseline.writeWorker);
     expect(policy.readCycleFeedback !== undefined).toBe(version === "coding-v2-progress");
-    expect(policy.handoffAdvice !== undefined).toBe(version === "coding-v2-handoff");
+    expect(policy.handoffAdvice !== undefined).toBe(version === "coding-v2-handoff" || version === "coding-v2-handoff-chain");
     expect(() => resolveAgentPromptPolicy("unknown")).toThrow(version);
   }
 });
+it("multi-edit handoff primary and its bounded advice fit the fallback system reserve", () => {
+  const policy = createCodingPromptPolicy("coding-v2-handoff-chain");
+  expect(DEFAULT_TOKEN_ESTIMATOR.estimate(policy.primary + "\n\n" + HANDOFF_ADVICE)).toBeLessThanOrEqual(DEFAULT_CONTEXT_BUDGET.reserved.system);
+});
+
 it("benchmark/test defaults preserve the original primary and worker prompts byte for byte", async () => {
   expect(hashRuleContent(DEFAULT_MAIN_SYSTEM_PROMPT)).toBe("66cd48195dc8b44cb40922d0b4072a940b0b649ab2c419f98465e71d24486e14");
   for (const profile of ["test", "benchmark"] as const) {

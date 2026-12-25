@@ -5,7 +5,7 @@ import { createProductionTools } from "@ar/tools";
 import { PROGRESS_POLICY, PROGRESS_PREFIX, READ_CYCLE_FEEDBACK } from "./read-cycle-feedback.js";
 import { PRODUCTION_TOOL_NAMES, READONLY_TOOL_NAMES } from "./tool-names.js";
 import { COVERAGE_GUIDANCE, COVERAGE_POLICY } from "./empty-suite.js";
-import { HANDOFF_ADVICE, HANDOFF_POLICY, HANDOFF_PREFIX } from "./final-check-followthrough.js";
+import { HANDOFF_ADVICE, HANDOFF_POLICY, HANDOFF_PREFIX, HANDOFF_CHAIN_POLICY, HANDOFF_CHAIN_PREFIX } from "./final-check-followthrough.js";
 
 /** Persist actual compiled text, not just an identifier: the existing config
  * fingerprint then rejects silent same-version prompt changes on resume. */
@@ -18,14 +18,15 @@ export interface AgentPromptPolicy {
   readonly readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
 }
 
-const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, RANGES_POLICY, COVERAGE_POLICY] as const;
+const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, HANDOFF_CHAIN_POLICY, RANGES_POLICY, COVERAGE_POLICY] as const;
 export type CodingPromptVersion = typeof versions[number];
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
-  if (version === FOCUS_POLICY || version === HANDOFF_POLICY || version === RANGES_POLICY) {
+  if (version === FOCUS_POLICY || version === HANDOFF_POLICY || version === HANDOFF_CHAIN_POLICY || version === RANGES_POLICY) {
     const base = createCodingPromptPolicy(CODING_PROMPT_V2);
-    if (version === HANDOFF_POLICY) {
-      return Object.freeze({ ...base, version, primary: HANDOFF_PREFIX + base.primary, handoffAdvice: HANDOFF_ADVICE });
+    if (version === HANDOFF_POLICY || version === HANDOFF_CHAIN_POLICY) {
+      const prefix = version === HANDOFF_CHAIN_POLICY ? HANDOFF_CHAIN_PREFIX : HANDOFF_PREFIX;
+      return Object.freeze({ ...base, version, primary: prefix + base.primary, handoffAdvice: HANDOFF_ADVICE });
     }
     const guidance = version === FOCUS_POLICY ? FOCUS_GUIDANCE : RANGES_GUIDANCE;
     return Object.freeze({ ...base, version, primary: base.primary + "\n\n" + guidance });

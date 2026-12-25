@@ -71,3 +71,59 @@ it("adds only frozen text for the primary when there is room, with no shared ses
   expect(match.report.used).toBeGreaterThan(clean.report.used);
   for (const other of [worker, tight, clean]) expect(other.blocks[0]!.content).not.toContain(HANDOFF_ADVICE);
 });
+
+// A multi-file repair can require several serialized read/edit pairs after
+// one reproduction. Opt-in chain recognition must not broaden the old policy.
+function filePair(file: string, prior = hash, next = updated): History {
+  return [
+    ...pair("read_file", { path: file, versioned: true }, JSON.stringify({ sha256: prior, content: "untrusted-file" })),
+    ...pair("edit_file", { path: file, expectedSha256: prior, oldText: "1", newText: "2" }, JSON.stringify({ sha256: next, diff: ["untrusted-diff"] })),
+  ];
+}
+
+it("recognizes up to four independent fresh edits after one failing suite only in the chain policy", () => {
+  for (const count of [2, 3, 4]) {
+    const trace = [...exec, ...Array.from({ length: count }, (_, i) => filePair(`file-${i}.cjs`)).flat()];
+    expect(followsReproduction(suite, trace)).toBe(false);
+    expect(followsReproduction(suite, trace, true)).toBe(true);
+  }
+  expect(followsReproduction(suite, history, true)).toBe(true);
+});
+
+it("declines over-limit chains, repeated paths, stale edits, failed receipts, steers and intervening checks", () => {
+  const two = [...exec, ...filePair("first.cjs"), ...filePair("second.cjs")];
+  for (const trace of [
+    [...exec, ...Array.from({ length: 5 }, (_, i) => filePair(`file-${i}.cjs`)).flat()],
+    [...exec, ...filePair("same.cjs"), ...filePair("same.cjs")],
+    [...exec, ...filePair("single.cjs"), ...filePair("same.cjs", hash, hash)],
+    [...exec, ...filePair("first.cjs"), ...filePair("second.cjs").slice(0, 3), { ...two.at(-1)!, content: "[denied] no" }],
+    [...exec, ...filePair("first.cjs"), { role: "user", content: "new goal" }, ...filePair("second.cjs")],
+    [...exec, ...filePair("first.cjs"), ...pair("exec", { command: "npm test" }, failure), ...filePair("second.cjs")],
+    [...pair("exec", { command: suite, cwd: "other" }, failure), ...filePair("first.cjs"), ...filePair("second.cjs")],
+    [...two.slice(0, -1), { ...two.at(-1)!, toolCallId: newToolCallId() }],
+    [...two.slice(0, -1), { ...two.at(-1)!, content: JSON.stringify({ sha256: updated, diff: "invalid" }) }],
+  ] satisfies History[]) expect(followsReproduction(suite, trace, true)).toBe(false);
+});
+
+it("only the frozen chain policy adds the bounded multi-file advice with ordinary budget and host", async () => {
+  const chain = resolveAgentPromptPolicy("coding-v2-handoff-chain")!;
+  const chainConfig = { ...config, agentPromptPolicy: chain };
+  expect(handoffSuite(chainConfig)).toBe(suite);
+  expect(handoffSuite({ ...chainConfig, managedCommands: { enabled: true } })).toBeUndefined();
+  expect(handoffSuite({ ...chainConfig, task: { ...task, completionPolicy: { requiresVerification: false } } })).toBeUndefined();
+  const deps = { discovery: { discover: async () => [] } };
+  const pipeline = new HandoffContextPipeline(deps, chainConfig);
+  const legacy = new HandoffContextPipeline(deps, config);
+  const messages = [...exec, ...filePair("source-a.cjs"), ...filePair("source-b.cjs")];
+  const opts = { cwd: "/project", systemPrompt: chain.primary, priorBlocks: [], messages,
+    budget: { maxTokens: 32000, reserved: { system: 1500, task: 2000, output: 2000 }, dynamic: 0 } };
+  const [match, worker, wrong, tight, old] = await Promise.all([
+    pipeline.build(opts), pipeline.build({ ...opts, systemPrompt: chain.writeWorker }),
+    pipeline.build({ ...opts, systemPrompt: policy.primary }),
+    pipeline.build({ ...opts, budget: { ...opts.budget, maxTokens: 6500 } }),
+    legacy.build({ ...opts, systemPrompt: policy.primary }),
+  ]);
+  expect(match.blocks[0]!.content).toContain(HANDOFF_ADVICE);
+  expect(match.blocks[0]!.content).not.toMatch(/source-[ab]\.cjs|untrusted-|node --test/u);
+  for (const other of [worker, wrong, tight, old]) expect(other.blocks[0]!.content).not.toContain(HANDOFF_ADVICE);
+});
