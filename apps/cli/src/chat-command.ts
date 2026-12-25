@@ -7,6 +7,7 @@ import { chatReply } from "./chat-reply.js";
 import { chatResumeLines } from "./chat-resume.js";
 import { chatChanges } from "./chat-changes.js";
 import { chatUsage } from "./chat-usage.js";
+import { terminalText } from "./terminal-text.js";
 
 export interface ChatArguments { cwd: string; resume?: string; continue?: boolean; verificationCommand?: string }
 
@@ -93,7 +94,7 @@ export async function chatCommand(args: string[], deps: CommandDeps): Promise<Co
         if (message.contextCheckpoint !== undefined) continue;
         if (message.role !== "user" && (message.role !== "assistant" || !message.content)) continue;
         const speaker = message.role === "user" ? "you" : message.incomplete ? "agent [incomplete]" : "agent";
-        host.write(`${speaker}: ${message.content}`);
+        host.write(`${speaker}: ${terminalText(message.content)}`);
       }
     } else session = await create();
     host.write(`chat: session ${session.id}`);

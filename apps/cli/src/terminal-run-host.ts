@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import { questionAnswerProblem } from "@ar/gateway";
 import type { CommandDeps } from "./commands.js";
+import { terminalText } from "./terminal-text.js";
 
 /** One persistent input queue also supports piped approval answers. EOF denies
  * pending operations; Ctrl-C cancels the live turn through the runtime RPC. */
@@ -37,8 +38,8 @@ export function createTerminalRunHost(): NonNullable<CommandDeps["runHost"]> & {
       return "allow";
     },
     async ask(request, signal) {
-      process.stderr.write(`question ${request.id}: ${request.question}\n`);
-      if (request.options?.length) process.stderr.write(`choices: ${request.options.map(value => JSON.stringify(value)).join(" / ")}\n`);
+      process.stderr.write(`question ${request.id}: ${terminalText(request.question)}\n`);
+      if (request.options?.length) process.stderr.write(`choices: ${terminalText(request.options.map(value => JSON.stringify(value)).join(" / "))}\n`);
       for (;;) {
         process.stderr.write("answer> ");
         while (!ended && !signal.aborted && lines.length === 0) {

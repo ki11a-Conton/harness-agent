@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { questionAnswerProblem } from "@ar/gateway";
 import type { CommandDeps } from "./commands.js";
+import { terminalText } from "./terminal-text.js";
 
 /** A single input owner routes lines to either the composer or one approval.
  * There are never two readline interfaces competing for stdin. */
@@ -60,8 +61,8 @@ export function createTerminalChatHost(options: { input?: Readable; output?: Wri
           return allowed ? "allow" : "deny";
         },
         async ask(request, signal) {
-          error.write(`question ${request.id}: ${request.question}\n`);
-          if (request.options?.length) error.write(`choices: ${request.options.map(value => JSON.stringify(value)).join(" / ")}\n`);
+          error.write(`question ${request.id}: ${terminalText(request.question)}\n`);
+          if (request.options?.length) error.write(`choices: ${terminalText(request.options.map(value => JSON.stringify(value)).join(" / "))}\n`);
           for (;;) {
             error.write("answer> ");
             const value = await read(signal);
