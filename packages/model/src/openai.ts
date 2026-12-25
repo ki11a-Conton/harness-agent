@@ -126,7 +126,7 @@ interface ChatChunk {
        *  on the next assistant message of the conversation. */
       reasoning_content?: string | null;
       tool_calls?: Array<{
-        index?: number;
+        index: number;
         id?: string;
         function?: { name?: string; arguments?: string };
       }>;
@@ -296,7 +296,7 @@ async function summarizeBody(response: Response): Promise<string> {
  * role-only deltas, nullable text fields and usage-only footers remain valid.
  * Errors report field paths, never the provider-controlled payload itself.
  */
-function chunkOutputViolation(value: unknown): string | undefined {
+function chunkOutputViolation(value: unknown, priorCalls: ReadonlyMap<number, { id: string }>): string | undefined {
   const object = (input: unknown): input is Record<string, unknown> =>
     input !== null && typeof input === "object" && !Array.isArray(input);
   const stringOrAbsent = (input: unknown): boolean => input === undefined || input === null || typeof input === "string";
@@ -314,10 +314,20 @@ function chunkOutputViolation(value: unknown): string | undefined {
   if (!stringOrAbsent(delta.reasoning_content)) return "delta.reasoning_content must be a string or null";
   if (delta.tool_calls === undefined || delta.tool_calls === null) return undefined;
   if (!Array.isArray(delta.tool_calls)) return "delta.tool_calls must be an array or null";
+  // Validate the entire frame before merging any output. A missing index
+  // cannot be assigned to a slot without guessing, and changing an assigned
+  // nonempty ID can attach arguments for one call to another call's identity.
+  // Identical repeated IDs and omitted IDs on indexed continuations are valid.
+  const frameIds = new Map<number, string>();
   for (const call of delta.tool_calls) {
     if (!object(call)) return "delta.tool_calls entries must be objects";
-    if (call.index !== undefined && (!Number.isSafeInteger(call.index) || (call.index as number) < 0)) return "tool call index must be a nonnegative safe integer";
+    if (typeof call.index !== "number" || !Number.isSafeInteger(call.index) || call.index < 0) return "tool call index must be a nonnegative safe integer";
     if (!stringOrAbsent(call.id)) return "tool call id must be a string or null";
+    if (typeof call.id === "string" && call.id.length > 0) {
+      const prior = frameIds.get(call.index) ?? priorCalls.get(call.index)?.id;
+      if (prior && prior !== call.id) return "tool call id changed for an already identified index";
+      frameIds.set(call.index, call.id);
+    }
     if (call.function === undefined || call.function === null) continue;
     if (!object(call.function)) return "tool call function must be an object or null";
     if (!stringOrAbsent(call.function.name)) return "tool call function.name must be a string or null";
@@ -742,7 +752,7 @@ async function* streamChatCompletion(
     // Once completion has been certified, only usage is consumed. Preserve the
     // existing immutable-boundary rule for any later output mutations.
     if (normalReason === undefined) {
-      const violation = chunkOutputViolation(parsed);
+      const violation = chunkOutputViolation(parsed, toolCalls);
       if (violation !== undefined) return { events: finishEvents("error", streamPayloadError(violation), false), finished: true };
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { events: [], finished: false };
@@ -798,7 +808,6 @@ async function* streamChatCompletion(
     }
     if (delta?.tool_calls) {
       for (const call of delta.tool_calls) {
-        if (call.index === undefined) continue;
         const slot = toolCalls.get(call.index) ?? { id: "", name: "", args: "" };
         if (call.id) slot.id = call.id;
         if (call.function?.name) slot.name += call.function.name;
