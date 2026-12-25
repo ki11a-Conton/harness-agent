@@ -437,6 +437,79 @@ export function applyBatchReplace(content: string, edits: readonly TextEdit[]): 
   return { ok: true, content: next, count: batchSpans.length, matched: planned.length, batchSpans };
 }
 
+export interface LineEdit {
+  /** Physical lines in the original versioned read, 1-based and inclusive. */
+  startLine: number;
+  endLine: number;
+  replacement: string;
+}
+
+/** Keep coordinates in the original snapshot even when a replacement adds
+ * lines. Only requested boundaries are indexed, independent of file length. */
+export function applyLineEdits(content: string, edits: readonly LineEdit[]): ApplyResult {
+  const fail = (error: string): ApplyResult => ({ ok: false, content, count: 0, matched: 0, error });
+  if (!Array.isArray(edits) || !edits.length || edits.length > MAX_BATCH_EDITS)
+    return fail(`lineEdits must contain 1..${MAX_BATCH_EDITS} ranges`);
+  const lines = new Set<number>();
+  for (const [index, edit] of edits.entries()) {
+    if (!edit || !Number.isSafeInteger(edit.startLine) || !Number.isSafeInteger(edit.endLine)
+      || edit.startLine < 1 || edit.endLine < edit.startLine || typeof edit.replacement !== "string")
+      return fail(`lineEdits[${index}] requires 1 <= startLine <= endLine and a string replacement`);
+    lines.add(edit.startLine);
+    lines.add(edit.endLine);
+  }
+  const ordered = edits.map((edit, index) => ({ ...edit, index })).sort((a, b) => a.startLine - b.startLine);
+  for (let i = 1; i < ordered.length; i++) {
+    const prev = ordered[i - 1]!, next = ordered[i]!;
+    if (next.startLine <= prev.endLine)
+      return fail(`lineEdits[${prev.index}] and lineEdits[${next.index}] overlap; merge them into one range`);
+  }
+
+  const bom = content.startsWith("\ufeff") ? "\ufeff" : "";
+  const body = content.slice(bom.length);
+  const offsets = selectedLineOffsets(body, lines);
+  const planned: { start: number; end: number; text: string }[] = [];
+  let count = 0;
+  for (const edit of ordered) {
+    const last = offsets.get(edit.endLine);
+    if (last === undefined || (last === body.length && (!content.length || body.endsWith("\n"))))
+      return fail(`lineEdits[${edit.index}] extends beyond EOF. No writes made. Check the range with read_file`);
+    let start = offsets.get(edit.startLine)!;
+    const lf = body.indexOf("\n", last);
+    // For a replacement, leave the final separator in the untouched tail.
+    let end = lf < 0 ? body.length : lf - Number(body[lf - 1] === "\r");
+    const raw = bom && start === 0 && edit.replacement.startsWith(bom) ? edit.replacement.slice(1) : edit.replacement;
+    const text = replacementEol(raw, body.slice(start, end), localEol(body, start));
+    if (!text) {
+      // Deleting consecutive final lines must consume only one preceding
+      // separator when the original file had no final newline.
+      const previous = planned.at(-1);
+      if (previous?.text === "" && previous.end === start) {
+        start = previous.start;
+        planned.pop();
+      }
+      if (lf >= 0) end = lf + 1;
+      else if (start > 0) start -= body[start - 2] === "\r" ? 2 : 1;
+    }
+    if (end - start === text.length && body.startsWith(text, start)) continue;
+    count += edit.endLine - edit.startLine + 1;
+    planned.push({ start, end, text });
+  }
+
+  const parts = [bom];
+  const batchSpans: ReplacementSpan[] = [];
+  let cursor = 0;
+  for (const { start, end, text } of planned) {
+    parts.push(body.slice(cursor, start), text);
+    batchSpans.push({ start: bom.length + start, end: bom.length + end, insertedLength: text.length });
+    cursor = end;
+  }
+  parts.push(body.slice(cursor));
+  const next = parts.join("");
+  if (next === content) return fail("lineEdits produced no change; no writes made");
+  return { ok: true, content: next, count, matched: edits.length, batchSpans };
+}
+
 /** Structured line-range edit: replace lines [lineStart..lineEnd] (1-based,
  *  inclusive) with `replacement` (which may span multiple lines). */
 export function applyLineRange(

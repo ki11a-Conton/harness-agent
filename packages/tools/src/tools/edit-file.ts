@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { errorInfo } from "@ar/contracts";
 import { validReadAnchor } from "../read-anchor.js";
-import { applyBatchReplace, applyLineRange, applyReplace, lineDiff, MAX_BATCH_EDITS, type TextEdit } from "../edit.js";
+import { applyBatchReplace, applyLineEdits, applyLineRange, applyReplace, lineDiff, MAX_BATCH_EDITS, type LineEdit, type TextEdit } from "../edit.js";
 import {
   assertFileVersion, decodeEditableUtf8, fileSha256, readRegularFileBytes, writeRegularFileUtf8,
   FileOperationCancelled, FileVersionConflict, throwIfFileCancelled, withFileLock,
@@ -13,6 +13,8 @@ export interface EditFileInput {
   path: string;
   /** Batch mode: disjoint anchors in one original snapshot; requires expectedSha256. */
   edits?: readonly TextEdit[];
+  /** Disjoint whole-line replacements from one versioned read. */
+  lineEdits?: readonly LineEdit[];
   /** Text-anchor mode: the substring to replace. Omit in line-range mode. */
   oldText?: string;
   newText?: string;
@@ -46,22 +48,29 @@ export interface EditFileOutput {
   sha256: string;
 }
 
+const lineBatch = z.array(z.object({
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  replacement: z.string(),
+}).strict()).min(1).max(MAX_BATCH_EDITS);
+
 const fileSchema = z.object({
+  lineEdits: lineBatch.optional(),
   path: z.string().min(1),
   edits: z.array(z.object({
     oldText: z.string().min(1),
     newText: z.string(),
-    startLine: z.number().int().positive().optional().describe("Only accept an exact anchor starting on this 1-based line of the original file. The anchor must be unique on that line."),
+    startLine: z.number().int().positive().optional().describe("Require a unique anchor start on this original line (1-based)."),
   })).min(1).max(MAX_BATCH_EDITS).optional(),
   oldText: z.string().optional(),
   newText: z.string().optional(),
   replaceAll: z.boolean().optional(),
-  occurrence: z.number().int().min(1).optional().describe("Select one non-overlapping match by its 1-based ordinal. Use only in text mode and omit replaceAll=true."),
+  occurrence: z.number().int().min(1).optional().describe("1-based nonoverlapping text match. Omit replaceAll."),
   lineStart: z.number().int().min(1).optional(),
   lineEnd: z.number().int().min(1).optional(),
   replacement: z.string().optional(),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
-  profile: z.enum(["compatibility", "strict"]).optional().describe("Strict ranges require expectedSha256 and existing lines. Without a version, a strict text anchor must have one possible start. Ambiguity errors identify the first two positions."),
+  profile: z.enum(["compatibility", "strict"]).optional().describe("Strict ranges require expectedSha256 and existing lines. Unversioned strict anchors must be unique."),
 });
 
 /**
@@ -71,20 +80,20 @@ const fileSchema = z.object({
  *    an explicit occurrence is out of range — never guesses.
  *  - line-range mode: replace lines [lineStart..lineEnd] with `replacement`,
  *    so a local change never requires reproducing the whole file.
- *  - batch mode: versioned edits[] matched against one original snapshot;
- *    all anchors preflight before one write.
+ *  - batch mode: edits[] or lineEdits[] against one versioned snapshot;
+ *    all changes preflight before one write.
  * Every successful edit records a before/after diff in the output.
  * All policy enforcement stays in the orchestrator.
  */
 export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
   name: "edit_file",
   description:
-    "Edit a UTF-8 file by anchor, line range, or edits:[{oldText,newText},...]. Batch mode requires expectedSha256 from versioned read_file or the last successful edit; matches nonoverlapping exact anchors against the SAME original snapshot, validates all before a single write, and cannot mix legacy selection/range fields. For repeated anchors, add startLine to the edit to require one unique start on that original line; merge overlapping edits. On stale/missing/ambiguous anchors reread and recalculate. Identical final content fails without writing. Existing first/occurrence/all and strict range APIs remain available. Returns a bounded diff preview and sha256 of the written version; a later edit still checks that version.",
+    "Edit UTF-8 by oldText/newText (first, occurrence or replaceAll), lineStart/lineEnd/replacement, or one batch. Batches require expectedSha256 from versioned read_file. Use edits for exact anchors or lineEdits for whole lines (1-based inclusive, empty replacement deletes). All ranges must exist and be disjoint in the original. Never mix modes. Reread on conflicts. No change fails. Returns bounded diff and new sha256.",
   inputSchema: fileSchema,
   risk: "side_effect",
   metadata: {
     name: "edit_file",
-    version: "2.2.0",
+    version: "2.3.0",
     sideEffect: true,
     network: false,
     filesystem: true,
@@ -100,7 +109,15 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
 
       const isBatch = input.edits !== undefined;
       const isRange = input.lineStart !== undefined || input.lineEnd !== undefined || input.replacement !== undefined;
-      if (isBatch) {
+      const isLineBatch = input.lineEdits !== undefined;
+      if (isLineBatch) {
+        if (!lineBatch.safeParse(input.lineEdits).success || input.expectedSha256 === undefined) {
+          return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", `lineEdits requires expectedSha256 and 1..${MAX_BATCH_EDITS} whole-line edits; read_file with versioned=true and recalculate; no writes made`) };
+        }
+        if (isBatch || isRange || [input.oldText, input.newText, input.replaceAll, input.occurrence].some(value => value !== undefined)) {
+          return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "lineEdits cannot be combined with other edit modes; no writes made") };
+        }
+      } else if (isBatch) {
         if (!Array.isArray(input.edits) || !input.edits.length || input.edits.length > MAX_BATCH_EDITS
           || input.edits.some(edit => !edit || typeof edit.oldText !== "string" || !edit.oldText.length || typeof edit.newText !== "string"
             || (edit.startLine !== undefined && (!Number.isSafeInteger(edit.startLine) || edit.startLine < 1)))) {
@@ -144,7 +161,9 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
         throwIfFileCancelled(context.signal);
         assertFileVersion(bytes, input.expectedSha256, target);
         const before = decodeEditableUtf8(bytes);
-        const res = isBatch
+        const res = isLineBatch
+          ? applyLineEdits(before, input.lineEdits!)
+          : isBatch
           ? applyBatchReplace(before, input.edits!)
           : isRange
           ? applyLineRange(before, input.lineStart!, input.lineEnd!, input.replacement!, { requireExistingLines: input.profile === "strict" })
@@ -212,7 +231,7 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
           path: target,
           diff: res.replaceAllDiff ?? lineDiff(before, res.content, undefined, res.batchSpans),
           sha256: createHash("sha256").update(res.content, "utf8").digest("hex"),
-          ...(isRange ? { replacedLines: res.count } : { replacements: res.count }),
+          ...(isRange || isLineBatch ? { replacedLines: res.count } : { replacements: res.count }),
         };
 
         await writeRegularFileUtf8(target, res.content, {
@@ -224,7 +243,7 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
           evidence: [
             {
               type: "file",
-              description: `edit_file: ${isRange ? `${res.count} line(s) replaced` : `${res.count} replacement(s)`}`,
+              description: `edit_file: ${isRange || isLineBatch ? `${res.count} line(s) replaced` : `${res.count} replacement(s)`}`,
               source: target,
               timestamp: Date.now(),
             },

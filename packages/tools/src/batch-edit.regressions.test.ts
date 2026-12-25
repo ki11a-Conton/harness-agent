@@ -434,3 +434,109 @@ it("does not imply a replacement at another site satisfied a selected edit", asy
   expect(writes.count).toBe(0);
   expect(await readFile(f.path, "utf8")).toBe(f.content);
 });
+
+const lineEdit = (startLine: number, endLine: number, replacement: string) => ({ startLine, endLine, replacement });
+const lineEdits = [lineEdit(3, 3, "last"), lineEdit(1, 1, "first\nextra")];
+
+it("lineEdits uses the original coordinates, a single write and a bounded diff", async () => {
+  const f = await fixture("\ufeffrepeat\r\nuntouched\nrepeat\r\n");
+  const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, lineEdits }, f.context);
+  const expected = "\ufefffirst\r\nextra\r\nuntouched\nlast\r\n";
+  expect(result.status, result.error?.message).toBe("success");
+  expect(result.output).toMatchObject({ replacedLines: 2, sha256: hash(expected) });
+  expect(result.output?.diff.join("\n")).not.toContain("untouched");
+  expect(await readFile(f.path, "utf8")).toBe(expected);
+  expect(writes.count).toBe(1);
+});
+
+it("lineEdits validates every range before writing or returning evidence", async () => {
+  const f = await fixture("one\ntwo\nthree\n");
+  for (const extra of [
+    { lineEdits: [lineEdit(3, 3, "ok"), lineEdit(1, 3, "overlap")] },
+    { lineEdits: [lineEdit(1, 1, "ok"), lineEdit(4, 4, "phantom")] },
+    { lineEdits: [lineEdit(1, 1, "ok"), lineEdit(2, 4, "past end")] },
+    { lineEdits: [lineEdit(2, 1, "backwards")] }, { lineEdits: [lineEdit(1, 2, "one\ntwo")] },
+    { lineEdits: [lineEdit(1, 1, "\ud800")] }, { lineEdits: [lineEdit(1.5, 2, "")] },
+    { lineEdits: [] }, { lineEdits: Array.from({length: 65}, () => lineEdits[0]!) },
+    { expectedSha256: undefined }, { oldText: "one", newText: "wrong" }, { edits: [{ oldText: "two", newText: "wrong" }] },
+    { lineStart: 1, lineEnd: 1, replacement: "wrong" }, { replaceAll: false }, { occurrence: 2 },
+  ]) {
+    const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, lineEdits, ...extra }, f.context);
+    expect(result.status, JSON.stringify(extra)).toBe("failed");
+    expect(result.output).toBeUndefined();
+    expect(result.evidence).toBeUndefined();
+  }
+  expect(writes.count).toBe(0);
+  expect(await readFile(f.path, "utf8")).toBe(f.content);
+});
+
+it("lineEdits supports adjacent changes, deletions at unterminated EOF and source order permutations", async () => {
+  for (const [body, jobs, expected] of [
+    ["a\r\nb\nc", [lineEdit(3, 3, ""), lineEdit(2, 2, "")], "a"],
+    ["a\r\nb\nc", [lineEdit(1, 1, "A\nnew"), lineEdit(2, 3, "")], "A\r\nnew"],
+    ["a\r\nb\nc\n", [lineEdit(1, 1, ""), lineEdit(3, 3, "")], "b\n"],
+    ["\ufeffa\r\nb\nc", [lineEdit(1, 1, "\ufeff前🙂"), lineEdit(2, 3, "后\n末")], "\ufeff前🙂\r\n后\n末"],
+    ["one\ntwo", [lineEdit(1, 1, ""), lineEdit(2, 2, "")], ""],
+    ["a\nb\nc", [lineEdit(1, 2, "A\nB"), lineEdit(3, 3, "C")], "A\nB\nC"],
+  ] as const) {
+    for (const order of [jobs, [...jobs].reverse()]) {
+      const f = await fixture(body);
+      const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, lineEdits: order }, f.context);
+      expect(result.status, result.error?.message).toBe("success");
+      expect(await readFile(f.path, "utf8")).toBe(expected);
+      expect(result.output?.sha256).toBe(hash(expected));
+      expect(writes.count).toBe(1);
+    }
+  }
+});
+
+it("lineEdits rejects malformed entries at the tool schema boundary", () => {
+  const valid = { path: "code.ts", expectedSha256: hash("abc"), lineEdits };
+  expect(editFileTool.inputSchema.parse(valid)).toEqual(valid);
+  for (const entry of [null, {}, lineEdit(0, 1, "bad"), lineEdit(1, 1.2, "bad"), { ...lineEdits[0], oldText: "ambiguous" }])
+    expect(editFileTool.inputSchema.safeParse({ ...valid, lineEdits: [entry] }).success).toBe(false);
+});
+
+it.each(["permission", "sandbox", "cancelled"] as const)("lineEdits honors %s before a write", async gate => {
+  const f = await fixture(), registry = new ToolRegistry();
+  registry.register(editFileTool);
+  const orch = new ToolOrchestrator({ registry, workspaceRoot: f.root });
+  const context: ToolExecutionContext = { ...f.context };
+  if (gate === "permission") context.permissions = { rules: [{ action: "*", resource: "*", effect: "deny" }] };
+  if (gate === "sandbox") context.sandboxPolicy = { ...context.sandboxPolicy, filesystem: { mode: "read-only" } };
+  if (gate === "cancelled") context.signal = AbortSignal.abort();
+  const id = newToolCallId();
+  const result = await orch.execute({ id, sessionId: context.sessionId, turnId: context.turnId, agentId: context.agentId,
+    call: { id, name: "edit_file", args: { path: f.path, expectedSha256: f.expectedSha256, lineEdits } } }, context);
+  expect(result.status).toBe(gate === "cancelled" ? "cancelled" : "denied");
+  expect(writes.count).toBe(0);
+  expect(await readFile(f.path, "utf8")).toBe(f.content);
+});
+
+it("lineEdits counts changed ranges only and reports conflicting request indices", async () => {
+  const f = await fixture("tag\r\n".repeat(MAX_BATCH_EDITS));
+  const jobs = Array.from({ length: MAX_BATCH_EDITS }, (_, i) => lineEdit(i + 1, i + 1, i % 2 ? "tag" : "new"));
+  const conflict = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256,
+    lineEdits: [lineEdit(4, 4, "a"), lineEdit(1, 1, "b"), lineEdit(3, 5, "c")] }, f.context);
+  expect(conflict.error?.message).toMatch(/lineEdits\[2\].*lineEdits\[0\].*overlap/);
+  expect(writes.count).toBe(0);
+  const result = await editFileTool.execute({ path: f.path, expectedSha256: f.expectedSha256, lineEdits: jobs.reverse() }, f.context);
+  expect(result.output?.replacedLines).toBe(MAX_BATCH_EDITS / 2);
+  expect(result.output?.diff).toHaveLength(14);
+  expect(await readFile(f.path, "utf8")).toBe("new\r\ntag\r\n".repeat(MAX_BATCH_EDITS / 2));
+  expect(writes.count).toBe(1);
+});
+
+it("lineEdits lets only one writer commit the shared version", async () => {
+  const f = await fixture("a\nb\nc");
+  const runs = await Promise.all(["A", "B"].map(tag => editFileTool.execute({
+    path: f.path, expectedSha256: f.expectedSha256,
+    lineEdits: [lineEdit(1, 1, tag), lineEdit(3, 3, tag)],
+  }, f.context)));
+  expect(runs.map(r => r.status).sort()).toEqual(["failed", "success"]);
+  expect(runs.find(r => r.status === "failed")?.error?.message).toContain("version changed");
+  const bytes = await readFile(f.path, "utf8");
+  expect(["A\nb\nA", "B\nb\nB"]).toContain(bytes);
+  expect(runs.find(r => r.status === "success")?.output?.sha256).toBe(hash(bytes));
+  expect(writes.count).toBe(1);
+});

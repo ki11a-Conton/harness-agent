@@ -2,6 +2,7 @@
 // Add --scope-line for a baseline with declarationRange but without read_file.scopeLine.
 // Add --scope-symbol for a baseline with scopeLine but without read_file.scopeSymbol.
 // Add --scope-symbols to compare two named reads with a shared snapshot.
+// Add --line-edits for a versioned whole-line refactor and two small edit controls.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,7 +15,8 @@ import { fileURLToPath } from "node:url";
 const compareScopes = process.argv.includes("--scope-line");
 const compareSymbols = process.argv.includes("--scope-symbol");
 const compareBatch = process.argv.includes("--scope-symbols");
-assert([compareScopes, compareSymbols, compareBatch].filter(Boolean).length <= 1, "Use one baseline comparison per run.");
+const compareLines = process.argv.includes("--line-edits");
+assert([compareScopes, compareSymbols, compareBatch, compareLines].filter(Boolean).length <= 1, "Use one baseline comparison per run.");
 const states = "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
 const fees = Object.fromEntries(states.map((state, i) => [state, 25 * (1 + i % 8)]));
 const goal = "Waive the 500-cent base fee in quoteStandard on orders of at least $100. Keep surcharges and express pricing unchanged. Verify.";
@@ -40,12 +42,14 @@ function source(compact) {
   };
   return ["'use strict';", ...(compact ? ["const fees = " + table + ";"] : []),
     ...quote("quoteStandard", 500), ...quote("quoteExpress", 1200),
+    ...(compareLines && !compact ? ["function feeFor(state) {", "  return " + table + "[state] ?? 0;", "}"] : []),
     "module.exports = { quoteStandard, quoteExpress };", ""].join("\n").replaceAll("\n", "\r\n");
 }
 
 // Both builds must read both declarations before submitting one batch.
 function readPair(run, last, tools) {
   const names = ["quoteStandard", "quoteExpress"];
+  if (run.refactor) names.push("feeFor");
   const args = { path: file, versioned: true };
   if (!last) {
     run.phase = "read";
@@ -65,7 +69,26 @@ function readPair(run, last, tools) {
     run.pages.push([page.startLine, page.endLine]);
   }
   if (run.body.length === 1) return ["read_file", { ...args, scopeSymbol: names[1] }];
-  assert.equal(run.body.length, 2);
+  assert.equal(run.body.length, names.length);
+  if (run.refactor) {
+    const schema = tools.find(t => t.function.name === "edit_file").function.parameters;
+    const mode = schema.properties.lineEdits ? "lineEdits" : "edits";
+    assert(run.body[2].startsWith("function feeFor(state)"));
+    const changes = run.body.slice(0, 2).map((body, i) => {
+      const lines = body.split(/\r?\n/);
+      const [start, end] = run.pages[i];
+      assert.equal(end - start + 1, lines.length);
+      const amount = /^function \w+\(state, (\w+)\)/.exec(lines[0])?.[1];
+      const old = /return (\d+) \+ extra;/.exec(lines.at(-2));
+      assert(amount && old && lines[1].startsWith("  const extra = "));
+      const replacement = "  return (" + amount + " >= 10000 ? " + (Number(old[1]) - 500) + " : " + old[1] + ") + feeFor(state);";
+      return mode === "lineEdits" ? { startLine: start + 1, endLine: end - 1, replacement }
+        : { oldText: lines.slice(1, -1).join("\n"), newText: replacement };
+    });
+    run.phase = "edit";
+    run.mode = mode;
+    return ["edit_file", { path: file, expectedSha256: result.sha256, profile: "strict", [mode]: changes }];
+  }
   const edits = run.body.map(body => {
     const amount = /^function \w+\(state, (\w+)\)/.exec(body)?.[1];
     const old = /return (\d+) \+ (\w+);/.exec(body);
@@ -84,7 +107,7 @@ function decide(run, last, tools) {
     run.phase = "read";
     return ["read_file", { path: file, versioned: true, scopeLine: run.diagnosticLine }];
   }
-  if (!last && (compareSymbols || compareBatch) && tools.find(t => t.function.name === "read_file").function.parameters.properties.scopeSymbol) {
+  if (!last && (compareSymbols || compareBatch || compareLines) && tools.find(t => t.function.name === "read_file").function.parameters.properties.scopeSymbol) {
     run.phase = "read";
     return ["read_file", { path: file, versioned: true, scopeSymbol: "quoteStandard" }];
   }
@@ -139,7 +162,8 @@ function decide(run, last, tools) {
     return ["edit_file", { path: file, expectedSha256: result.sha256, profile: "strict", oldText: original[0], newText }];
   }
   assert.equal(run.phase, "edit");
-  assert.equal(result.replacements, run.both ? 2 : 1);
+  if (run.mode === "lineEdits") assert.equal(result.replacedLines, run.pages.slice(0, 2).reduce((n, [a, b]) => n + b - a - 1, 0));
+  else assert.equal(result.replacements, run.both ? 2 : 1);
   run.phase = "exec";
   return ["exec", { command: process.execPath, args: ["check.cjs"] }];
 }
@@ -148,7 +172,8 @@ async function probe(root, compact, limit) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "syntax-ranges-")));
   const project = join(dir, "project");
   const run = { compact, limit, phase: "search", body: [], tools: [], pages: [], evidenceBytes: 0, readBytes: 0, requests: 0 };
-  if (compareBatch) run.both = limit === 40;
+  if (compareBatch || compareLines) run.both = limit === 40;
+  if (compareLines) run.refactor = run.both && !compact;
   const check = checker(run.both);
   // For the symbol comparison, the 128-line control has a known diagnostic
   // and must retain the same scopeLine lookup on both builds.
@@ -161,12 +186,13 @@ async function probe(root, compact, limit) {
       let raw = "";
       for await (const chunk of req) raw += chunk;
       const { messages, tools } = JSON.parse(raw);
-      if (compareScopes || compareSymbols || compareBatch) {
+      if (compareScopes || compareSymbols || compareBatch || compareLines) {
         run.requestBytes = (run.requestBytes ?? 0) + Buffer.byteLength(raw);
-        run.schemaBytes ??= Buffer.byteLength(JSON.stringify(tools.find(t => t.function.name === "read_file")));
+        run.schemaBytes ??= Buffer.byteLength(JSON.stringify(tools.find(t => t.function.name === (compareLines ? "edit_file" : "read_file"))));
       }
       const last = messages.filter(m => m.role === "tool").at(-1)?.content;
       const [name, args] = decide(run, last, tools);
+      if (compareLines && name === "edit_file") run.editBytes = Buffer.byteLength(JSON.stringify(args));
       if (name) run.tools.push(name);
       run.requests++;
       const delta = name ? { role: "assistant", content: null, tool_calls: [{
@@ -190,8 +216,9 @@ async function probe(root, compact, limit) {
       HARNESS_AGENT_PROMPT: "coding-v2", HARNESS_MEMORY: "0",
     };
     const prompt = run.diagnosticLine ? goal + " The failing return is at " + file + ":" + run.diagnosticLine + "."
+      : run.refactor ? "In shipping.cjs replace the inline tables in both quote functions with calls to feeFor and discount each base fee by 500 cents at $100. Verify."
       : run.both ? "In shipping.cjs discount both quoteStandard and quoteExpress by 500 cents for orders of at least $100. Keep surcharges unchanged. Verify."
-      : compareSymbols || compareBatch ? goal + " The function is in " + file + "." : goal;
+      : compareSymbols || compareBatch || compareLines ? goal + " The function is in " + file + "." : goal;
     const args = [join(root, "apps/cli/dist/main.js"), "--data-dir", join(dir, "state"), "run", project, prompt, "--verify", "node check.cjs"];
     await new Promise((ok, reject) => {
       const child = execFile(process.execPath, args, { cwd: dir, env, timeout: 60000 }, (err, stdout, stderr) => {
@@ -206,7 +233,8 @@ async function probe(root, compact, limit) {
     assert(run.approvals >= 2);
     const final = await readFile(join(project, file), "utf8");
     const standard = source(compact).replace("return 500 +", "return (subtotalCents >= 10000 ? 0 : 500) +");
-    assert.equal(final, run.both ? standard.replace("return 1200 +", "return (subtotalCents >= 10000 ? 700 : 1200) +") : standard);
+    const expected = run.both ? standard.replace("return 1200 +", "return (subtotalCents >= 10000 ? 700 : 1200) +") : standard;
+    assert.equal(final, run.refactor ? expected.replace(/  const extra = [^;]+;\r\n/g, "").replaceAll("+ extra;", "+ feeFor(state);") : expected);
     assert.equal(await readFile(join(project, "check.cjs"), "utf8"), check);
     const { body, ...metrics } = run;
     return { ...metrics, final: createHash("sha256").update(final).digest("hex") };
@@ -225,6 +253,22 @@ for (const [compact, limit] of [[false, 40], [false, 128], [true, 40]]) {
   assert.equal(baseline.final, candidate.final);
   assert.equal(baseline.version, candidate.version);
   assert.equal(baseline.approvals, candidate.approvals);
+  if (compareLines) {
+    assert.deepEqual(candidate.tools, ["read_file", "edit_file", "exec"]);
+    assert.deepEqual(candidate.tools, baseline.tools);
+    assert.deepEqual(candidate.pages, baseline.pages);
+    assert.equal(candidate.readBytes, baseline.readBytes);
+    assert.equal(candidate.requests, baseline.requests);
+    assert(candidate.schemaBytes <= baseline.schemaBytes);
+    assert(candidate.requestBytes <= baseline.requestBytes);
+    if (candidate.refactor) {
+      assert.equal(baseline.mode, "edits");
+      assert.equal(candidate.mode, "lineEdits");
+      assert(candidate.editBytes < baseline.editBytes);
+      assert(candidate.requestBytes < baseline.requestBytes);
+    } else assert.equal(candidate.editBytes, baseline.editBytes);
+    continue;
+  }
   if (compareBatch) {
     const single = ["read_file", "edit_file", "exec"];
     assert.deepEqual(candidate.tools, single);

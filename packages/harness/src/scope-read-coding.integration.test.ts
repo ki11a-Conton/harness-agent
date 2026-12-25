@@ -78,7 +78,10 @@ it.each(["grep", "symbol"])("uses %s to read and conditionally edit only the req
   }
 }, 30000);
 
-it.each([false, true])("reads and edits two methods at one version, concurrent change=%s", async changed => {
+it.each([
+  { mode: "edits", changed: false }, { mode: "edits", changed: true },
+  { mode: "lineEdits", changed: false }, { mode: "lineEdits", changed: true },
+])("reads and edits two methods at one version with $mode, concurrent change=$changed", async ({ mode, changed }) => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "ar-scopes-edit-")));
   const path = "rates.cjs", file = join(cwd, path);
   const methods = ["  local() { return 500; }", "  express() { return 1200; }"];
@@ -109,15 +112,16 @@ it.each([false, true])("reads and edits two methods at one version, concurrent c
         expect(last).not.toContain("untouched");
         if (changed && step === 2) await writeFile(file, external);
         yield* ScriptedModelProvider.toolCall("edit_file", { path, profile: "strict", expectedSha256: result.sha256,
-          edits: result.ranges.map(({ content }: { content: string }) => ({
-            oldText: content, newText: content.replace(/\d+/, value => String(Number(value) - 500)),
-          })) });
+          [mode]: result.ranges.map(({ content, startLine, endLine }: { content: string; startLine: number; endLine: number }) => {
+            const replacement = content.replace(/\d+/, value => String(Number(value) - 500));
+            return mode === "lineEdits" ? { startLine, endLine, replacement } : { oldText: content, newText: replacement };
+          }) });
       } else if (changed && step === 3) {
         expect(last).toContain("version changed");
         expect(await readFile(file, "utf8")).toBe(external);
         yield* read();
       } else {
-        expect(JSON.parse(last).replacements).toBe(2);
+        expect(JSON.parse(last)[mode === "lineEdits" ? "replacedLines" : "replacements"]).toBe(2);
         yield* ScriptedModelProvider.text("Check the discount on both rates.");
       }
     } }),
