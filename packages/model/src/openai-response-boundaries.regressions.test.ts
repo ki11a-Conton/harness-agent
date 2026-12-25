@@ -107,6 +107,19 @@ describe("OpenAI error-body and stream protocol boundaries", () => {
     expect(JSON.stringify(terminal(events))).not.toContain("private_payload");
   });
 
+  it.each([
+    { tool_calls: [{ id: "private_payload", function: { arguments: "{}" } }] },
+    { tool_calls: [{ index: 0, id: "private_payload" }] },
+    { tool_calls: [{ index: 1, id: "same_frame_a" }, { index: 1, id: "private_payload" }] },
+  ])("does not certify incomplete or contradictory tool fragment identity: %j", async delta => {
+    const events = await collect(new Response(text + tool + frame({ choices: [{ delta }] }) + frame({ choices: [{ delta: {}, finish_reason: "tool_calls" }] }) + done));
+    expect(events.filter(event => event.type === "tool_call_delta" || event.type === "retry")).toEqual([]);
+    expect(terminal(events)).toMatchObject([{ type: "completed", result: {
+      finishReason: "error", text: "kept", error: { provider: { kind: "protocol" }, retryable: false, safeToRetry: false },
+    } }]);
+    expect(JSON.stringify(terminal(events))).not.toContain("private_payload");
+  });
+
   it("accepts comments, null text fields, role-only deltas and a usage-only footer", async () => {
     const body = ": heartbeat\n\n" + frame({ choices: [{ delta: { role: "assistant", content: null, reasoning_content: null } }] })
       + text + stop + frame({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 2 } }) + done;
