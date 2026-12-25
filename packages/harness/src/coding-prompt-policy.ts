@@ -1,4 +1,5 @@
 import { RANGES_GUIDANCE, RANGES_POLICY } from "./diagnostic-ranges.js";
+import { codingEvidence, EVIDENCE_POLICY } from "./coding-evidence.js";
 import { FOCUS_GUIDANCE, FOCUS_POLICY } from "./verification-focus.js";
 import { buildCodingSystemPrompt, buildCodingV2SystemPrompt, CODING_PROMPT_VERSION, CODING_PROMPT_V2 } from "@ar/agents";
 import { createProductionTools } from "@ar/tools";
@@ -19,7 +20,7 @@ export interface AgentPromptPolicy {
 }
 
 const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, RANGES_POLICY, COVERAGE_POLICY] as const;
-export type CodingPromptVersion = typeof versions[number];
+export type CodingPromptVersion = typeof versions[number] | typeof EVIDENCE_POLICY;
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
   if (version === FOCUS_POLICY || version === HANDOFF_POLICY || version === RANGES_POLICY) {
@@ -43,6 +44,11 @@ export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-
     const base = createCodingPromptPolicy(CODING_PROMPT_V2);
     return Object.freeze({ ...base, version, primary: base.primary + "\n\n" + COVERAGE_GUIDANCE });
   }
+  if (version === EVIDENCE_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    const guidance = codingEvidence(version)!.guidance;
+    return Object.freeze({ ...base, version, primary: base.primary + "\n\n" + guidance });
+  }
   if (version !== CODING_PROMPT_VERSION) throw new TypeError("unsupported coding prompt version");
   return Object.freeze({
     version: CODING_PROMPT_VERSION,
@@ -56,7 +62,8 @@ export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-
  * requires a real paired evaluation, independently of engineering acceptance. */
 export function resolveAgentPromptPolicy(value?: string): AgentPromptPolicy | undefined {
   if (value === undefined || value === "legacy") return undefined;
-  const version = versions.find(candidate => candidate === value);
+  const choices = [...versions, EVIDENCE_POLICY] as const;
+  const version = choices.find(candidate => candidate === value);
   if (version !== undefined) return createCodingPromptPolicy(version);
-  throw new TypeError(`Unsupported HARNESS_AGENT_PROMPT: use legacy, ${versions.join(", ")}`);
+  throw new TypeError(`Unsupported HARNESS_AGENT_PROMPT: use legacy, ${choices.join(", ")}`);
 }

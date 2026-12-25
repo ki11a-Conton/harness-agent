@@ -1,10 +1,13 @@
 import { ContextPipeline } from "@ar/context";
-import { diagnosticRangeBlock, RANGES_GUIDANCE } from "./diagnostic-ranges.js";
+import { codingEvidence } from "./coding-evidence.js";
+import { diagnosticRangeBlock, RANGES_POLICY } from "./diagnostic-ranges.js";
 import type { ContextPipelineBuildOptions, ContextPipelineDeps, ContextPipelineResult } from "@ar/context";
 import { PROGRESS_PREFIX, READ_CYCLE_FEEDBACK, startsReadCycle } from "./read-cycle-feedback.js";
 
 export interface WorkspaceContextDeps extends ContextPipelineDeps {
   readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
+  codingPromptVersion?: string;
+  /** Older direct pipeline callers used true to select coding-v2-ranges. */
   diagnosticRanges?: boolean;
 }
 
@@ -25,11 +28,12 @@ export function withWorkspaceContext(systemPrompt: string, cwd: string): string 
  * No shared cwd cache: simultaneous sessions can use different directories. */
 export class WorkspaceContextPipeline extends ContextPipeline {
   private readonly progressEnabled: boolean;
-  private readonly rangesEnabled: boolean;
+  private readonly rangeGuidance: string | undefined;
 
   constructor(deps: WorkspaceContextDeps = {}) {
     super(deps);
-    this.rangesEnabled = deps.diagnosticRanges === true;
+    const evidence = codingEvidence(deps.codingPromptVersion ?? (deps.diagnosticRanges === true ? RANGES_POLICY : undefined));
+    this.rangeGuidance = evidence?.ranges ? evidence.guidance : undefined;
     this.progressEnabled = deps.readCycleFeedback === READ_CYCLE_FEEDBACK;
   }
 
@@ -48,7 +52,7 @@ export class WorkspaceContextPipeline extends ContextPipeline {
       const candidate = systemPrompt + "\n\n" + READ_CYCLE_FEEDBACK;
       if (fits(candidate)) systemPrompt = candidate;
     }
-    if (this.rangesEnabled && opts.systemPrompt.includes(RANGES_GUIDANCE)) {
+    if (this.rangeGuidance && opts.systemPrompt.includes(this.rangeGuidance)) {
       const hint = diagnosticRangeBlock(opts.messages, text => this.estimateTextTokens(text));
       if (hint && fits(systemPrompt, hint.tokens)) {
         return super.build({ ...opts, systemPrompt, priorBlocks: [...opts.priorBlocks, hint] });
