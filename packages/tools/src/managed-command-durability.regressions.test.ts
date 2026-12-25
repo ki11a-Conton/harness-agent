@@ -138,8 +138,29 @@ it("keeps a rejected terminal journal unknown without an earlier successful obse
 
 it("does not acknowledge explicit cancellation or release its barrier before the cancellation journal", async () => {
   const f = await fixture();
-  const id = (await f.start("require('node:fs').writeFileSync('started','1');setInterval(()=>{},1000)")).output.jobId;
-  for (let i = 0; i < 100 && !(await readFile(join(f.cwd, "started")).catch(() => null)); i++) await delay(10);
+  // Force the real empty-file window between creating a marker and writing its
+  // readiness bytes. The child cannot finish the marker until the observer
+  // has actually seen the empty file, independent of process scheduling.
+  const id = (await f.start(`
+    const fs = require('node:fs');
+    fs.writeFileSync('started', '');
+    const publish = setInterval(() => {
+      if (!fs.existsSync('publish-started')) return;
+      clearInterval(publish);
+      fs.writeFileSync('started', '1');
+    }, 10);
+    setInterval(() => {}, 1000);
+  `)).output.jobId;
+  let observedEmpty = false;
+  await expect.poll(async () => {
+    const marker = await readFile(join(f.cwd, "started"), "utf8").catch(() => null);
+    if (marker === "" && !observedEmpty) {
+      observedEmpty = true;
+      await writeFile(join(f.cwd, "publish-started"), "1");
+    }
+    return marker;
+  }, { timeout: 4000, interval: 10 }).toBe("1");
+  expect(observedEmpty).toBe(true);
   expect(await readFile(join(f.cwd, "started"), "utf8")).toBe("1");
   let acknowledged = false;
   const cancelling = f.call("exec_cancel", { jobId: id }).then((result) => { acknowledged = true; return result; });
