@@ -3,7 +3,7 @@
 const nativeGuidance: Record<string, string[]> = {
   read_file: ["Use scopeSymbol (Job.run), scopeSymbols for several in one file, scopeLine for hits, ranges for lines. Check omittedRanges. Edit with versioned=true and sha256."],
   write_file: ["Create or replace deliberately; preserve unrelated content and use expectedSha256 when changing an existing file."],
-  edit_file: ["Use expectedSha256 from one versioned read. For whole lines use lineEdits:[{startLine,endLine,replacement}] for disjoint, fully inspected lines (original 1-based inclusive positions, no boundary newline). For fragments use edits:[{oldText,newText}], adding startLine for a unique match on that line. Merge overlaps. Reread on conflicts. Check the bounded diff and use the returned sha256 for follow-up edits."],
+  edit_file: ["Use expectedSha256 from one versioned read. For whole lines use lineEdits:[{startLine,endLine,replacement}] for disjoint, fully inspected lines (original 1-based inclusive positions, no boundary newline). For fragments use edits:[{oldText,newText}], adding startLine for a unique match on that line. Merge overlaps. Reread on conflicts. A successful edit returns sha256 for its written version. Check the bounded diff before using that version for follow-up edits."],
   search_files: ["Find candidate paths with a narrow pattern before reading contents."],
   grep_search: ["Use outputMode=files to find paths or outputMode=count to rank by matching lines. Check summary.scanComplete before citing totals. Narrow path for code, sample with maxResultsPerFile or include contextLines. Check limits and use a versioned read before editing."],
   repo_tree: ["Use a bounded directory view to orient in an unfamiliar repository."],

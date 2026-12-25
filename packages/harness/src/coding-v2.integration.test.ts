@@ -25,6 +25,10 @@ it("v2 fits reserve, reaches actual SDK requests, and rejects v1 session resume"
     const turn = await harness.runtime.startTurn(session.id, "Inspect this fixture");
     expect((await harness.runtime.runTurn(session.id, turn.id, AbortSignal.timeout(10000))).status).toBe("completed");
     expect(requests[0]?.system).toContain(policy.primary);
+    // Keep the shipped CLI/Web receipt contract in regular SDK coverage.
+    expect(requests[0]?.system).toContain("A successful edit returns sha256");
+    expect(requests[0]?.system).toContain("lineEdits");
+    expect(requests[0]?.tools?.find(t => t.name === "edit_file")?.inputSchema.properties).toHaveProperty("lineEdits");
     await harness.sessions.load(session.id); await harness.close();
     harness = await createHarness({ ...config, agentPromptPolicy: createCodingPromptPolicy() });
     await expect(harness.sessions.load(session.id)).rejects.toThrow(/CONFIG_DRIFT_REJECTED|config drifted/i);
