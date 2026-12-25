@@ -22,3 +22,5 @@
 每例均有三次逐项审批：基线检查三次，候选检查、编辑、再检查。模型请求每例从三次增加到四次。验收脚本内容不变。候选两例均为 `verified_complete`。此对照只证明反馈和修复路径可用，不代表真实模型成功率。未使用付费模型，未在本地验证 Windows。
 
 负例与输出安全检查：`pnpm exec vitest run packages/harness/src/verification-feedback.test.ts`。即使程序给出看似正确的诊断，只要检查持续失败，结果仍为 `verification_failed`。
+
+后续扩展：见[12 月 25 日多条有界诊断](CODING-VERIFICATION-EXCERPTS-20261225.md)，保留旧首条字段与总字节预算。
