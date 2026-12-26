@@ -10,6 +10,7 @@ import { createDeepseekComposition } from "./composition.js";
 import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
 
 const fileRace = vi.hoisted(() => ({ armed: false, path: "", outside: "" }));
+const linkRace = vi.hoisted(() => ({ armed: false, path: "", outside: "" }));
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return { ...actual, lstat: async (...args: Parameters<typeof actual.lstat>) => {
@@ -20,12 +21,22 @@ vi.mock("node:fs/promises", async importOriginal => {
       await actual.symlink(fileRace.outside, fileRace.path);
     }
     return observed;
+  }, open: async (...args: Parameters<typeof actual.open>) => {
+    const handle = await actual.open(...args);
+    if (linkRace.armed && String(args[0]) === linkRace.path) {
+      linkRace.armed = false;
+      // Create a second real name for the *already opened* inode, after the
+      // path lstat has returned. Only descriptor-based ownership catches it.
+      try { await actual.link(linkRace.path, linkRace.outside); }
+      catch (error) { await handle.close(); throw error; }
+    }
+    return handle;
   } };
 });
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  fileRace.armed = false;
+  fileRace.armed = false; linkRace.armed = false;
   for (const close of cleanups.splice(0).reverse()) await close();
 });
 const signal = () => new AbortController().signal;
@@ -90,6 +101,28 @@ it("byte-range previews cannot reconstruct a protected credential that the whole
   const base = { workspaceFileScopeId: id, path: "fixture-config.txt" };
   await expect(stack.composed.files.call("workspaceFiles/readBytes", { ...base, options: {} }, signal())).rejects.toThrow();
   await expect(stack.composed.files.call("workspaceFiles/readBytes", { ...base, options: { range: { offset: 0, length: 7 } } }, signal())).rejects.toThrow();
+});
+
+it("a Web preview rejects a hard link created after the real file descriptor opens", async () => {
+  const { stack, id } = await allocateAvailableLeaseFixture(async () => {
+    const stack = await setup();
+    const id = (await stack.composed.sessions.call("session/create", { request: {} }, signal()) as { sessionId: SessionId }).sessionId;
+    return { stack, id };
+  }, cleanups);
+  const path = join(stack.cwd, "ordinary.txt"), outside = join(stack.root, "credentials.json");
+  await writeFile(path, "fixture-ordinary-inode-value");
+  const request = { workspaceFileScopeId: id, path: "ordinary.txt", range: {} };
+  await expect(stack.composed.files.call("workspaceFiles/read", request, signal())).resolves.toMatchObject({ text: "fixture-ordinary-inode-value" });
+  Object.assign(linkRace, { armed: true, path, outside });
+  const result = await stack.composed.files.call("workspaceFiles/read", request, signal()).then(value => ({ value }), error => ({ error }));
+  expect(linkRace.armed).toBe(false);
+  expect(result).toMatchObject({ error: { code: "gateway/forbidden" } });
+  expect(await readFile(outside, "utf8")).toBe("fixture-ordinary-inode-value");
+  expect(await readFile(path, "utf8")).toBe("fixture-ordinary-inode-value");
+  // Removing the independent name restores exclusive ownership without any
+  // mutation from the service.
+  await unlink(outside);
+  await expect(stack.composed.files.call("workspaceFiles/read", request, signal())).resolves.toMatchObject({ text: "fixture-ordinary-inode-value" });
 });
 
 it("an owner consumes the final committed credential when rotation completes before the actual owner is frozen", async () => {
