@@ -579,6 +579,10 @@ export class ModelCallController {
     let usage: UsageSnapshot | undefined;
     for (let attempt = 1; ; attempt += 1) {
       if (signal.aborted) return { status: "cancelled" };
+      // Context preparation or an earlier retry can consume the remaining
+      // active-turn time. Never start another sampling request after it.
+      const beforeAttempt = budget?.onDurationCheck();
+      if (beforeAttempt !== undefined) return { status: "duration_limit", breach: beforeAttempt };
       callId = newModelCallId();
       let modelFailed: ReturnType<typeof errorInfo> | undefined;
       usage = undefined;
@@ -637,6 +641,15 @@ export class ModelCallController {
           },
           turnId,
         );
+        // Journal/selection hooks above can themselves consume the last
+        // millisecond. Settle the announced attempt without dispatching it.
+        if (signal.aborted) return { status: "cancelled" };
+        const beforeDispatch = budget?.onDurationCheck();
+        if (beforeDispatch !== undefined) {
+          await this.recordStreamFailure(ctx, callId,
+            errorInfo("RESOURCE_LIMIT", "maxDurationMs exceeded before model provider dispatch"), "", { compaction: compaction !== undefined });
+          return { status: "duration_limit", breach: beforeDispatch };
+        }
         for await (const ev of client.generate({ messages: history, system, tools: [...tools], ...(compaction ? { maxTokens: compaction.maxTokens } : {}) }, signal)) {
           if (signal.aborted) break;
           await this.deps.failAt("model.stream", { sessionId, turnId });
@@ -704,7 +717,18 @@ export class ModelCallController {
         attempt,
       );
 
-      if (retryAction.action === "success") break; // generate completed
+      if (retryAction.action === "success") break; // generate completed; caller meters even late completions
+
+      // Preserve the real failed stream rather than retrying after an elapsed
+      // deadline. Completed responses take the accounting path above instead.
+      // An otherwise terminal provider error keeps its original classification;
+      // it needs no further execution and therefore no retry admission.
+      const failedAfterDeadline = retryAction.action === "fail" ? undefined : budget?.onDurationCheck();
+      if (failedAfterDeadline !== undefined) {
+        if (signal.aborted) return { status: "cancelled" };
+        await this.recordStreamFailure(ctx, callId, modelFailed!, assistantText, { compaction: compaction !== undefined });
+        return { status: "duration_limit", breach: failedAfterDeadline };
+      }
 
       if (retryAction.action === "compact-and-retry") {
         // P23-6: reactive compaction CHANGED the model-visible world — the
@@ -730,7 +754,18 @@ export class ModelCallController {
         const retryPayload: ModelRetryPayload = { callId, attempt, error: modelFailed };
         await this.deps.emit(sessionId, "model.retry", { ...retryPayload, ...(compaction ? { purpose: "compaction" } : {}) }, turnId);
         if (retryAction.retryDelayMs > 0) {
-          await timerSleep(this.deps.timer, retryAction.retryDelayMs, signal);
+          const run = budget?.snapshot();
+          // The existing budget admits elapsed === allowed. Wake at the first
+          // disallowed millisecond rather than sleeping through a long backoff.
+          const delay = run?.limits.maxDurationMs === undefined ? retryAction.retryDelayMs
+            : Math.min(retryAction.retryDelayMs, Math.max(0, run.limits.maxDurationMs - run.durationMs + 1));
+          await timerSleep(this.deps.timer, delay, signal);
+        }
+        if (signal.aborted) return { status: "cancelled" };
+        const afterBackoff = budget?.onDurationCheck();
+        if (afterBackoff !== undefined) {
+          await this.recordStreamFailure(ctx, callId, modelFailed!, assistantText, { compaction: compaction !== undefined });
+          return { status: "duration_limit", breach: afterBackoff };
         }
         assistantText = "";
         reasoningText = "";
