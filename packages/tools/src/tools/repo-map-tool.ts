@@ -3,6 +3,7 @@ import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contr
 import { errorInfo } from "@ar/contracts";
 import { resolve } from "node:path";
 import { DEFAULT_MAX_FILES, RepositoryMapCache, type RepositoryMap } from "../repo-map.js";
+import { focusPackage, validPackageName, type PackageFocusOutput } from "../package-focus.js";
 import { buildRelevantCodeMap, type RelevantCodeMap } from "../relevant-code-map.js";
 
 /**
@@ -21,14 +22,23 @@ export interface RepoMapToolInput {
   maxCodeTokens?: number;
   /** Explicit false omits the global overview and does not touch its cache. */
   includeOverview?: boolean;
+  /** Project the existing package graph around one exact observed package name. */
+  packageName?: string;
 }
 
-export type RepoMapOutput = RepositoryMap | { overviewOmitted: true; relevantCode: RelevantCodeMap };
+export type RepoMapOutput = RepositoryMap | { overviewOmitted: true; relevantCode: RelevantCodeMap } | PackageFocusOutput;
 
 const QUERY_ONLY_ERROR = "includeOverview=false requires query and cannot be combined with maxFiles or refresh.";
 function validQueryOnly(input: RepoMapToolInput): boolean {
   return input.includeOverview !== false || (typeof input.query === "string" && input.query.trim().length > 0 &&
     input.query.length <= 512 && input.maxFiles === undefined && input.refresh === undefined);
+}
+
+const PACKAGE_FOCUS_ERROR = "packageName requires an exact nonempty name and cannot be combined with query, queryPath, maxCodeTokens or includeOverview.";
+function validPackageFocus(input: RepoMapToolInput): boolean {
+  return input.packageName === undefined || (validPackageName(input.packageName)
+    && input.query === undefined && input.queryPath === undefined && input.maxCodeTokens === undefined
+    && input.includeOverview === undefined);
 }
 
 const repoMapSchema = z.object({
@@ -38,7 +48,8 @@ const repoMapSchema = z.object({
   queryPath: z.string().min(1).max(2048).optional(),
   maxCodeTokens: z.number().int().min(128).max(4000).optional(),
   includeOverview: z.boolean().optional().describe("Default true. false requires query, forbids maxFiles and refresh, and returns only {overviewOmitted:true,relevantCode} without a global overview scan."),
-}).refine(validQueryOnly, { message: QUERY_ONLY_ERROR });
+  packageName: z.string().min(1).max(256).optional().describe("Exact observed package name. Return a bounded package focus with direct dependent manifest candidates instead of the global inventory. Not exhaustive; no transitive/semantic dependency claim. May use refresh/maxFiles, not query or includeOverview."),
+}).refine(validQueryOnly, { message: QUERY_ONLY_ERROR }).refine(validPackageFocus, { message: PACKAGE_FOCUS_ERROR });
 
 /** A resolver created once by `makeRepoMapResolver` (plan.md P0-6: never a
  *  fresh per-execute resolver — the cache would be rebuilt on every call). */
@@ -86,7 +97,7 @@ export function createRepoMapTool(
   return {
     name: "repo_map",
     description:
-      "Return the cached repository overview. query additionally produces a task-related Tree-sitter symbol/reference graph for TS/JS, Python, Rust and Go; maxCodeTokens bounds that additional section (default 1600). Check relevantCode.complete and truncated for omitted files, definitions or edges. A truncated symbol text is a partial line. Put exact symbol names in backticks to prioritize their declarations and references. queryPath restricts the code map to a known workspace file/subdirectory, useful when a broad scan exhausts its file budget; if included, the overview remains global, bounded separately by maxFiles. Use queryPath together with query. includeOverview=false returns only the bounded relevantCode section without scanning or reading the global overview; omit maxFiles and refresh. References are candidates, not semantic resolution. refresh:true rebuilds the overview.",
+      "Return the cached repository overview. query additionally produces a task-related Tree-sitter symbol/reference graph for TS/JS, Python, Rust and Go; maxCodeTokens bounds that additional section (default 1600). Check relevantCode.complete and truncated for omitted files, definitions or edges. A truncated symbol text is a partial line. Put exact symbol names in backticks to prioritize their declarations and references. queryPath restricts the code map to a known workspace file/subdirectory, useful when a broad scan exhausts its file budget; if included, the overview remains global, bounded separately by maxFiles. Use queryPath together with query. includeOverview=false returns only the bounded relevantCode section without scanning or reading the global overview; omit maxFiles and refresh. packageName returns only bounded package focus from the observed overview graph, including target and directly dependent package hints; package absence and dependency completeness remain unknown. References are candidates, not semantic resolution. refresh:true rebuilds the overview.",
     inputSchema: repoMapSchema,
     risk: "readonly",
     metadata: {
@@ -107,6 +118,17 @@ export function createRepoMapTool(
         }
         if (!validQueryOnly(input)) {
           return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", QUERY_ONLY_ERROR) };
+        }
+        if (!validPackageFocus(input)) {
+          return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", PACKAGE_FOCUS_ERROR) };
+        }
+        if (input.packageName !== undefined) {
+          context.signal?.throwIfAborted();
+          const map = await resolver.resolve(input, context.cwd);
+          context.signal?.throwIfAborted();
+          return { status: "success", output: focusPackage(map, input.packageName),
+            evidence: [{ type: "file", description: "repo_map: observed direct package dependency candidates",
+              source: context.cwd, timestamp: Date.now() }] };
         }
         // A scoped code query needs no package/whole-tree inventory. In this
         // mode the existing global resolver is deliberately never consulted,
@@ -132,7 +154,7 @@ export function createRepoMapTool(
           evidence: [{ type: "file", description: `repo_map: ${map.fileCount} file(s), ${map.packages.length} package(s)`, source: map.root, timestamp: Date.now() }],
         };
       } catch (err) {
-        if (input.includeOverview === false && context.signal?.aborted) return { status: "cancelled" };
+        if ((input.includeOverview === false || input.packageName !== undefined) && context.signal?.aborted) return { status: "cancelled" };
         return {
           status: "failed",
           error: errorInfo("PROCESS_ERROR", err instanceof Error ? err.message : String(err)),
