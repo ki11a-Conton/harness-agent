@@ -831,7 +831,7 @@ export class AgentRuntime {
     });
     // Q-1: verification gate delegated to the extracted controller.
     this.verificationController = new VerificationController({
-      executeCommands: async (ctx, specs, timeLimitExceeded) => {
+      executeCommands: async (ctx, specs, working, ledger, timeLimitExceeded) => {
         if (!isToolAllowedByPolicy(ctx.agent.tools, "exec")) {
           return specs.map(() => ({ status: "denied", error: errorInfo("PERMISSION_DENIED", "verification exec is excluded by the session tool policy") }));
         }
@@ -850,12 +850,20 @@ export class AgentRuntime {
         // single assistant message, even if the processes finish out of order.
         await this.store.appendMessage({ id: newMessageId(), sessionId: ctx.sessionId, turnId: ctx.turnId,
           role: "assistant", content: "", toolCalls: calls, ...(thinkingConversation ? { reasoningContent: "" } : {}), createdAt: this.now() });
+        const admitted = new Map<ToolCall["id"], number>();
         const results = await Promise.all(calls.map(async (call): Promise<ToolResult> => {
           // Planning and persisting the tool request can consume the remaining
           // turn time. Settle the recorded call even when dispatch is refused.
           if (ctx.signal.aborted) return { status: "cancelled" };
           if (timeLimitExceeded()) return turnTimeLimitRefusal();
+          // Host verification is deliberately outside the model tool-call
+          // quota, but an authorized process still needs an execution journal.
+          // Persist this admission BEFORE any executor can run; unlike a model
+          // tool.requested it does not debit the sampling/tool budget.
+          const started = this.now();
           try {
+            await this.emit(ctx.sessionId, "verification.command_requested", { toolCallId: call.id, tool: "exec", argsHash: computeArgsHash(call.args) }, ctx.turnId, { spanId: call.id });
+            admitted.set(call.id, started);
             return await this.orchestrator.executeBound({
               id: call.id, sessionId: ctx.sessionId, turnId: ctx.turnId, agentId: ctx.agent.id, call,
               binding: {
@@ -881,6 +889,15 @@ export class AgentRuntime {
           await this.store.appendMessage({ id: newMessageId(), sessionId: ctx.sessionId, turnId: ctx.turnId,
             role: "tool", content, toolCallId: call.id, createdAt: this.now(),
             ...(result.status !== "success" ? { verificationFailure: true } : {}) });
+          const started = admitted.get(call.id);
+          if (started === undefined) continue;
+          const semantics = this.semanticsOf(call.name);
+          updateWorkingState(call, result, working, semantics);
+          ledger.push({ toolCallId: call.id, tool: call.name, argsHash: computeArgsHash(call.args),
+            started, completed: this.now(), status: result.status, purpose: "verification",
+            ...(result.metadata?.preDispatch === true ? { preDispatch: true } : {}),
+            sideEffect: semantics.sideEffectScope !== "none",
+            ...(result.output !== undefined ? { resultHash: computeArgsHash({ output: result.output }) } : {}) });
         }
         return results as ToolResult<{ exitCode: number | null; durationMs: number }>[];
       },
@@ -937,8 +954,8 @@ export class AgentRuntime {
         }
         return outcome;
       },
-      runVerificationGate: (ctx, filesChanged, timeLimitExceeded) =>
-        this.verificationController.runVerificationGate(ctx, filesChanged, timeLimitExceeded),
+      runVerificationGate: (ctx, working, ledger, timeLimitExceeded) =>
+        this.verificationController.runVerificationGate(ctx, working, ledger, timeLimitExceeded),
       hasPendingSteering: (ctx) => this.hasPendingSteering(ctx),
       closeSteeringForCompletion: async (ctx) => {
         // Close synchronously, before durable reads can yield to an admission.
@@ -1250,7 +1267,7 @@ export class AgentRuntime {
     return { continuing: true, options: { ...opts, initialState: recovered.working,
       toolLedgerSeed: [...checkpoint.toolLedger, ...recovered.replayedToolLedger],
       iterationSeed: Math.max(checkpoint.iteration, completedThroughCheckpoint) + modelCompletions.length,
-      toolCallsExecutedSeed: (checkpoint.toolCallsExecuted ?? checkpoint.toolLedger.length) + recovered.replayedToolLedger.length,
+      toolCallsExecutedSeed: (checkpoint.toolCallsExecuted ?? checkpoint.toolLedger.filter(row => row.purpose !== "verification").length) + recovered.replayedToolLedger.filter(row => row.purpose !== "verification").length,
       budgetSeed, recoveryUsageSeed: usage.recoveryUsage,
       verificationRetriesSeed: (usage.verificationRetries ?? 0) + recovered.replayedVerificationFailures,
       stallRecoverySeed: usage.stallRecoveryCount } };
@@ -2250,7 +2267,7 @@ export class AgentRuntime {
       // task still follows the original checkpoint/budget recovery below,
       // preserving its failed record while continuing in a fresh turn.
       const state = new AgentState(sessionId, agent.id, this.now); state.beginTurn(original.id);
-      state.seedProgress(checkpoint.iteration, (checkpoint.toolCallsExecuted ?? checkpoint.toolLedger.length) + replayedToolLedger.length);
+      state.seedProgress(checkpoint.iteration, (checkpoint.toolCallsExecuted ?? checkpoint.toolLedger.filter(row => row.purpose !== "verification").length) + replayedToolLedger.filter(row => row.purpose !== "verification").length);
       const outcome = await this.recoveryController.finishTurn({ sessionId, turnId: original.id, turnStartedAt: original.startedAt, session, agent, signal },
         original.terminalOutcome.status, state, working);
       return { sessionId, checkpointId: checkpoint.checkpointId, turnId: original.id, state: working,
@@ -2287,6 +2304,13 @@ export class AgentRuntime {
       );
     }
 
+    // An interrupted host verification can be called automatically by the
+    // completion gate, regardless of what the model says in its resume
+    // response. Do not enter that gate with an unresolved process effect.
+    // A terminal failed task may still be explicitly resumed for repair.
+    if (original?.terminalOutcome === undefined && unresolvedTools.some(tool => tool.purpose === "verification" && tool.sideEffect)) {
+      throw new AgentError(errorInfo("RESUME_FAILED", "interrupted verification process requires reconciliation before recovery"));
+    }
     // A recovery continues the interrupted task in a fresh turn. Carry only
     // that task's durable user inputs onto the existing user resume channel;
     // copying prompt messages would duplicate their exactly-once identity.

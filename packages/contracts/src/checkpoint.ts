@@ -53,6 +53,10 @@ export interface ToolExecutionRecord {
   status: ToolResultStatus | "interrupted";
   /** Hash of the rendered result content, when produced. */
   resultHash?: string;
+  /** Host verification commands are audited but not model tool-budget debits. */
+  purpose?: "verification";
+  /** A known refusal before an executor ran has no unknown side effect. */
+  preDispatch?: true;
   /** write/edit/exec — a side effect that must not be blindly replayed. */
   sideEffect: boolean;
 }
@@ -68,6 +72,8 @@ export function computeArgsHash(args: Record<string, unknown>): string {
  *  must be surfaced to the model for reconciliation, never auto-replayed
  *  when `sideEffect` is true. */
 export interface UnresolvedToolExecution {
+  /** Host verification is automatic, so unresolved processes need explicit reconciliation. */
+  purpose?: "verification";
   toolCallId: ToolCallId;
   tool: string;
   argsHash: string;

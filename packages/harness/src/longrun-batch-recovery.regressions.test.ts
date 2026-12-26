@@ -120,10 +120,15 @@ describe.each(["jsonl", "sqlite"] as const)("long-running durable batch and comp
       expect(resumedRequests).toHaveLength(1);
       const finalCheckpoint = (await reopened.checkpointStore!.loadLatest(session.id))!;
       expect(finalCheckpoint.reason).toBe("verification:passed");
-      expect(finalCheckpoint.toolLedger).toHaveLength(2);
-      expect(finalCheckpoint.toolLedger.map(record => [record.toolCallId, record.status, record.sideEffect])).toEqual(
+      expect(finalCheckpoint.toolLedger.filter(record => record.purpose !== "verification")).toHaveLength(2);
+      expect(finalCheckpoint.toolLedger.filter(record => record.purpose !== "verification").map(record => [record.toolCallId, record.status, record.sideEffect])).toEqual(
         writes.map(write => [write.id, "success", true]),
       );
+      expect(finalCheckpoint.toolLedger.filter(record => record.purpose === "verification")).toMatchObject([
+        { tool: "exec", status: "success", sideEffect: true },
+      ]);
+      expect(finalCheckpoint.toolCallsExecuted).toBe(2);
+      expect(finalCheckpoint.budgetUsage?.run?.usedToolCalls).toBe(2);
       const events = await reopened.events.list(session.id), callIds = new Set(writes.map(write => write.id));
       expect(events.filter(event => event.type === "tool.started" && callIds.has(event.payload.toolCallId as ToolCall["id"])).map(event => event.payload.toolCallId)).toEqual(writes.map(write => write.id));
       const results = (await reopened.store.listMessagesByTurn(session.id, turn.id)).filter(message => message.role === "tool" && message.toolCallId !== undefined && callIds.has(message.toolCallId));

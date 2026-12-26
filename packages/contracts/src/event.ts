@@ -45,6 +45,7 @@ export const EVENT_TYPES = [
   "subagent.completed",
   "subagent.failed",
   "verification.started",
+  "verification.command_requested",
   "verification.step_started",
   "verification.step_completed",
   "verification.completed",
@@ -220,6 +221,7 @@ export const SEMANTIC_JOURNAL_EVENTS: ReadonlySet<EventType> = new Set<EventType
   "subagent.completed",
   "subagent.failed",
   "verification.started",
+  "verification.command_requested",
   "verification.completed",
   "verification.failed",
   // context compaction rewrites the recoverable working state

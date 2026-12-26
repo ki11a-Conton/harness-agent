@@ -24,6 +24,7 @@ import {
   errorInfo,
   gradeCompletion,
   isAskReason,
+  isPermissionOrSandboxDenied,
   isTerminationReason,
   newEventId,
   newAskId,
@@ -39,6 +40,7 @@ import type {
   CheckpointStore,
   CompletionEvidence,
   EventStore,
+  ErrorCode,
   FalseCompleteGrade,
   SessionId,
   SessionStore,
@@ -519,9 +521,24 @@ export class RecoveryController {
 
     // Which tools produced a persisted result message after the checkpoint?
     const completedIds = new Map<string, { count: number; createdAt: number }>();
+    // Older runtimes persisted a synthetic assistant exec block but omitted
+    // admissions. Only infer a legacy verification occurrence from a unique
+    // such call plus an actual matching post-checkpoint process journal event.
+    const verificationCalls = new Map<string, ToolCall | null>();
+    const assistantCallCounts = new Map<string, number>();
+    const explicitAdmissions = new Set(events.filter(e => e.type === "tool.requested" || e.type === "verification.command_requested")
+      .map(e => e.payload.toolCallId));
     if (turnId !== undefined) {
       const messages = await this.deps.store.listMessagesByTurn(sessionId, turnId);
       for (const message of messages) {
+        if (message.role === "assistant") {
+          for (const call of message.toolCalls ?? []) {
+            assistantCallCounts.set(call.id, (assistantCallCounts.get(call.id) ?? 0) + 1);
+            if (message.model === undefined && call.name === "exec" && !checkpoint.toolLedger.some(row => row.toolCallId === call.id)) {
+              verificationCalls.set(call.id, verificationCalls.has(call.id) ? null : call);
+            }
+          }
+        }
         if (message.role === "tool" && message.toolCallId !== undefined) {
           completedIds.set(message.toolCallId, {
             count: (completedIds.get(message.toolCallId)?.count ?? 0) + 1,
@@ -531,7 +548,7 @@ export class RecoveryController {
       }
     }
     // Reconstruct requested calls from the post-checkpoint event log.
-    type Requested = { id: string; name: string; args: Record<string, unknown>; started: number; restartedAfterRefusal?: true;
+    type Requested = { id: string; name: string; args: Record<string, unknown>; argsHash?: string; started: number; restartedAfterRefusal?: true; purpose?: "verification";
       outcome?: { status: ToolExecutionRecord["status"]; completed: number; preDispatch?: true } };
     const requested: Requested[] = [];
     const active = new Map<string, Requested>();
@@ -539,13 +556,24 @@ export class RecoveryController {
     const admitted = new Set(replayedToolRequests(events));
     for (const event of events) {
       const id = typeof event.payload.toolCallId === "string" ? event.payload.toolCallId : event.id;
-      if (event.type === "tool.requested") {
-        if (!admitted.has(event)) continue;
+      const candidate = assistantCallCounts.get(id) === 1 ? verificationCalls.get(id) : undefined;
+      const legacy = explicitAdmissions.has(id) ? undefined : candidate;
+      if (legacy && !active.has(id) && (event.type === "tool.intent_persisted" || event.type === "tool.started" || event.type === "tool.completed" || event.type === "tool.failed")
+        && (event.payload.tool === "exec" || event.payload.name === "exec")) {
+        const occurrence: Requested = { id, name: "exec", args: legacy.args, started: event.timestamp, purpose: "verification" };
+        requested.push(occurrence); active.set(id, occurrence); occurrences.set(id, 1);
+      }
+      if (event.type === "tool.requested" || event.type === "verification.command_requested") {
+        if (event.type === "tool.requested" && !admitted.has(event)) continue;
+        const verification = event.type === "verification.command_requested";
+        const argsHash = verification && typeof event.payload.argsHash === "string" ? event.payload.argsHash : undefined;
         const occurrence: Requested = {
           id,
-          name: typeof event.payload.name === "string" ? event.payload.name : "unknown",
-          args: (event.payload.args as Record<string, unknown> | undefined) ?? {},
+          name: verification ? "exec" : typeof event.payload.name === "string" ? event.payload.name : "unknown",
+          args: verification ? (candidate && computeArgsHash(candidate.args) === argsHash ? candidate.args : {})
+            : (event.payload.args as Record<string, unknown> | undefined) ?? {},
           started: event.timestamp,
+          ...(verification ? { purpose: "verification", argsHash } : {}),
         };
         requested.push(occurrence); active.set(id, occurrence);
         occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
@@ -568,11 +596,12 @@ export class RecoveryController {
         let preDispatch = false;
         if (event.type === "tool.failed") {
           const error = event.payload.error as { code?: unknown } | undefined;
-          status = error?.code === "PROCESS_TIMEOUT" || error?.code === "TOOL_TIMEOUT" ? "timeout" : "failed";
+          status = error?.code === "PROCESS_TIMEOUT" || error?.code === "TOOL_TIMEOUT" ? "timeout"
+            : occurrence.purpose === "verification" && typeof error?.code === "string" && isPermissionOrSandboxDenied(error.code as ErrorCode) ? "denied" : "failed";
           const previous = occurrence.outcome;
           // Core can repeat the orchestrator's terminal event. Keep the
           // refusal evidence, but never use it to erase an earlier outcome.
-          preDispatch = error?.code === "RESOURCE_LIMIT" &&
+          preDispatch = (error?.code === "RESOURCE_LIMIT" || occurrence.purpose === "verification") &&
             (previous?.preDispatch === true || (previous === undefined && event.payload.preDispatch === true));
         } else if (event.payload.status === undefined) {
           status = "success"; // legacy Core success events omit status
@@ -591,6 +620,13 @@ export class RecoveryController {
     const committedSideEffects: ToolExecutionRecord[] = [];
     const replayedToolLedger: ToolExecutionRecord[] = [];
     const unresolvedTools: UnresolvedToolExecution[] = [];
+    // A failed process can have partial effects. A verification checkpoint
+    // must not turn that uncertain process into a fresh automatic retry.
+    for (const row of checkpoint.toolLedger) {
+      if (row.purpose !== "verification" || !row.sideEffect || row.status === "success" || row.status === "denied" || row.preDispatch === true) continue;
+      unresolvedTools.push({ purpose: "verification", toolCallId: row.toolCallId, tool: row.tool, argsHash: row.argsHash, started: row.started,
+        sideEffect: true, sideEffectScope: this.deps.semanticsOf(row.tool).sideEffectScope });
+    }
     for (const info of requested) {
       const semantics = this.deps.semanticsOf(info.name);
       const sideEffect = semantics.sideEffectScope !== "none";
@@ -599,16 +635,17 @@ export class RecoveryController {
       // Message-only legacy evidence has no execution/step identity. Accept
       // the unambiguous single-call case, otherwise preserve reconciliation
       // rather than using an earlier result to certify a new side effect.
-      const legacyCompleted = !info.restartedAfterRefusal && occurrences.get(info.id) === 1 && legacy?.count === 1
+      const legacyCompleted = info.purpose !== "verification" && !info.restartedAfterRefusal && occurrences.get(info.id) === 1 && legacy?.count === 1
         && legacy.createdAt >= info.started && !checkpoint.toolLedger.some(row => row.toolCallId === info.id);
       const status = outcome?.status ?? (legacyCompleted ? "success" : undefined);
       if (status === undefined || status === "interrupted" || (sideEffect && status !== "success" && status !== "denied" && outcome?.preDispatch !== true)) {
         // A failed/cancelled write or process can have partial effects. Keep
         // the existing reconciliation barrier without claiming completion.
         unresolvedTools.push({
+          ...(info.purpose === "verification" ? { purpose: "verification" } : {}),
           toolCallId: info.id as ToolCallId,
           tool: info.name,
-          argsHash: computeArgsHash(info.args),
+          argsHash: info.argsHash ?? computeArgsHash(info.args),
           started: info.started,
           sideEffect,
           // P16-2: carry the declared scope so the reconciliation policy can
@@ -628,11 +665,13 @@ export class RecoveryController {
       const record: ToolExecutionRecord = {
         toolCallId: info.id as ToolCallId,
         tool: info.name,
-        argsHash: computeArgsHash(info.args),
+        argsHash: info.argsHash ?? computeArgsHash(info.args),
         started: info.started,
         completed: outcome?.completed ?? info.started,
         status,
         sideEffect,
+        ...(info.purpose === "verification" ? { purpose: "verification" } : {}),
+        ...(outcome?.preDispatch === true && info.purpose === "verification" ? { preDispatch: true } : {}),
       };
       replayedToolLedger.push(record);
       if (sideEffect && status === "success") committedSideEffects.push(record);
