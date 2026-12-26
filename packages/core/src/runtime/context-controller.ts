@@ -44,6 +44,7 @@ import type { ContextPipeline, InstructionDiscoveryOptions } from "@ar/context";
 import { protectedFieldsMissing, checkpointView, historySummaryRequest, renderHistoryCheckpoint } from "@ar/context";
 import { AgentState } from "../state/agent-state.js";
 import { protectToolOutputText } from "./tool-output-security.js";
+import { repeatedReadCandidate, repeatedReadView } from "./repeated-read-receipt.js";
 import { historyCarryover, planCarryover } from "./history-carryover.js";
 import type { RecoveryPolicy } from "../recovery/recovery.js";
 import {
@@ -828,6 +829,7 @@ export class ContextController {
     ctx: TurnContext,
     call: ToolCall,
     result: ToolResult,
+    visibleHistory?: readonly Message[],
   ): Promise<string> {
     const { sessionId, turnId } = ctx;
     const budget = this.deps.toolOutputBudget;
@@ -859,7 +861,18 @@ export class ContextController {
     // Scan the complete redacted model text before reducing it to a preview.
     // Budget configuration and output shape must never disable this boundary.
     const injection = redactedOut.injection;
+    // A repeated versioned read still crosses the full security boundary.
+    // Only a clean exact receipt with actual earlier same-turn evidence can
+    // omit repeated bytes; failure to find evidence preserves the full view.
     const bytes = Buffer.byteLength(out, "utf8");
+    if (visibleHistory && !injection.hasInjection && redactedOut.redacted === 0 && out === raw
+        && (budget === undefined || bytes <= budget.maxInlineBytes)) {
+      const candidate = repeatedReadCandidate(call, result, raw);
+      if (candidate) {
+        const view = repeatedReadView(candidate, visibleHistory, turnId);
+        if (view !== undefined && Buffer.byteLength(view) < bytes) return view;
+      }
+    }
     let renderText: string;
     if (budget === undefined || bytes <= budget.maxInlineBytes) {
       renderText = out;
