@@ -14,6 +14,12 @@ import { createFeedbackService, type FeedbackAction } from "./feedback.js";
 import { createSessionReferences, displayTextOf } from "./session-references.js";
 import { controlProjections, defaultControls } from "./controls-state.js";
 
+export interface PromptAdmission {
+  mode: "queue" | "steer";
+  content: ReadonlyArray<{ type: "text"; text: string } | { type: "file"; receiptId: string }>;
+  clientTimeZone: unknown;
+}
+
 export interface SessionHost {
   harness: Harness;
   rpc: RpcMethodRegistry;
@@ -26,7 +32,7 @@ export interface SessionHost {
    * methods under this action must not independently acquire this same lock. */
   withSessionLock?<T>(sessionId: string, action: () => Promise<T>): Promise<T>;
   bindSession?(sessionId: string): Promise<void> | void;
-  beforePrompt?(sessionId: string, requestId: string): Promise<void>;
+  beforePrompt?(sessionId: string, requestId: string, admission: PromptAdmission): Promise<void>;
   executeHostTool?(sessionId: string | undefined, definition: ToolDefinition, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>;
   /** The file owner validates the receipt's session, immutable bytes and UTF-8
    * encoding through its private admission tool. This is text context, never
@@ -294,7 +300,7 @@ export function createSessionService(host: SessionHost) {
         if (receipt.status === "admitting") await meta(id, signal, data => acceptPrompt(data.requests[requestId]!, owner));
         return { accepted: true };
       }
-      await host.beforePrompt?.(id, requestId);
+      await host.beforePrompt?.(id, requestId, { mode, content: parts, clientTimeZone: request.clientTimeZone });
       const content: Array<{ text: string; references: boolean }> = [];
       for (const part of parts) {
         if (part.type === "text") content.push({ text: part.text, references: true });
