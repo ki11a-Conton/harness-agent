@@ -49,6 +49,7 @@ export async function composeContext(
   // harness routes them into the event stream (never content, only
   // source/priority/tokens/reason).
   const pipelineDeps: WorkspaceContextDeps = {
+    receiptReviewAdvice: config.agentPromptPolicy?.receiptReviewAdvice,
     readCycleFeedback: config.agentPromptPolicy?.readCycleFeedback,
     codingPromptVersion: config.agentPromptPolicy?.version,
     historyCompaction: true,
