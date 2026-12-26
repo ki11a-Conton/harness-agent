@@ -11,6 +11,7 @@ import { readRangesFromHandle, type LineRange, type RangedRead } from "../read-r
 import { MAX_READ_ANCHOR, readAnchorFromHandle, validReadAnchor, type AmbiguousAnchor, type AnchorExcerpt, readAnchorsFromHandle, validReadAnchors, type AnchorBatchExcerpt } from "../read-anchor.js";
 import { resolveSearchScope } from "../navigate.js";
 import type { FileHandle } from "node:fs/promises";
+import { readTailFromHandle, validTailInput, TAIL_INPUT_ERROR, type TailRead } from "../read-tail.js";
 
 export interface ReadFileInput {
   path: string;
@@ -21,6 +22,7 @@ export interface ReadFileInput {
   scopeLine?: number;
   scopeSymbol?: string;
   scopeSymbols?: string[];
+  tailLines?: number;
   offset?: number;
   limit?: number;
   maxBytes?: number;
@@ -30,7 +32,7 @@ export interface ReadFileInput {
 export interface VersionedFileOutput { path: string; content: string; sha256: string; bytes: number; unchanged?: boolean }
 export interface PagedFileOutput extends ReadWindow { path: string; bytes: number; sha256?: string }
 export type WindowedFileOutput = { path: string } & Extract<ScannedReadWindow, { scanComplete: boolean }>;
-type ReadFileOutput = string | VersionedFileOutput | PagedFileOutput | WindowedFileOutput | ((RangedRead | AnchorExcerpt | AnchorBatchExcerpt | ScopeExcerpt | SymbolExcerpts) & { path: string });
+type ReadFileOutput = string | VersionedFileOutput | PagedFileOutput | WindowedFileOutput | (TailRead & { path: string }) | ((RangedRead | AnchorExcerpt | AnchorBatchExcerpt | ScopeExcerpt | SymbolExcerpts) & { path: string });
 /** Full legacy reads retain their shape, but cannot allocate unbounded files. */
 export const MAX_FULL_READ_BYTES = 16 * 1024 * 1024;
 
@@ -70,7 +72,7 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   name: "read_file",
   description: "UTF-8 (full ≤16 MiB). versioned=true hashes all bytes. Page via offset/limit/maxBytes. scan=window stops early. "
     + "Oversized first line gives firstLinePreview.text. Or pick one selector with optional versioned/maxBytes. "
-    + "Anchors/scopes need searchable files ≤256 KiB, ≤8192 lines.",
+    + "tailLines seeks a bounded UTF-8 suffix (no version hash; check tailComplete). Anchors/scopes need searchable files ≤256 KiB, ≤8192 lines.",
   inputSchema: z.object({ path: z.string().min(1), versioned: z.boolean().optional(),
     scopeLine: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional().describe(
       "Enclosing declaration at line (1-based). Scopes support JS/TS(X), Python, Rust, Go."),
@@ -82,6 +84,7 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
       "Exact 1–32 lines, LF/CRLF equivalent. Requires versioned=true."),
     anchors: z.array(z.string().min(1).max(MAX_READ_ANCHOR)).min(2).max(8).optional().describe(
       "2–8 disjoint unique exact whole-line anchors, one versioned snapshot and shared maxBytes; only path/versioned/maxBytes accompany anchors. All must resolve."),
+    tailLines: z.number().int().positive().max(2000).optional().describe("Final whole lines within maxBytes (default 50 KiB), original separators. No versioned=true or other selectors. tailComplete=false means omitted requested lines; no absolute line numbers."),
     offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     limit: z.number().int().positive().max(2000).optional(),
     maxBytes: z.number().int().positive().max(MAX_READ_PAGE_BYTES).optional(),
@@ -93,7 +96,7 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
     scan: z.enum(["window"]).optional().describe("No versioned=true or total counts."),
     compareSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional().describe(
       "Only full versioned=true reads. Freshly hash the file. The model view may omit repeated content only if an earlier complete same-turn read is present and passes security checks; changed or unconfirmed content is returned. No selectors; not edit authorization."),
-  }),
+  }).refine(validTailInput, { message: TAIL_INPUT_ERROR }),
   risk: "readonly",
   metadata: {
     name: "read_file",
@@ -116,6 +119,7 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
       return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR",
         "compareSha256 requires a valid hash and a full versioned=true read without selectors.") };
     }
+    if (!validTailInput(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", TAIL_INPUT_ERROR) };
     const { scopeLine, scopeSymbol, scopeSymbols } = input;
     const scopeCount = [scopeLine, scopeSymbol, scopeSymbols].filter(value => value !== undefined).length;
     const scoped = scopeCount > 0;
@@ -169,7 +173,9 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
           const paged = input.scan === "window" || input.offset !== undefined || input.limit !== undefined || input.maxBytes !== undefined;
           const expectedBytes = Number(stat.size);
           let output: ReadFileOutput | AmbiguousAnchor | ScopeProblem;
-          if (scoped) {
+          if (input.tailLines !== undefined) {
+            output = { path: target, ...await readTailFromHandle(handle, expectedBytes, context.signal, input.tailLines, input.maxBytes) };
+          } else if (scoped) {
             const { readScopeFromHandle } = await import("../read-scope.js");
             const excerpt = await readScopeFromHandle(handle, target, expectedBytes, context.signal,
               scopeLine ?? scopeSymbol ?? scopeSymbols!, input.versioned, input.maxBytes);
