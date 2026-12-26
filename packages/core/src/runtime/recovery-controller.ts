@@ -620,10 +620,13 @@ export class RecoveryController {
     const committedSideEffects: ToolExecutionRecord[] = [];
     const replayedToolLedger: ToolExecutionRecord[] = [];
     const unresolvedTools: UnresolvedToolExecution[] = [];
-    // A failed process can have partial effects. A verification checkpoint
-    // must not turn that uncertain process into a fresh automatic retry.
+    // A completed verification failure checkpoint carries the actual process
+    // exit receipt and the gate feedback; it can continue its bounded repair
+    // loop. Missing/unknown process receipts cannot be blindly rerun. Tail
+    // events without that durable gate boundary remain conservative.
     for (const row of checkpoint.toolLedger) {
-      if (row.purpose !== "verification" || !row.sideEffect || row.status === "success" || row.status === "denied" || row.preDispatch === true) continue;
+      if (row.purpose !== "verification" || !row.sideEffect || row.status === "success" || row.status === "denied" || row.preDispatch === true ||
+        (row.status === "failed" && Number.isSafeInteger(row.verificationExitCode) && row.verificationExitCode !== 0)) continue;
       unresolvedTools.push({ purpose: "verification", toolCallId: row.toolCallId, tool: row.tool, argsHash: row.argsHash, started: row.started,
         sideEffect: true, sideEffectScope: this.deps.semanticsOf(row.tool).sideEffectScope });
     }
@@ -658,9 +661,9 @@ export class RecoveryController {
       if (fakeCall.name === "update_plan" && status === "success" && Array.isArray(fakeCall.args.mutations)) {
         for (const mutation of fakeCall.args.mutations as WorkingStateMutation[]) applyWorkingStateMutation(working, mutation);
       } else {
-        if (status === "interrupted" || status === "cancelled") working.failures.push(`${fakeCall.name}: ${status}`);
+        if (info.purpose !== "verification" && (status === "interrupted" || status === "cancelled")) working.failures.push(`${fakeCall.name}: ${status}`);
         if (status !== "interrupted") updateWorkingState(fakeCall, { status, output: "" },
-          working, semantics);
+          working, semantics, info.purpose !== "verification");
       }
       const record: ToolExecutionRecord = {
         toolCallId: info.id as ToolCallId,

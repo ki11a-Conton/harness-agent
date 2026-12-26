@@ -55,6 +55,8 @@ export interface ToolExecutionRecord {
   resultHash?: string;
   /** Host verification commands are audited but not model tool-budget debits. */
   purpose?: "verification";
+  /** Numeric exit receipt from an actually settled verification process. */
+  verificationExitCode?: number;
   /** A known refusal before an executor ran has no unknown side effect. */
   preDispatch?: true;
   /** write/edit/exec — a side effect that must not be blindly replayed. */

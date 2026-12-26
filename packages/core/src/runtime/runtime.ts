@@ -892,9 +892,15 @@ export class AgentRuntime {
           const started = admitted.get(call.id);
           if (started === undefined) continue;
           const semantics = this.semanticsOf(call.name);
-          updateWorkingState(call, result, working, semantics);
+          // The gate owns its single aggregate failure observation; don't
+          // duplicate it as a model-tool failure for every command.
+          updateWorkingState(call, result, working, semantics, false);
+          const exitCode = (result.output as { exitCode?: unknown } | undefined)?.exitCode;
+          const settledExit = (result.status === "success" || result.status === "failed") &&
+            typeof exitCode === "number" && Number.isSafeInteger(exitCode);
           ledger.push({ toolCallId: call.id, tool: call.name, argsHash: computeArgsHash(call.args),
             started, completed: this.now(), status: result.status, purpose: "verification",
+            ...(settledExit ? { verificationExitCode: exitCode } : {}),
             ...(result.metadata?.preDispatch === true ? { preDispatch: true } : {}),
             sideEffect: semantics.sideEffectScope !== "none",
             ...(result.output !== undefined ? { resultHash: computeArgsHash({ output: result.output }) } : {}) });

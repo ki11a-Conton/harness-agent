@@ -79,7 +79,8 @@ describe.each(["jsonl", "sqlite"] as const)("verification command accounting (%s
 
   it.each([
     { exitCode: 0, boundary: "tail" }, { exitCode: 7, boundary: "tail" },
-    { exitCode: 7, boundary: "checkpoint" }, { exitCode: 7, boundary: "legacy-tail" },
+    { exitCode: 7, boundary: "checkpoint" }, { exitCode: 7, boundary: "checkpoint-missing-receipt" },
+    { exitCode: 7, boundary: "legacy-tail" },
   ] as const)("reconciles verification exit=$exitCode from $boundary after recovery", async ({ exitCode, boundary }) => {
     const cwd = await mkdtemp(join(tmpdir(), "verification-crash-"));
     let first: Awaited<ReturnType<typeof createHarness>> | undefined;
@@ -98,10 +99,23 @@ describe.each(["jsonl", "sqlite"] as const)("verification command accounting (%s
         // private synthetic assistant message still exist.
         if (boundary === "legacy-tail" && event.type === "verification.command_requested") return event;
         const persisted = await append(event);
-        if (boundary !== "checkpoint" && event.type === "verification.failed") throw new RuntimeKilledError("verification.started", "lost host just before verification checkpoint");
+        if (!boundary.startsWith("checkpoint") && event.type === "verification.failed") throw new RuntimeKilledError("verification.started", "lost host just before verification checkpoint");
         return persisted;
       });
-      if (boundary === "checkpoint") {
+      if (boundary === "checkpoint-missing-receipt") {
+        // Execute the real process, then lose its structured exit receipt.
+        // The verifier sees an unknown failed process despite its actual write.
+        const execute = first.orchestrator.executeBound.bind(first.orchestrator);
+        first.orchestrator.executeBound = async (request, context) => {
+          const result = await execute(request, context);
+          if (request.call.name === "exec" && result.status === "failed") {
+            const { output: _lost, ...unknown } = result;
+            return unknown;
+          }
+          return result;
+        };
+      }
+      if (boundary.startsWith("checkpoint")) {
         let modelCalls = 0;
         (first.runtime as unknown as { failpoint: (point: string) => void }).failpoint = point => {
           if (point === "model.next_call" && ++modelCalls === 3) throw new RuntimeKilledError("model.next_call");
@@ -113,12 +127,21 @@ describe.each(["jsonl", "sqlite"] as const)("verification command accounting (%s
         await expect(first.runtime.runTurn(session.id, turn.id, new AbortController().signal)).rejects.toMatchObject({ name: "RuntimeKilledError" });
         expect(await readFile(join(cwd, marker), "utf8")).toBe("check\n");
         const checkpoint = (await first.checkpointStore!.loadLatest(session.id))!;
-        expect(checkpoint.reason).toBe(boundary === "checkpoint" ? "verification:failed" : "tool:completed:write_file");
+        expect(checkpoint.reason).toBe(boundary.startsWith("checkpoint") ? "verification:failed" : "tool:completed:write_file");
         expect(checkpoint.budgetUsage?.run?.usedToolCalls).toBe(1);
       } finally { crashed.mockRestore(); await first.close(); first = undefined; }
       const retry = new ScriptedModelProvider([ScriptedModelProvider.text("Must not run another verification process.")]);
       reopened = await createHarness(config(cwd, dataStore, retry, exitCode, exitCode === 0 ? 2 : 3));
-      if (exitCode === 0) {
+      if (boundary === "checkpoint") {
+        // A real, durable nonzero test exit is an ordinary failed verification
+        // observation. Resume the model's repair loop, not an unknown process.
+        const outcome = await reopened.runtime.runTurn(session.id, turn.id, new AbortController().signal);
+        expect(outcome).toMatchObject({ status: "failed", toolCalls: 1, statusDetail: "failed_with_effects" });
+        expect(outcome.state?.commandsRun).toEqual([command, command]);
+        expect(outcome.state?.failures).toHaveLength(2);
+        expect(retry.calls).toHaveLength(1);
+        expect(await readFile(join(cwd, marker), "utf8")).toBe("check\ncheck\n");
+      } else if (exitCode === 0) {
         const outcome = await reopened.runtime.runTurn(session.id, turn.id, new AbortController().signal);
         expect(outcome).toMatchObject({ status: "failed", toolCalls: 1, statusDetail: "failed_with_effects" });
         expect(outcome.state?.commandsRun).toEqual([command]);
@@ -132,8 +155,10 @@ describe.each(["jsonl", "sqlite"] as const)("verification command accounting (%s
         await expect(reopened.runtime.resumeTurn(session.id, new AbortController().signal)).rejects.toMatchObject({ info: { code: "RESUME_FAILED" } });
         expect((await reopened.store.listTurns(session.id)).map(item => item.id)).toEqual([turn.id]);
       }
-      expect(retry.calls).toHaveLength(0);
-      expect(await readFile(join(cwd, marker), "utf8")).toBe("check\n");
+      if (boundary !== "checkpoint") {
+        expect(retry.calls).toHaveLength(0);
+        expect(await readFile(join(cwd, marker), "utf8")).toBe("check\n");
+      }
       expect(await readFile(join(cwd, "original.txt"), "utf8")).toBe("original\n");
       expect((await reopened.events.list(session.id)).filter(event => event.type === "turn.completed")).toHaveLength(0);
       assertToolProtocol(await reopened.store.listMessages(session.id));
