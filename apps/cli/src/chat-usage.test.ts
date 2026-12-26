@@ -5,7 +5,9 @@ import { chatUsage } from "./chat-usage.js";
 
 const session: Session = { id: newSessionId(), agentId: newAgentId(), cwd: ".", status: "active",
   model: { providerId: "fixture", modelId: "fixture" }, createdAt: 0, updatedAt: 0 };
-const turn: Turn = { id: newTurnId(), sessionId: session.id, input: { sessionId: session.id, text: "private prompt" },
+// Reproduce the valid UUID prefix observed in CI. Its four-digit sequence
+// matches the excluded earlier turn's usage count by coincidence.
+const turn: Turn = { id: "turn_0b9999aa-5a32-4315-ab05-0d574fcb6e31" as Turn["id"], sessionId: session.id, input: { sessionId: session.id, text: "private prompt" },
   startedAt: 2, status: "failed" };
 const earlier: Turn = { ...turn, id: newTurnId(), startedAt: 1, status: "completed" };
 const pending: Turn = { ...turn, id: newTurnId(), startedAt: 3, status: "waiting_for_user" };
@@ -38,7 +40,10 @@ it("counts each correlated attempt once, only from the latest settled turn", asy
     "cache write tokens (input subset): 30 (1/4 correlated attempts measured)",
     "Measured journal records only. Missing counts are not zero; not billing or account quota.",
   ]);
-  expect(lines.join("\n")).not.toMatch(/private|9999/u);
+  expect(lines.join("\n")).not.toMatch(/private/u);
+  // The exact header asserted above may legitimately include the digits 9999.
+  // Keep checking every receipt body line for the excluded earlier count.
+  expect(lines.slice(1).join("\n")).not.toMatch(/9999/u);
 });
 
 it("keeps missing/invalid counts and conflicting duplicate completions out of the totals", async () => {
