@@ -4,7 +4,7 @@ import { errorInfo } from "@ar/contracts";
 import { createGrepScanSummary, createRepoTreeSummary, grepFiles, repoTree, symbolSearch, type GrepScanSummary, type GrepCountOutput, type GrepHit, type SymbolHit, type RepoTreeEntry, type RepoTreeSummary } from "../navigate.js";
 import { indexedSymbolSearch, isIndexedSourceFile, SYMBOL_INDEX_SKIP_DIRS, type LexicalScanSummary } from "../symbol-index.js";
 import type { LineRange } from "../read-ranges.js";
-import { syntaxSymbolSearch } from "../syntax-index.js";
+import { syntaxSymbolSearch, type SyntaxTag } from "../syntax-index.js";
 import { needsReadGuard } from "../secondary-read.js";
 import { definitionReader } from "../definition-source.js";
 import { resolveLocalJsDefinition, type LocalJsDefinitionResult } from "../local-js-definition.js";
@@ -209,6 +209,7 @@ export interface SymbolSearchToolInput {
   path?: string;
   maxResults?: number;
   mode?: "lexical" | "syntax";
+  role?: SyntaxTag["role"];
 }
 
 export interface SymbolSearchToolOutput {
@@ -216,6 +217,7 @@ export interface SymbolSearchToolOutput {
   indexer: string;
   hits: Array<SymbolHit & { declarationRange?: LineRange; sha256?: string }>;
   filesIndexed?: number;
+  roleFilter?: SyntaxTag["role"];
   complete?: boolean;
   lexicalSummary?: LexicalScanSummary;
   scanSummary?: GrepScanSummary;
@@ -248,11 +250,13 @@ function boundSymbolOutput<T extends { hits: unknown[] }>(output: T, maxResults:
   return { ...output, hits } as T;
 }
 
+const syntaxRoles = ["definition", "import", "reference"] as const;
 const symbolSearchSchema = z.object({
   symbol: z.string().min(1),
   path: z.string().optional(),
   maxResults: z.number().int().positive().max(5000).optional(),
   mode: z.enum(["lexical", "syntax"]).optional(),
+  role: z.enum(syntaxRoles).optional().describe("Syntax mode only. Select one AST role before maxResults; complete covers roleFilter only. References are same-name candidates."),
 });
 
 export const symbolSearchTool: ToolDefinition<
@@ -261,8 +265,9 @@ export const symbolSearchTool: ToolDefinition<
 > = {
   name: "symbol_search",
   description:
-    "Find symbols in a file/directory. mode:syntax uses TS/JS, Python, Rust and Go Tree-sitter tags (512 KiB/file; skips comments/strings). Multiline definitions may include declarationRange for read_file ranges (1-based inclusive). Check sha256 with versioned=true. References are candidates, not LSP. Default lexical mode: TS/JS index + heuristics. Long lines are excerpts (truncated=true); skips files over 24 MiB, approximates lines above 1M chars. For complete=false, limitReached, supplementalSearch=incomplete/skipped_limit or scanSummary.complete=false, narrow the path, read the file or use an approved command.",
-  inputSchema: symbolSearchSchema,
+    "Find symbols in a file/directory. mode:syntax uses TS/JS, Python, Rust and Go Tree-sitter tags (512 KiB/file; skips comments/strings). Multiline definitions may include declarationRange for read_file ranges (1-based inclusive). Check sha256 with versioned=true. References are candidates, not LSP. In syntax mode role=definition/import/reference selects only that role before maxResults. Default lexical mode: TS/JS index + heuristics. Long lines are excerpts (truncated=true); skips files over 24 MiB, approximates lines above 1M chars. For complete=false, limitReached, supplementalSearch=incomplete/skipped_limit or scanSummary.complete=false, narrow the path, read the file or use an approved command.",
+  inputSchema: symbolSearchSchema.refine(input => input.role === undefined || input.mode === "syntax",
+    { message: "role requires explicit mode=syntax." }),
   risk: "readonly",
   metadata: {
     name: "symbol_search",
@@ -281,11 +286,14 @@ export const symbolSearchTool: ToolDefinition<
   ): Promise<ToolResult<SymbolSearchToolOutput>> {
     try {
       context.signal.throwIfAborted();
+      if (input.role !== undefined && (input.mode !== "syntax" || !syntaxRoles.includes(input.role))) {
+        return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "role requires explicit mode=syntax and a valid AST role.") };
+      }
       // P7-4 (EXPERIMENT): prefer matching TS/JS hits. Unrelated indexed files
       // must not mask other languages' existing heuristic fallback.
       if (input.mode === "syntax") {
         const result = await syntaxSymbolSearch({ root: context.cwd,
-          path: input.path, symbol: input.symbol, maxResults: input.maxResults, signal: context.signal });
+          path: input.path, symbol: input.symbol, role: input.role, maxResults: input.maxResults, signal: context.signal });
         const maxResults = input.maxResults ?? 200;
         const output = boundSymbolOutput(result, maxResults);
         if (output.limitReason === "output_bytes" && result.hits.some(hit => hit.declarationRange)) {
@@ -381,7 +389,8 @@ const definitionSchema = symbolSearchSchema.extend({
   ? !!input.path && input.path.length <= 1024 && input.symbol.length <= 256 && input.line !== undefined &&
     input.column !== undefined && input.maxResults === undefined
   : input.line === undefined && input.column === undefined,
-  { message: "Only definition mode takes line and column; provide path, symbol, line and column without maxResults." });
+  { message: "Only definition mode takes line and column; provide path, symbol, line and column without maxResults." })
+  .refine(input => input.role === undefined || input.mode === "syntax", { message: "role requires explicit mode=syntax." });
 
 export const symbolSearchWithDefinition: ToolDefinition<
   z.infer<typeof definitionSchema>, SymbolSearchToolOutput | LocalJsDefinitionResult
@@ -393,6 +402,7 @@ export const symbolSearchWithDefinition: ToolDefinition<
   inputSchema: definitionSchema,
   async execute(input, context) {
     if (input.mode !== "definition") return symbolSearchTool.execute({ ...input, mode: input.mode }, context);
+    if (input.role !== undefined) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "role requires explicit mode=syntax.") };
     try {
       const output = await resolveLocalJsDefinition({
         path: input.path!, symbol: input.symbol, line: input.line!, column: input.column!,

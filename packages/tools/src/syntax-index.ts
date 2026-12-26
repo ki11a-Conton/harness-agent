@@ -229,12 +229,16 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   return result;
 }
 
-export async function syntaxSymbolSearch(input: { root: string; path?: string; symbol: string; maxResults?: number; signal?: AbortSignal }) {
+export async function syntaxSymbolSearch(input: { root: string; path?: string; symbol: string; role?: SyntaxTag["role"]; maxResults?: number; signal?: AbortSignal }) {
   const index = await buildSyntaxIndex(input.root, input.path, input.signal);
   const needle = input.symbol.normalize("NFKC").toLowerCase();
-  const matches = index.files.flatMap(file => file.tags.filter(tag => tag.name.normalize("NFKC").toLowerCase() === needle)
+  // Match the explicitly selected role before sorting/slicing. Completeness
+  // still depends on full bounded indexing, not just the returned role.
+  const matches = index.files.flatMap(file => file.tags.filter(tag =>
+    (input.role === undefined || tag.role === input.role) && tag.name.normalize("NFKC").toLowerCase() === needle)
     .map(tag => ({ ...tag, file: file.file, sha256: file.sha256 })));
   matches.sort((a, b) => Number(b.role === "definition") - Number(a.role === "definition") || a.file.localeCompare(b.file, "en") || a.line - b.line);
-  return { fallback: false, indexer: index.indexer, semantic: false, hits: matches.slice(0, input.maxResults ?? 200),
+  return { fallback: false, indexer: index.indexer, semantic: false,
+    ...(input.role !== undefined ? { roleFilter: input.role } : {}), hits: matches.slice(0, input.maxResults ?? 200),
     filesIndexed: index.files.length, complete: index.complete && matches.length <= (input.maxResults ?? 200), fingerprint: index.fingerprint };
 }
