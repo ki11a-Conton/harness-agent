@@ -31,14 +31,27 @@ export interface GrepFilesToolInput {
   /** Include scan completeness in the model-visible output rather than only metadata. */
   includeSummary?: boolean;
   contextLines?: number;
+  /** Explicit directional context; omitted side contributes zero lines. */
+  contextBefore?: number;
+  contextAfter?: number;
 }
 
 type GrepSearchOutput = GrepHit[] | GrepCountOutput | { summary: GrepScanSummary; files: string[] } | { summary: GrepScanSummary; hits: GrepHit[]; context?: GrepContextLine[] };
 
+const GREP_DIRECTION_ERROR = "contextBefore/contextAfter require outputMode=content, 0–10 lines each (at least one nonzero), and cannot be combined with contextLines.";
+function validDirectionalContext(input: GrepFilesToolInput): boolean {
+  if (input.contextBefore === undefined && input.contextAfter === undefined) return true;
+  const before = input.contextBefore === undefined ? 0 : input.contextBefore;
+  const after = input.contextAfter === undefined ? 0 : input.contextAfter;
+  return (input.outputMode ?? "content") === "content" && input.contextLines === undefined &&
+    Number.isInteger(before) && before >= 0 && before <= 10 &&
+    Number.isInteger(after) && after >= 0 && after <= 10 && before + after > 0;
+}
+
 export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput> = {
   name: "grep_search",
   description:
-    "Search workspace text. Skips .git/node_modules/dist/build. Hits: {file,line,column,text}. Clipped: truncated, textStartColumn, exclusive matchEndColumn (1-based UTF-16). Content returns {summary,hits} with includeSummary=true, contextLines, maxResultsPerFile, fileContains or excludeGlobs. Otherwise arrays prove hits only. Check SCAN_INCOMPLETE, changedFiles and filesLimitedByPerFileCap. Over 512 KiB use targeted reads or approved exec.",
+    "Search workspace text. Skips .git/node_modules/dist/build. Hits: {file,line,column,text}. Clipped: truncated, textStartColumn, exclusive matchEndColumn (1-based UTF-16). Content returns {summary,hits} with includeSummary=true, contextLines or directional contextBefore/contextAfter, maxResultsPerFile, fileContains or excludeGlobs. Otherwise arrays prove hits only. Check SCAN_INCOMPLETE, changedFiles and filesLimitedByPerFileCap. Over 512 KiB use targeted reads or approved exec.",
   inputSchema: z.object({
     pattern: z.string().min(1).max(8192),
     path: z.string().optional(),
@@ -52,8 +65,11 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
     maxResultsPerFile: z.number().int().positive().max(5000).optional().describe("Matching lines per file. Set 1 to sample across files."),
     includeSummary: z.boolean().optional().describe("Check coverage before claiming absence."),
     contextLines: z.number().int().min(1).max(10).optional().describe("Deduplicated lines each side (32 KiB total). Check summary.contextTruncated."),
+    contextBefore: z.number().int().min(0).max(10).optional().describe("Only this many preceding lines; the other side defaults to zero. Mutually exclusive with contextLines; content mode only."),
+    contextAfter: z.number().int().min(0).max(10).optional().describe("Only this many following lines; the other side defaults to zero. Mutually exclusive with contextLines; content mode only."),
   }).refine(input => (input.outputMode ?? "content") === "content" || (input.contextLines === undefined && input.maxResultsPerFile === undefined),
-    { message: "contextLines and maxResultsPerFile require outputMode=content." }),
+    { message: "contextLines and maxResultsPerFile require outputMode=content." })
+    .refine(validDirectionalContext, {message: GREP_DIRECTION_ERROR}),
   risk: "readonly",
   metadata: {
     name: "grep_search",
@@ -68,8 +84,13 @@ export const grepSearchTool: ToolDefinition<GrepFilesToolInput, GrepSearchOutput
   },
   async execute(input: GrepFilesToolInput, context: ToolExecutionContext): Promise<ToolResult<GrepSearchOutput>> {
     try {
+      context.signal?.throwIfAborted();
+      if (!validDirectionalContext(input)) return {status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", GREP_DIRECTION_ERROR)};
       const summary = createGrepScanSummary();
-      const window = input.contextLines === undefined ? undefined : new GrepContext(input.contextLines, input.maxResultsPerFile !== undefined);
+      const directional = input.contextBefore !== undefined || input.contextAfter !== undefined;
+      const window = directional
+        ? new GrepContext(input.contextBefore ?? 0, input.maxResultsPerFile !== undefined, input.contextAfter ?? 0)
+        : input.contextLines === undefined ? undefined : new GrepContext(input.contextLines, input.maxResultsPerFile !== undefined);
       const filterNote = (input.fileContains === undefined ? "" : " (fileContains filter)") +
         (input.excludeGlobs === undefined ? "" : " (excludeGlobs filter)");
       const detailed = input.includeSummary || window !== undefined || input.maxResultsPerFile !== undefined ||

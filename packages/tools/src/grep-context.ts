@@ -27,7 +27,8 @@ export class GrepContext {
   private remainingBytes = CONTEXT_BYTES;
   private exhausted = false;
 
-  constructor(private readonly radius: number, private readonly sampleAcrossFiles = false) {}
+  constructor(private readonly beforeRadius: number, private readonly sampleAcrossFiles = false,
+    private readonly afterRadius = beforeRadius) {}
 
   get lines(): GrepContextLine[] {
     // Ranking only decides what survives overflow, never the presentation order.
@@ -75,9 +76,13 @@ export class GrepContext {
   private *neighbors(size: number, matches: readonly { line: number }[]): Generator<number> {
     const seen = new Set(matches.map(match => match.line));
     if (this.sampleAcrossFiles) {
-      for (let distance = 1; distance <= this.radius; distance++) {
+      for (let distance = 1; distance <= Math.max(this.beforeRadius, this.afterRadius); distance++) {
         for (const { line } of matches) {
-          for (const neighbor of [line - distance, line + distance]) {
+          const neighbors = [
+            ...(distance <= this.beforeRadius ? [line - distance] : []),
+            ...(distance <= this.afterRadius ? [line + distance] : []),
+          ];
+          for (const neighbor of neighbors) {
             if (neighbor < 1 || neighbor > size || seen.has(neighbor)) continue;
             seen.add(neighbor);
             yield neighbor;
@@ -88,8 +93,8 @@ export class GrepContext {
     }
     let visitedThrough = 0;
     for (const { line } of matches) {
-      const start = Math.max(1, line - this.radius, visitedThrough + 1);
-      const end = Math.min(size, line + this.radius);
+      const start = Math.max(1, line - this.beforeRadius, visitedThrough + 1);
+      const end = Math.min(size, line + this.afterRadius);
       for (let neighbor = start; neighbor <= end; neighbor++) {
         if (!seen.has(neighbor)) yield neighbor;
       }
