@@ -304,8 +304,13 @@ function chunkOutputViolation(value: unknown, priorCalls: ReadonlyMap<number, { 
   if (value.choices === undefined || value.choices === null) return undefined;
   if (!Array.isArray(value.choices)) return "choices must be an array";
   if (!value.choices.length) return undefined;
+  // This request produces one completion (the default n=1). Never combine
+  // partial output or tool argument slots from separate choice identities.
+  // Compatible gateways may omit the index on a singleton choice.
+  if (value.choices.length !== 1) return "choices must contain at most one completion";
   const choice: unknown = value.choices[0];
   if (!object(choice)) return "choices[0] must be an object";
+  if (choice.index !== undefined && choice.index !== 0) return "choice index must be zero for a single completion";
   if (!stringOrAbsent(choice.finish_reason)) return "choices[0].finish_reason must be a string or null";
   if (choice.delta === undefined || choice.delta === null) return undefined;
   if (!object(choice.delta)) return "choices[0].delta must be an object or null";
