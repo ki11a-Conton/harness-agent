@@ -305,22 +305,54 @@ describe("managed commands through real permission/sandbox/executor", () => {
         .status,
     ).toBe("success");
   });
-  it("retains owner cancellation after start returned and prevents late writes", async () => {
-    const f = await fixture();
-    await f.start(
-      "const fs=require('node:fs');fs.writeFileSync('started','1');setTimeout(()=>fs.writeFileSync('late','bad'),700)",
-    );
-    await expect.poll(
-      () => readFile(join(f.cwd, "started"), "utf8").catch(() => null),
-      { timeout: 1500, interval: 25 },
-    ).toBe("1");
-    f.controller.abort();
-    await f.managed.close();
-    await delay(800);
-    expect(await readFile(join(f.cwd, "late"), "utf8").catch(() => null)).toBe(
-      null,
-    );
-  });
+  it.each([true, false])("retains owner cancellation after start returned and prevents late writes (cancel=%s)", async cancel => {
+    // The host's owner lifetime is distinct from the individual exec_start
+    // call. Its listener must survive the returned admission receipt.
+    const owner = new AbortController();
+    const deadlineAt = Date.now() + 15_000;
+    const f = await fixture({
+      resolveAuthority: async () => ({ signal: owner.signal, deadlineAt }),
+      maxJobMs: 12_000,
+    });
+    f.context.sandboxPolicy = {
+      ...f.context.sandboxPolicy,
+      process: { ...f.context.sandboxPolicy.process, timeoutMs: 12_000 },
+    };
+    const result = await f.start([
+      "const fs=require('node:fs');",
+      "fs.writeFileSync('started.tmp','1');fs.renameSync('started.tmp','started');",
+      "const timer=setInterval(()=>{if(!fs.existsSync('release'))return;",
+      "clearInterval(timer);fs.writeFileSync('late','1')},10)",
+    ].join(""));
+    expect(result.status).toBe("success");
+    expect(result.output.state).toBe("running");
+    const id = result.output.jobId;
+    const readMarker = async (path: string) => {
+      try { return await readFile(join(f.cwd, path), "utf8"); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+    };
+    // Atomic readiness plus an explicit release: a slow CI observer cannot
+    // see a partly written marker or race a child's independent write timer.
+    await expect.poll(() => readMarker("started"), { timeout: 8_000, interval: 25 }).toBe("1");
+    expect(await readMarker("late")).toBeNull();
+    if (cancel) {
+      owner.abort();
+      // Do not call close()/exec_cancel() to prove owner cancellation; both
+      // would independently terminate an orphaned job and mask a regression.
+      expect((await f.pollDone(id)).output).toMatchObject({ state: "cancelled", commandStatus: "cancelled" });
+    }
+    await writeFile(join(f.cwd, "release"), "1");
+    if (cancel) {
+      await delay(800); // A surviving process would consume the release and write.
+      expect(await readMarker("late")).toBeNull();
+    } else {
+      expect((await f.pollDone(id)).output).toMatchObject({ state: "succeeded", exitCode: 0 });
+      expect(await readMarker("late")).toBe("1");
+    }
+  }, 20_000);
   it("cancel and close await cleanup including an admitted but suspended journal/spawn", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => {

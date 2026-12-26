@@ -61,6 +61,12 @@ pi 研究快照中 C2 曾仅记录为后续候选，本轮后续已纳入上述�
 
 f09531bf 的 Windows Web 安装验收另在 bootstrap 的工作区菜单点击前发生节点脱离，实际场景尚未开始。bootstrap 现在串行完成 New Session 的真实 admission 与 owner 挂载，再在该 owner 内操作工作区菜单，并独立确认其 adoption。计数只用于没有其它未结算 create 的单操作边界；请求失败或出现多份回执时明确失败，不猜测最新成功结果。同 ID 的空白会话 adoption 仍合法。此前真实控制已反证“旧 helper 一定漏等第二次 adoption”，20轮共享会话压力亦未复现历史 CI 脱离；本轮只补强可审计的归属前提，不把该失败认定为已复现的生产缺陷。
 
+CI run 51878676725 的 Ubuntu managed-command 取消验收报告启动标记为空串，而非预期的 `1`。未改生产代码的原测试本地正常通过；受控真实子进程在旧标记文件 open 与 write 之间暂停，可确定性复现同一断言错误；晚观察者也能在取消之前就错过原先独立的 700ms 写入窗口。这是验收时序反例，不是历史 CI 调度原因或生产取消失败的证明。新夹具原子发布完整 readiness，以显式 release 控制迟写，独立 owner 信号中止后先验证实际终态 `cancelled`，再释放；不再用全局 `close()` 掩盖 owner 取消通路。未取消的对照必须真实写入并报告 `succeeded`，取消分支必须无迟写。生产工作区权限、超时和清理策略不变。
+
+时序复现使用同一 managed-command 测试的实际 `fixture().start`，无需修改执行器：`const fs=require('node:fs');const fd=fs.openSync('started','w');setTimeout(()=>{fs.writeSync(fd,'1');fs.closeSync(fd);},2000)` 配合旧 `expect.poll(readMarker, { timeout: 1500, interval: 25 }).toBe('1')`，得到空串失败；旧 `writeFileSync('started','1');setTimeout(()=>fs.writeFileSync('late','bad'),700)` 脚本则在观察到 `late` 已写入后才 abort，原无迟写断言得到 `bad`。后者明确是取消发生前的故意延迟控制，不能归因于取消后仍有后代运行。
+
+同一 CI 的 Windows `required-verification-exit` 报告最后 capped chat 目标收到零个模型请求。历史提交 2398e34 的测试不处理首次固定租约冲突；当前 main 已对未使用的首个 journal 的精确 `HARNESS_DATA_DIR_IN_USE` 拒绝执行有界新目录重试。本地用真实 `acquireDataDirLease(dataDir)` 持有临时夹具首个固定租约，旧无重试路径由实际 CLI 返回该错误和零请求；保留当前 main 重试逻辑则完整通过（两个模型请求、一次真实检查、末轮未验证且非零退出）。历史注解没有 stderr，不能确定当时是否发生租约冲突；保留当前 CLI 测试及生产租约代码不变。
+
 ## 配置长任务预算
 
 构建后，CLI/Web 可显式设置一次 turn 的有限采样轮数：
