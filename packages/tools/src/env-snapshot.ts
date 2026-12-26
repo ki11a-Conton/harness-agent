@@ -49,6 +49,8 @@ export interface EnvironmentSnapshot {
   workspaceRoot?: string;
   harnessProfile?: string;
   runtimes: RuntimeVersion[];
+  /** Present only for an explicit allowlist selection; omissions are unmeasured. */
+  runtimeSelection?: { requested: RuntimeProbeName[]; omitted: RuntimeProbeName[] };
   packageManager: PackageManagerInfo;
   git: GitState;
   /** Supplied by caller — never probed via the network. */
@@ -61,7 +63,9 @@ export interface EnvironmentSnapshot {
   };
 }
 
-const RUNTIME_PROBES: ReadonlyArray<{ name: string; args: string[] }> = [
+export const RUNTIME_PROBE_NAMES = ["node", "npm", "yarn", "pnpm", "bun", "python3", "go", "cargo", "rustc", "git", "docker", "make"] as const;
+export type RuntimeProbeName = typeof RUNTIME_PROBE_NAMES[number];
+const RUNTIME_PROBES: ReadonlyArray<{ name: RuntimeProbeName; args: string[] }> = [
   { name: "node", args: ["--version"] },
   { name: "npm", args: ["--version"] },
   { name: "yarn", args: ["--version"] },
@@ -92,6 +96,15 @@ export interface EnvSnapshotOptions {
   harnessProfile?: string;
   /** Restrict runtime probes (useful in tests / minimal environments). */
   probeLimit?: number;
+  /** Restrict to an explicit subset of the existing fixed runtime probes. */
+  runtimeNames?: RuntimeProbeName[];
+}
+
+export function validRuntimeSelection(input: {probeLimit?: number; runtimeNames?: unknown}): boolean {
+  const names = input.runtimeNames;
+  return names === undefined || (input.probeLimit === undefined && Array.isArray(names) &&
+    names.length > 0 && names.length <= RUNTIME_PROBE_NAMES.length &&
+    new Set(names).size === names.length && names.every(name => RUNTIME_PROBE_NAMES.includes(name)));
 }
 
 /** Sequential, asynchronous probes reuse the existing argv/cancellation
@@ -178,9 +191,16 @@ async function detectPackageManager(cwd: string, runtimes: RuntimeVersion[], sig
 export async function snapshotEnvironment(opts: EnvSnapshotOptions): Promise<EnvironmentSnapshot> {
   opts.signal?.throwIfAborted();
   const cwd = resolve(opts.cwd);
+  if (!validRuntimeSelection(opts)) throw new Error("Invalid runtimeNames selection");
   const probeLimit = opts.probeLimit ?? RUNTIME_PROBES.length;
+  const selected = opts.runtimeNames === undefined ? RUNTIME_PROBES.slice(0, probeLimit) :
+    RUNTIME_PROBES.filter(probe => opts.runtimeNames!.includes(probe.name));
+  const runtimeSelection = opts.runtimeNames === undefined ? undefined : {
+    requested: selected.map(probe => probe.name),
+    omitted: RUNTIME_PROBES.filter(probe => !opts.runtimeNames!.includes(probe.name)).map(probe => probe.name),
+  };
   const runtimes: RuntimeVersion[] = [];
-  for (const probe of RUNTIME_PROBES.slice(0, probeLimit)) {
+  for (const probe of selected) {
     const version = await probeVersion(probe.name, probe.args, cwd, opts.signal);
     runtimes.push({ name: probe.name, found: version !== null, version });
   }
@@ -210,6 +230,7 @@ export async function snapshotEnvironment(opts: EnvSnapshotOptions): Promise<Env
     ...(opts.workspaceRoot !== undefined ? { workspaceRoot: resolve(opts.workspaceRoot) } : {}),
     ...(opts.harnessProfile !== undefined ? { harnessProfile: opts.harnessProfile } : {}),
     runtimes,
+    ...(runtimeSelection !== undefined ? { runtimeSelection } : {}),
     packageManager,
     git,
     network: { mode: opts.networkMode ?? "deny" },
