@@ -16,7 +16,8 @@ const cap = (content?: string) => chunk(content === undefined ? {} : { content }
 async function fixture(responses: string[], test: (run: (args: string[], stdin?: string, managed?: boolean) =>
   Promise<{ code: number | null; stdout: string; stderr: string }>, cwd: string, requests: string[]) => Promise<void>) {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "cli-required-check-")));
-  const dataDir = await realpath(await mkdtemp(join(tmpdir(), "cli-required-check-journal-")));
+  const newJournal = async () => realpath(await mkdtemp(join(tmpdir(), "cli-required-check-journal-")));
+  let dataDir = await newJournal();
   const requests: string[] = [];
   const server = createServer((req, res) => {
     let body = "";
@@ -29,7 +30,7 @@ async function fixture(responses: string[], test: (run: (args: string[], stdin?:
       res.end(reply + "data: [DONE]\n\n");
     });
   });
-  const run = (args: string[], stdin = "", managed = false) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+  const launch = (args: string[], stdin = "", managed = false) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^OPENAI_|^HARNESS_/u.test(k)));
     const child = spawn(process.execPath, [cli, ...args, "--data-dir", dataDir], {
       cwd, env: { ...env, OPENAI_API_KEY: "local-fixture", OPENAI_BASE_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
@@ -44,6 +45,21 @@ async function fixture(responses: string[], test: (run: (args: string[], stdin?:
     child.once("close", code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     child.stdin.end(stdin);
   });
+  // A fresh directory can hash to an occupied lease port. Only replace a
+  // never-used fixture after an explicit pre-admission refusal from the CLI.
+  let firstLaunch = true;
+  const run = async (...args: Parameters<typeof launch>) => {
+    const fresh = firstLaunch;
+    firstLaunch = false;
+    for (let attempt = 1; ; attempt++) {
+      const result = await launch(...args);
+      if (!fresh || requests.length || result.stdout || result.code !== 1 ||
+          !result.stderr.startsWith(`HARNESS_DATA_DIR_IN_USE: ${JSON.stringify(dataDir)}:`)) return result;
+      if (attempt >= 16) throw new Error(result.stderr);
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 8 });
+      dataDir = await newJournal();
+    }
+  };
   try {
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
     await test(run, cwd, requests);
@@ -95,7 +111,7 @@ it("the last capped chat turn cannot inherit the previous passing check", async 
   await fixture([answer("first"), cap("second")], async (run, cwd, requests) => {
     await prepare(cwd);
     const result = await run(["chat", cwd, "--verify", "node check.cjs 0"], "first task\nallow\nnext task\n/quit\n");
-    expect(requests).toHaveLength(2);
+    expect(requests, result.stderr).toHaveLength(2);
     expect(await checks(cwd)).toEqual(["ran"]);
     expect(result.stdout.match(/^verification: .*$/gmu)).toEqual(["verification: passed", "verification: not run"]);
     expect.soft(result.code).toBe(1);

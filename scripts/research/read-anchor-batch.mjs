@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { join, resolve } from "node:path";
 const roots = process.argv.slice(2);
 assert.equal(roots.length, 2);
@@ -15,7 +15,7 @@ const original = anchors.join("\n" + "// unrelated rate policy\n".repeat(2400)) 
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(path|systemroot|windir|comspec|pathext|temp|tmp|tmpdir)$/i.test(key)));
 async function replay(root, arm, mode) {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "anchor-pair-")));
+  const cwd = await realpath(await createAuditWorkspace({ prefix: "anchor-pair-" }));
   const selected = mode === "single" ? anchors.slice(0, 1) : anchors;
   const updated = selected.reduce((s, a) => s.replace(a, a.replace(/\d+/, n => Number(n) - 500)), original);
   const check = "const r=require('./rates.cjs');if(r.local()!==0 || r.express()!=="

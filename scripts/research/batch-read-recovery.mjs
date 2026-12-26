@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { join, resolve } from "node:path";
 
 const cli = resolve("apps/cli/dist/main.js");
@@ -16,7 +16,7 @@ const updated = original.replace("1", "12");
 const marker = "Partial read batch:";
 
 async function replay(mode, policy, entry) {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "batch-read-")));
+  const cwd = await realpath(await createAuditWorkspace({ prefix: "batch-read-" }));
   const target = mode === "complete" ? "invoice.cjs" : "src/invoice.cjs";
   const check = `require('node:assert/strict').equal(require('./${target}').total(3),36);\n`;
   const requests = [], hints = [], receipts = new Map(), readPaths = [];

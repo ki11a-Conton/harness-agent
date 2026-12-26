@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { basename, join, resolve } from "node:path";
 
 const candidateCli = resolve("apps/cli/dist/main.js");
@@ -34,7 +34,7 @@ function locationHint(text) {
 }
 
 async function replay(mode, entry, arm) {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "tap-failure-cli-")));
+  const cwd = await realpath(await createAuditWorkspace({ prefix: "tap-failure-cli-" }));
   const n = mode === "small" ? 1 : 300;
   const a = alpha(n), z = omega(n);
   const requests = [], selectedReads = [], toolsSeen = [];

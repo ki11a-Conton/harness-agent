@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createAuditWorkspace } from '../source-audit-20261007/process-owner.mjs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,7 +21,12 @@ assert.equal(source.status, 0);
 const sourceSha = source.stdout.trim();
 const root = await mkdtemp(join(tmpdir(), 'harness-gen1-interaction-'));
 const project = join(root, 'coding project Unicode-中文');
-const dataDir = join(root, 'chat data');
+// Probe the same fixed lease as the real host before exposing a fresh
+// fixture. Resume and restart must always reuse their original data directory.
+async function freshDataDir(label) {
+  const workspace = await createAuditWorkspace({ makeRoot: () => mkdtemp(join(root, `${label} data-`)) });
+  return join(workspace, 'data');
+}
 await mkdir(project, { recursive: true });
 const original = 'module.exports.add = (a, b) => a - b;\n';
 await writeFile(join(project, 'math.cjs'), original);
@@ -116,8 +122,8 @@ async function waitFor(predicate, label, timeout = 15_000) {
 }
 let webChild; let webExit; let webLogs = '';
 const webStreams = {}; const webHistory = {}; const webTurns = {}; const subscriptions = new Set();
-async function startWeb() {
-  webChild = spawn(process.execPath, [web], { cwd: project, env: { ...env, HARNESS_DATA_DIR: join(root, 'web data'), HARNESS_WEB_PORT: '0' },
+async function startWeb(webDataDir) {
+  webChild = spawn(process.execPath, [web], { cwd: project, env: { ...env, HARNESS_DATA_DIR: webDataDir, HARNESS_WEB_PORT: '0' },
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(webChild);
   webExit = new Promise(resolve => webChild.once('close', (code, signal) => { children.delete(webChild); resolve({ code, signal }); }));
@@ -202,6 +208,7 @@ async function post(address, from, text) {
 let status = 'FAIL'; let failure;
 try {
   sourceHash = createHash('sha256').update(original).digest('hex');
+  const dataDir = await freshDataDir('chat');
   const coding = await command([cli, 'chat', project, '--verify', 'node verify.cjs', '--data-dir', dataDir], { keepInput: true, input: 'repair addition\n',
     approvals: 'allow', progress: scriptedProgress(['follow-up check', '/quit']) });
   await save('chat-coding.json', coding);
@@ -232,7 +239,7 @@ try {
   check('missing data-dir fails before provider while help works without constructing one', badData.code === 1 && /requires/.test(badData.stdout) && help.code === 0 && /chat/.test(help.stdout) && requests.length === beforeRefusal);
   for (const mode of ['deny', 'eof']) {
     scenario = mode; stage = 0;
-    const result = await command([cli, 'chat', project, '--data-dir', join(root, `${mode} data`)], mode === 'deny'
+    const result = await command([cli, 'chat', project, '--data-dir', await freshDataDir(mode)], mode === 'deny'
       ? { keepInput: true, input: 'attempt a write\n', approvals: 'deny', progress: scriptedProgress(['/quit']) }
       : { input: 'attempt a write\n' });
     await save(`chat-${mode}.json`, result);
@@ -241,7 +248,7 @@ try {
   }
   if (process.platform !== 'win32') {
     scenario = 'cancel'; stage = 0; let interrupted = false; let sentNext = false; let sentQuit = false; let poll;
-    const result = await command([cli, 'chat', project, '--data-dir', join(root, 'cancel data')], { keepInput: true,
+    const result = await command([cli, 'chat', project, '--data-dir', await freshDataDir('cancel')], { keepInput: true,
       input: 'start a long command\n', approvals: 'allow', progress({ child, stdout }) {
         if (poll === undefined) poll = setInterval(async () => {
           if (interrupted) return;
@@ -256,7 +263,8 @@ try {
     check('Ctrl-C cancels only the current turn and the same chat accepts another task', interrupted && result.code === 0 && result.stdout.includes('status: cancelled') && turnSessions.length === 2 && turnSessions[0] === turnSessions[1]);
   }
   scenario = 'web-first'; stage = 0;
-  let address = await startWeb(); const from = 'gen1-web-session';
+  const webDataDir = await freshDataDir('web');
+  let address = await startWeb(webDataDir); const from = 'gen1-web-session';
   const a = await subscribe(address, from, 'firstTab'); const b = await subscribe(address, from, 'secondTab');
   await post(address, from, 'web first task');
   const firstTurn = webTurns.first = await waitForWebTurn([a, b], 'Web first task completed.', 'both Web tabs receive the real reply and its terminal event');
@@ -266,7 +274,7 @@ try {
     && before.messages.some(message => message.role === 'user' && message.content === 'web first task')
     && before.messages.some(message => message.role === 'assistant' && message.content === 'Web first task completed.' && message.turnId === firstTurn.turnId));
   await a.close(); await b.close(); await stopWeb();
-  scenario = 'web-resume'; stage = 0; address = await startWeb(); const c = await subscribe(address, from, 'restarted');
+  scenario = 'web-resume'; stage = 0; address = await startWeb(webDataDir); const c = await subscribe(address, from, 'restarted');
   const sessions = webHistory.sessions = await (await fetch(`${address}/api/sessions`)).json();
   check('a new browser can discover persistent backend conversations after restart', sessions.sessions.some(session => session.from === from && session.sessionId === before.sessionId));
   await post(address, from, 'web second task');

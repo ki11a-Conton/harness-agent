@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { join, resolve } from "node:path";
 
 const cli = resolve("apps/cli/dist/main.js");
@@ -41,7 +41,7 @@ function decide(messages, n, mode) {
 }
 
 async function replay(mode, policy, entry) {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "receipt-review-")));
+  const cwd = await realpath(await createAuditWorkspace({ prefix: "receipt-review-" }));
   const requests = [], hints = [];
   const peer = createServer(async (req, res) => {
     try {
