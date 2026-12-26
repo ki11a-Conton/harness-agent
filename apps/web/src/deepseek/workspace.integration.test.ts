@@ -114,6 +114,73 @@ it("preview and references reject traversal, unknown Session, escaping symlinks 
   await expect(s.files.call("fileReferences/list", { agentId: s.session.id, query: "../" }, s.signal)).rejects.toMatchObject({ code: "workspace-file/outside-workspace" });
 });
 
+it("workspace previews cannot read a multiply-linked protected outside file through an innocuous alias", async () => {
+  const s = await setup();
+  const outside = join(s.root, "credentials.json"), alias = join(s.cwd, "notes.txt");
+  // Synthetic, deliberately ordinary-looking text: name/ownership guards
+  // must not rely on token-pattern matching for private configuration.
+  const privateBytes = JSON.stringify({ values: { fixture: "outside-only-metadata-value" } });
+  await writeFile(outside, privateBytes); await link(outside, alias);
+  await writeFile(join(s.cwd, "ordinary.txt"), "ordinary independent bytes");
+  const base = { workspaceFileScopeId: s.session.id };
+  await expect(s.files.call("workspaceFiles/read", { ...base, path: "../credentials.json", range: {} }, s.signal)).rejects.toMatchObject({ code: "gateway/forbidden" });
+  await expect.soft(s.files.call("workspaceFiles/read", { ...base, path: "notes.txt", range: {} }, s.signal)).rejects.toMatchObject({ code: "gateway/forbidden" });
+  await expect.soft(s.files.call("workspaceFiles/readBytes", { ...base, path: "notes.txt", options: { range: { offset: 0, length: 16 } } }, s.signal)).rejects.toMatchObject({ code: "gateway/forbidden" });
+  await expect(s.files.call("workspaceFiles/read", { ...base, path: "ordinary.txt", range: {} }, s.signal)).resolves.toMatchObject({ text: "ordinary independent bytes" });
+  const bytes = await s.files.call("workspaceFiles/readBytes", { ...base, path: "ordinary.txt", options: {} }, s.signal) as { data: Uint8Array };
+  expect(Buffer.from(bytes.data).toString()).toBe("ordinary independent bytes");
+  expect(await readFile(outside, "utf8")).toBe(privateBytes);
+  expect(await readFile(alias, "utf8")).toBe(privateBytes);
+  const events = await s.harness.events.list(s.session.id);
+  expect.soft(JSON.stringify(events)).not.toContain("outside-only-metadata-value");
+});
+
+it("turn change capture never republishes the contents of a hardlinked outside file", async () => {
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(done => { entered = done; }), held = new Promise<void>(done => { release = done; });
+  const provider = new ScriptedModelProvider([(async function* () {
+    entered(); await held; yield* ScriptedModelProvider.text("Actual turn settled");
+  })()]);
+  const s = await setup({ provider });
+  const outside = join(s.root, "credentials.json"), alias = join(s.cwd, "notes.txt"), ordinary = join(s.cwd, "ordinary.txt");
+  const before = "outside-private-before-fixture", after = "outside-private-after-fixture-added";
+  await writeFile(outside, before); await link(outside, alias); await writeFile(ordinary, "before\n");
+  const append = s.harness.events.appendNew.bind(s.harness.events);
+  let captured!: () => void; const captureReady = new Promise<void>(done => { captured = done; });
+  s.harness.events.appendNew = async event => {
+    const committed = await append(event); await s.deliverables.observe(committed);
+    if (committed.type === "turn.completed") captured();
+    return committed;
+  };
+  const actor = await s.harness.sessions.load(s.session.id);
+  await actor.enqueueFollowup({ sessionId: s.session.id, text: "Observe actual workspace comparison" });
+  try {
+    await started; // Real turn-start capture has finished before model generation.
+    await writeFile(outside, after); await writeFile(ordinary, "after\n");
+  } finally { release(); }
+  await captureReady;
+  const journal = await s.harness.events.list(s.session.id);
+  const announcement = journal.find(event => event.payload.tool === "web_workspace_changes")!;
+  expect(announcement).toBeDefined();
+  const request = `http://localhost/api/changes.`;
+  const summary = await s.deliverables.fetch(new Request(request + `summary?sessionId=${s.session.id}&seq=${announcement.sequence}`));
+  const report = await summary!.json() as { files: Array<{ path: string; oversized?: true; added: number; deleted: number }> };
+  const aliasIndex = report.files.findIndex(file => file.path === "notes.txt"), ordinaryIndex = report.files.findIndex(file => file.path === "ordinary.txt");
+  expect(aliasIndex).toBeGreaterThanOrEqual(0); expect(ordinaryIndex).toBeGreaterThanOrEqual(0);
+  expect.soft(report.files[aliasIndex]).toMatchObject({ oversized: true, added: 0, deleted: 0 });
+  const diff = async (index: number) => (await s.deliverables.fetch(new Request(request + `diff?sessionId=${s.session.id}&seq=${announcement.sequence}&index=${index}`)))!.json();
+  const aliasDiff = await diff(aliasIndex);
+  expect.soft(aliasDiff).toEqual({ kind: "oversized", path: "notes.txt", display: "notes.txt" });
+  expect.soft(JSON.stringify(aliasDiff)).not.toContain(before);
+  expect.soft(JSON.stringify(aliasDiff)).not.toContain(after);
+  expect(await diff(ordinaryIndex)).toMatchObject({ kind: "text", hunks: [{ lines: ["-before", "+after"] }] });
+  expect.soft(JSON.stringify(journal)).not.toContain(before);
+  expect.soft(JSON.stringify(journal)).not.toContain(after);
+  expect(await readFile(outside, "utf8")).toBe(after);
+  expect(await readFile(alias, "utf8")).toBe(after);
+  expect(provider.calls).toHaveLength(1);
+});
+
 it("permission denial and pre-aborted calls leave directory writes untouched", async () => {
   const s = await setup({ sandbox: { filesystem: { mode: "read-only" }, network: { mode: "deny" }, process: {} } });
   expect(await s.host.executeTool(s.session.id, workspaceMkdirTool.name, { path: s.cwd, name: "must-not-exist" }, s.signal)).toMatchObject({ status: "denied" });

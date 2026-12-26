@@ -80,6 +80,12 @@ const sensitiveName = /^(?:\.env(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)|credentia
 function rejectSensitive(path: string, bytes?: Uint8Array): void {
   if (sensitiveName.test(basename(path)) || /(?:^|[\\/])(?:\.aws|\.ssh|\.gnupg)(?:[\\/]|$)/.test(path) || (bytes && detectSecrets(Buffer.from(bytes).toString("utf8")).hasSecret)) throw new WorkspaceRemoteError("gateway/forbidden", "File contains protected credentials", { path });
 }
+function requireSingleLink(info: { nlink: number }, path: string): void {
+  // Canonical path containment identifies one directory entry, not every
+  // name for the inode. The Web preview cannot prove that a multiply-linked
+  // file has no protected or out-of-workspace alias.
+  if (info.nlink !== 1) throw new WorkspaceRemoteError("gateway/forbidden", "Hard-linked files cannot be previewed", { path });
+}
 function version(s: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }): string {
   return createHash("sha256").update(`${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`).digest("hex");
 }
@@ -160,6 +166,7 @@ export const workspaceReadTool: ToolDefinition<z.infer<typeof readSchema>, unkno
       try {
         const info = await handle.stat(); context.signal.throwIfAborted();
         if (!info.isFile()) throw new WorkspaceRemoteError("workspace-file/not-regular-file", "Path is not a regular file", { path: input.path, kind: info.isDirectory() ? "directory" : "other" });
+        requireSingleLink(info, input.path);
         if (await realpath(absolute) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "File changed during resolution");
         if (original.dev !== info.dev || original.ino !== info.ino) throw new WorkspaceRemoteError("workspace-file/changed", "File changed during resolution");
         const base = { absolutePath: absolute, version: version(info), bytes: info.size };
@@ -167,6 +174,7 @@ export const workspaceReadTool: ToolDefinition<z.infer<typeof readSchema>, unkno
         const checkPath = async () => {
           if (await realpath(requested) !== absolute) throw new WorkspaceRemoteError("workspace-file/outside-workspace", "File changed during resolution");
           const linked = await lstat(requested);
+          requireSingleLink(linked, input.path);
           if (!linked.isFile() || version(linked) !== base.version) throw new WorkspaceRemoteError("workspace-file/changed", "File changed during its preview scan");
           context.signal.throwIfAborted();
         };
@@ -196,6 +204,7 @@ export const workspaceReadTool: ToolDefinition<z.infer<typeof readSchema>, unkno
         }
         if (received > MAX_FILE_BYTES) throw new WorkspaceRemoteError("workspace-file/too-large", "File exceeds the bounded preview scan", { path: input.path, limit: MAX_FILE_BYTES });
         const snapshot = Buffer.concat(chunks, received), observed = await handle.stat();
+        requireSingleLink(observed, input.path);
         if (base.version !== version(observed) || snapshot.length !== info.size) throw new WorkspaceRemoteError("workspace-file/changed", "File changed during its preview scan");
         await checkPath();
         rejectSensitive(absolute, snapshot); context.signal.throwIfAborted();

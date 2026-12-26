@@ -32,8 +32,8 @@ function errorResult(error: unknown, signal: AbortSignal): ToolResult {
   return { status: signal.aborted ? "cancelled" : "failed", error: { code: "PROCESS_ERROR", message: error instanceof Error ? error.message : String(error), retryable: false, safeToRetry: false },
     metadata: { remoteCode: error instanceof WorkspaceRemoteError ? error.code : "gateway/internal" } };
 }
-function statHash(info: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }): string {
-  return createHash("sha256").update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`).digest("hex");
+function statHash(info: { dev: number; ino: number; nlink: number; size: number; mtimeMs: number; ctimeMs: number }): string {
+  return createHash("sha256").update(`${info.dev}:${info.ino}:${info.nlink}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`).digest("hex");
 }
 async function boundedRead(file: FileHandle, cap: number, signal: AbortSignal): Promise<Buffer> {
   const chunks: Buffer[] = []; let bytes = 0;
@@ -92,7 +92,10 @@ export function createDeliverablesService(host: DeliverablesHost) {
             if (!info.isFile()) continue;
             if (++fileCount > MAX_CAPTURE_FILES) throw new WorkspaceRemoteError("workspace-file/too-large", "Workspace comparison exceeds its file-count cap");
             const key = relative(root, path).split(sep).join("/");
-            if (forbiddenName.test(name) || info.size > MAX_FILE_BYTES) { files[key] = { hash: statHash(info), oversized: true }; continue; }
+            // Like a protected name, an ambiguous hard-linked inode has no
+            // safe text snapshot. Retain only the existing opaque change
+            // marker and metadata fingerprint, never read its contents.
+            if (forbiddenName.test(name) || info.nlink !== 1 || info.size > MAX_FILE_BYTES) { files[key] = { hash: statHash(info), oversized: true }; continue; }
             totalBytes += info.size;
             if (totalBytes > MAX_CAPTURE_BYTES) throw new WorkspaceRemoteError("workspace-file/too-large", "Workspace comparison exceeds its total byte cap");
             const handle = await open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
@@ -100,9 +103,16 @@ export function createDeliverablesService(host: DeliverablesHost) {
               const opened = await handle.stat();
               if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size > MAX_FILE_BYTES || await realpath(path) !== path)
                 throw new WorkspaceRemoteError("workspace-file/outside-workspace", "Capture file changed during resolution");
+              // A second name can appear after the path's lstat. Inspect
+              // the opened descriptor before reading a single byte.
+              if (opened.nlink !== 1) { files[key] = { hash: statHash(opened), oversized: true }; continue; }
               const bytes = await boundedRead(handle, MAX_FILE_BYTES, context.signal);
-              if (bytes.length > MAX_FILE_BYTES || bytes.length !== opened.size || statHash(opened) !== statHash(await handle.stat()))
-                throw new WorkspaceRemoteError("workspace-file/too-large", "Capture file changed while being read");
+              const observed = await handle.stat(), linked = await lstat(path);
+              // A link or replacement during reading invalidates the entire
+              // snapshot; never publish content read across that boundary.
+              if (observed.nlink !== 1 || linked.nlink !== 1 || !linked.isFile() || await realpath(path) !== path
+                || statHash(opened) !== statHash(linked) || bytes.length > MAX_FILE_BYTES || bytes.length !== opened.size || statHash(opened) !== statHash(observed))
+                throw new WorkspaceRemoteError("workspace-file/changed", "Capture file changed while being read");
               const hash = createHash("sha256").update(bytes).digest("hex");
               let decoded: string;
               try { decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }

@@ -33,7 +33,7 @@
 | session 未加载 actor 被误当 agent 不可用、历史私有失败 draft 泄露进列表 | 使用实际 session agent owner，过滤初始化私有失败；恢复与 generation 回归 |
 | ask 只有 waiting，没有正式 tool advertisement；回答可能另开 turn | reserved formal ask phase，不伪装普通 executable tool；方法内核验真实 ask/session/turn/history，幂等 crash 恢复；实际 HTTP + 三视口刷新后继续原 turn |
 | 取消/超时审批只结算内存 waiter，durable pending 未清理 | outcome 写回同一审批 store；取消/超时/reopen/已有决定只写一次。历史 RED 保留 |
-| byte range 可切碎读取 secret，绕过全文件秘密检查 | 限额 FD snapshot 先整体 scan 后切 range，并核验版本；拒绝软链/hardlink/替换/文件增长竞态 |
+| byte range 可切碎读取 secret，绕过全文件秘密检查 | 限额 FD snapshot 先整体 scan 后切 range，并核验版本；拒绝软链/hardlink/替换/文件增长竞态。预览检查打开后的 inode link count 及读取后的路径，无法证明所有别名均在工作区的多链接文件不返回内容；回合 diff 只保留既有不透明变更标记（不读取文本）。普通独立文件及模型文件工具的授权语义不变。 |
 | private catalog/owner index/metadata receipt/activity store 存在 lstat/read 的 TOCTOU | nofollow descriptor、有界读取、inode/nlink/parent/大小检查，private 文件权限；实际 RED/GREEN |
 | timer due/update、workspace stop/archive、alias 变化竞争可假提交或覆盖活动状态 | due CAS、admission fence、stable inbox receipt；父子/PTY/任务/未消费 inbox 都计活动，无法原子取消的队列继续阻挡归档 |
 | UI upload/terminal/metadata 用错 physical owner，或可绕实际 frozen policy | 私有宿主工具按实际 owner 注册，通过 ToolOrchestrator/PermissionEngine/SandboxManager；副作用与 alias 共用锁，失败不造成功 |
