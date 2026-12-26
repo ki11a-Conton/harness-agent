@@ -7,9 +7,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { acquireDataDirLease } from "@ar/cli";
+import { allocateAvailableLeaseFixture } from "./deepseek/test-support/lease-fixture.js";
 
 it("checks a lost legacy response after restarting the shipped Web entry, without a second turn", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "legacy-send-entry-"));
+  // Only the fresh fixture can be replaced. Both Web starts must use the
+  // very same journal, including all receipts from the first process.
+  const cleanup: Array<() => Promise<void>> = [];
+  const cwd = await allocateAvailableLeaseFixture(async () => {
+    const root = await mkdtemp(join(tmpdir(), "legacy-send-entry-"));
+    cleanup.push(() => rm(root, { recursive: true, force: true, maxRetries: 8 }));
+    const lease = await acquireDataDirLease(join(root, "data"));
+    await lease!.release();
+    return root;
+  }, cleanup);
   let requests = 0;
   const provider = createServer(async (req, res) => {
     for await (const _chunk of req) { /* consume request */ }
@@ -67,6 +78,6 @@ it("checks a lost legacy response after restarting the shipped Web entry, withou
   } finally {
     await stop?.();
     await new Promise<void>(resolve => provider.close(() => resolve()));
-    await rm(cwd, { recursive: true, force: true });
+    for (const close of cleanup.reverse()) await close();
   }
 }, 35000);

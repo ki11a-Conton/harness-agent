@@ -52,9 +52,12 @@ it("selects the closest observed manifest and preserves the original package-man
 });
 it("applies the kind filter inside the observed package before the output cap", async () => {
   await fixture();
-  const scripts = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`build:${i}`, "node build.cjs"]));
-  await write(nearest, JSON.stringify({ name: "web", scripts: { ...scripts, test: "node verify.cjs" } }));
+  const scripts = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`lint:${i}`, "node lint.cjs"]));
+  await write(nearest, JSON.stringify({ name: "web", scripts: { ...scripts, "test:focus": "node verify.cjs" } }));
   const { run } = setup();
+  const broad = await run({ forSourceFile: sourceFile });
+  expect(broad.output).toMatchObject({ packageSelection: { omittedCommands: 6 } });
+  expect(JSON.stringify(broad.output)).not.toContain("node verify.cjs");
   const result = await run({ forSourceFile: sourceFile, kind: "test", includeInvocations: true });
   expect(result.output).toMatchObject({
     sourceSelection: { file: sourceFile, packageFile: nearest, resolved: true },

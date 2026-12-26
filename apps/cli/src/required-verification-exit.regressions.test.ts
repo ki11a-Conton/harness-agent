@@ -53,8 +53,10 @@ async function fixture(responses: string[], test: (run: (args: string[], stdin?:
     firstLaunch = false;
     for (let attempt = 1; ; attempt++) {
       const result = await launch(...args);
+      // Node 22 may print its SQLite warning before main reports a refused lease.
+      const lastLine = result.stderr.trimEnd().split("\n").at(-1);
       if (!fresh || requests.length || result.stdout || result.code !== 1 ||
-          !result.stderr.startsWith(`HARNESS_DATA_DIR_IN_USE: ${JSON.stringify(dataDir)}:`)) return result;
+          !lastLine?.startsWith(`HARNESS_DATA_DIR_IN_USE: ${JSON.stringify(dataDir)}:`)) return result;
       if (attempt >= 16) throw new Error(result.stderr);
       await rm(dataDir, { recursive: true, force: true, maxRetries: 8 });
       dataDir = await newJournal();
@@ -96,7 +98,7 @@ it("a textless cap after a failed real check still exits nonzero", async () => {
   await fixture([answer("first"), cap()], async (run, cwd, requests) => {
     await prepare(cwd);
     const result = await run(["run", cwd, "task", "--verify", "node check.cjs 1"], "allow\n");
-    expect(requests).toHaveLength(2);
+    expect(requests, result.stderr).toHaveLength(2);
     expect(await checks(cwd)).toEqual(["ran"]);
     expect(result.stdout).toContain("status: completed");
     expect(result.stdout).toContain("termination: context_limit");

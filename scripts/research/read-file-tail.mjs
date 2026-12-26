@@ -138,6 +138,15 @@ for (const [dense, deny] of [[true,false],[false,false],[true,true]]) {
   assert.equal(candidate.providerSchema.properties.tailLines.exclusiveMinimum, 0);
   assert.equal(candidate.providerSchema.properties.tailLines.maximum, 2000);
   delete candidate.providerSchema.properties.tailLines;
+  // The shared pre-merge baseline predates the optional full-read digest.
+  // Account for only that known addition, and compare it unchanged when present.
+  if (!Object.hasOwn(baseline.providerSchema.properties, "compareSha256")) {
+    const { compareSha256 } = candidate.providerSchema.properties;
+    assert.equal(compareSha256.type, "string");
+    assert.equal(compareSha256.pattern, "^[a-fA-F0-9]{64}$");
+    assert.match(compareSha256.description, /full versioned=true reads/);
+    delete candidate.providerSchema.properties.compareSha256;
+  }
   // Actual provider-visible JSON schema must retain every legacy property.
   assert.deepEqual(candidate.providerSchema, baseline.providerSchema);
   delete baseline.providerSchema; delete candidate.providerSchema;
