@@ -3,12 +3,14 @@ import { ContextPipeline } from "@ar/context";
 import { codingEvidence } from "./coding-evidence.js";
 import { diagnosticRangeBlock, RANGES_POLICY } from "./diagnostic-ranges.js";
 import type { ContextPipelineBuildOptions, ContextPipelineDeps, ContextPipelineResult } from "@ar/context";
+import { BATCH_READ_RECOVERY_ADVICE, BATCH_READ_RECOVERY_POLICY, BATCH_READ_RECOVERY_PREFIX, hasPartialReadBatch } from "./batch-read-recovery.js";
 import { PROGRESS_PREFIX, READ_CYCLE_FEEDBACK, startsReadCycle } from "./read-cycle-feedback.js";
 
 export interface WorkspaceContextDeps extends ContextPipelineDeps {
   receiptReviewAdvice?: typeof RECEIPT_REVIEW_ADVICE;
   readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
   codingPromptVersion?: string;
+  batchReadRecoveryAdvice?: typeof BATCH_READ_RECOVERY_ADVICE;
   /** Older direct pipeline callers used true to select coding-v2-ranges. */
   diagnosticRanges?: boolean;
 }
@@ -32,6 +34,7 @@ export class WorkspaceContextPipeline extends ContextPipeline {
   private readonly progressEnabled: boolean;
   private readonly receiptReviewEnabled: boolean;
   private readonly rangeGuidance: string | undefined;
+  private readonly batchReadRecoveryEnabled: boolean;
 
   constructor(deps: WorkspaceContextDeps = {}) {
     super(deps);
@@ -39,6 +42,7 @@ export class WorkspaceContextPipeline extends ContextPipeline {
     this.rangeGuidance = evidence?.ranges ? evidence.guidance : undefined;
     this.receiptReviewEnabled = deps.codingPromptVersion === RECEIPT_REVIEW_POLICY && deps.receiptReviewAdvice === RECEIPT_REVIEW_ADVICE;
     this.progressEnabled = deps.readCycleFeedback === READ_CYCLE_FEEDBACK;
+    this.batchReadRecoveryEnabled = deps.codingPromptVersion === BATCH_READ_RECOVERY_POLICY && deps.batchReadRecoveryAdvice === BATCH_READ_RECOVERY_ADVICE;
   }
 
   override async build(opts: ContextPipelineBuildOptions): Promise<ContextPipelineResult> {
@@ -66,6 +70,11 @@ export class WorkspaceContextPipeline extends ContextPipeline {
       if (hint && fits(systemPrompt, hint.tokens)) {
         return super.build({ ...opts, systemPrompt, priorBlocks: [...opts.priorBlocks, hint] });
       }
+    }
+    if (this.batchReadRecoveryEnabled && opts.systemPrompt.startsWith(BATCH_READ_RECOVERY_PREFIX)
+        && hasPartialReadBatch(opts.cwd, opts.messages)) {
+      const candidate = systemPrompt + "\n\n" + BATCH_READ_RECOVERY_ADVICE;
+      if (fits(candidate)) systemPrompt = candidate;
     }
     return super.build({ ...opts, systemPrompt });
   }

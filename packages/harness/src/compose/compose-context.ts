@@ -53,6 +53,7 @@ export async function composeContext(
     readCycleFeedback: config.agentPromptPolicy?.readCycleFeedback,
     codingPromptVersion: config.agentPromptPolicy?.version,
     historyCompaction: true,
+    batchReadRecoveryAdvice: config.agentPromptPolicy?.batchReadRecoveryAdvice,
     ...(config.contextSummary !== undefined ? { summarize: createCodingSummaryAdapter(config.contextSummary) } : {}),
     onTelemetry: (event) => {
       // candidate facts without a quarantine reason are noise — skip.

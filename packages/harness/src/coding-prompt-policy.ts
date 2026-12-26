@@ -5,6 +5,7 @@ import { FOCUS_GUIDANCE, FOCUS_POLICY } from "./verification-focus.js";
 import { buildCodingSystemPrompt, buildCodingV2SystemPrompt, CODING_PROMPT_VERSION, CODING_PROMPT_V2 } from "@ar/agents";
 import { createProductionTools } from "@ar/tools";
 import { PROGRESS_POLICY, PROGRESS_PREFIX, READ_CYCLE_FEEDBACK } from "./read-cycle-feedback.js";
+import { BATCH_READ_RECOVERY_ADVICE, BATCH_READ_RECOVERY_POLICY, BATCH_READ_RECOVERY_PREFIX } from "./batch-read-recovery.js";
 import { PRODUCTION_TOOL_NAMES, READONLY_TOOL_NAMES } from "./tool-names.js";
 import { COVERAGE_GUIDANCE, COVERAGE_POLICY } from "./empty-suite.js";
 import { HANDOFF_ADVICE, HANDOFF_POLICY, HANDOFF_PREFIX, HANDOFF_CHAIN_POLICY, HANDOFF_CHAIN_PREFIX } from "./final-check-followthrough.js";
@@ -19,9 +20,14 @@ export interface AgentPromptPolicy {
   readonly readonlyWorker: string;
   readonly writeWorker: string;
   readonly readCycleFeedback?: typeof READ_CYCLE_FEEDBACK;
+  readonly batchReadRecoveryAdvice?: typeof BATCH_READ_RECOVERY_ADVICE;
 }
 
-const versions = [CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY, HANDOFF_CHAIN_POLICY, RANGES_POLICY, COVERAGE_POLICY, EVIDENCE_POLICY, RECEIPT_REVIEW_POLICY] as const;
+const versions = [
+  CODING_PROMPT_VERSION, CODING_PROMPT_V2, PROGRESS_POLICY, FOCUS_POLICY, HANDOFF_POLICY,
+  HANDOFF_CHAIN_POLICY, RANGES_POLICY, COVERAGE_POLICY, EVIDENCE_POLICY, RECEIPT_REVIEW_POLICY,
+  BATCH_READ_RECOVERY_POLICY,
+] as const;
 export type CodingPromptVersion = typeof versions[number];
 
 export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-v1"): AgentPromptPolicy {
@@ -46,6 +52,10 @@ export function createCodingPromptPolicy(version: CodingPromptVersion = "coding-
       readonlyWorker: buildCodingV2SystemPrompt({ role: "readonly-worker", tools: tools.filter(t => (READONLY_TOOL_NAMES as readonly string[]).includes(t.name)) }),
       writeWorker: buildCodingV2SystemPrompt({ role: "write-worker", tools }),
     });
+  }
+  if (version === BATCH_READ_RECOVERY_POLICY) {
+    const base = createCodingPromptPolicy(CODING_PROMPT_V2);
+    return Object.freeze({ ...base, version, primary: BATCH_READ_RECOVERY_PREFIX + base.primary, batchReadRecoveryAdvice: BATCH_READ_RECOVERY_ADVICE });
   }
   if (version === COVERAGE_POLICY) {
     const base = createCodingPromptPolicy(CODING_PROMPT_V2);
