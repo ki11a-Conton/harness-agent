@@ -1,7 +1,10 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile, realpath } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, writeFile, realpath } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import { acquireDataDirLease, type DataDirLease } from "@ar/cli";
+import { allocateAvailableLeaseFixture } from "./test-support/lease-fixture.js";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it, onTestFailed, vi } from "vitest";
 import { createHarness } from "@ar/harness";
 import { createRuntimeRpc } from "@ar/gateway";
@@ -420,24 +423,62 @@ it("the displayed todo timeline is derived from actual successful native update_
   expect(projection.records.some(record => record.event.type === "tool/call" && (record.event.data as { name?: string }).name === "exit_plan_mode")).toBe(false);
 });
 
-it("a real secondary workspace skill catalog resolves its own captured Harness roots", async () => {
+async function exerciseSecondarySkills(beforeAdmission?: (workspace: string, dataDir: string) => Promise<void>) {
   const skillA = await realpath(await mkdtemp(join(tmpdir(), "actual-skill-A-"))); const skillB = await realpath(await mkdtemp(join(tmpdir(), "actual-skill-B-")));
   cleanup.push(() => rm(skillA, { recursive: true, force: true })); cleanup.push(() => rm(skillB, { recursive: true, force: true }));
   for (const [path, name] of [[skillA, "primary-skill"], [skillB, "secondary-skill"]] as const) {
     await mkdir(join(path, name)); await writeFile(join(path, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} real metadata\nversion: "1.0.0"\n---\nActual body\n`);
   }
-  vi.stubEnv("AR_SKILL_ROOTS", skillA); const stack = await setup();
-  const workspace = join(stack.directory, "secondary"); await mkdir(workspace); vi.stubEnv("AR_SKILL_ROOTS", skillB);
-  const owners = await createOwnerManager(stack.harness, { dataDir: stack.dataDir, executeHostTool: stack.tools.executeHostTool,
-    workspace: async () => ({ path: workspace, workspaceId: "secondary" }) }); cleanup.push(() => owners.close());
-  const child = await owners.createSession("secondary", stack.signal);
+  // A unique temporary directory can still hash to an occupied fixed lease
+  // port. Reallocate the disposable setup, never the live owner or task.
+  const prepared = await allocateAvailableLeaseFixture(async () => {
+    vi.stubEnv("AR_SKILL_ROOTS", skillA); const stack = await setup();
+    const workspace = join(stack.directory, "secondary"); await mkdir(workspace); vi.stubEnv("AR_SKILL_ROOTS", skillB);
+    const owners = await createOwnerManager(stack.harness, { dataDir: stack.dataDir, executeHostTool: stack.tools.executeHostTool,
+      workspace: async () => ({ path: workspace, workspaceId: "secondary" }) }); cleanup.push(() => owners.close());
+    await beforeAdmission?.(workspace, stack.dataDir);
+    const child = await owners.createSession("secondary", stack.signal);
+    return { stack, owners, child };
+  }, cleanup);
+  const { stack, owners, child } = prepared;
   const service = createActivityService({ ...stack.host, harness: owners.harnessFacade, rpc: owners.rpcFacade, resolveHarness: owners.ownerOf }); cleanup.push(() => service.close());
   const primary = await service.call("skills/list", { request: { sessionId: stack.id } }, stack.signal) as { skills: Array<{ name: string }> };
   const secondary = await service.call("skills/list", { request: { sessionId: child.id } }, stack.signal) as { skills: Array<{ name: string }> };
   expect(primary.skills.map(skill => skill.name)).toEqual(["primary-skill"]); expect(secondary.skills.map(skill => skill.name)).toEqual(["secondary-skill"]);
+  return stack;
+}
+
+it("a real secondary workspace skill catalog resolves its own captured Harness roots", async () => {
+  await exerciseSecondarySkills();
 });
 
-it("a replaced Web draft schedules through its native model context and the real timer returns to the stable owner's inbox", async () => {
+it("an occupied derived owner lease reallocates the entire secondary skill setup without stealing the live lock", async () => {
+  let blocker: DataDirLease | undefined;
+  let blockedPath: string | undefined;
+  let rejectedRoot: string | undefined;
+  let attempts = 0;
+  try {
+    const stack = await exerciseSecondarySkills(async (workspace, dataDir) => {
+      attempts++;
+      if (blocker !== undefined) return;
+      const identity = createHash("sha256").update(JSON.stringify({ path: process.platform === "win32" ? workspace.toLowerCase() : workspace })).digest("hex");
+      blockedPath = join(dataDir, "deepseek", "owners", identity);
+      blocker = await acquireDataDirLease(blockedPath);
+      if (blocker === undefined) throw new Error("Expected real owner lease");
+      rejectedRoot = dataDir;
+    });
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(stack.dataDir).not.toBe(rejectedRoot);
+    await expect(access(dirname(rejectedRoot!))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(acquireDataDirLease(blockedPath)).rejects.toMatchObject({ code: "HARNESS_DATA_DIR_IN_USE" });
+  } finally {
+    await blocker?.release();
+    // A second lease probe recreated the discarded fixture directory.
+    if (rejectedRoot !== undefined) await rm(dirname(rejectedRoot), { recursive: true, force: true });
+  }
+});
+
+async function exerciseNativeTimer(beforeSelection?: (cwd: string, dataDir: string) => Promise<void>) {
   const requests: Array<{ model: string; latestUser: string; tools: string[] }> = [];
   const server = createServer(async (request, response) => {
     let raw = ""; for await (const chunk of request) raw += String(chunk);
@@ -451,15 +492,22 @@ it("a replaced Web draft schedules through its native model context and the real
   });
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
   cleanup.push(() => new Promise<void>((done, reject) => server.close(error => error === undefined ? done() : reject(error))));
-  const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-alias-real-timer-"))); cleanup.push(() => rm(directory, { recursive: true, force: true }));
-  const cwd = join(directory, "project"), dataDir = join(directory, "data"); await mkdir(cwd);
-  const baseProvider = new ScriptedModelProvider([ScriptedModelProvider.text("Unselected base route")]);
-  const base = await createHarness({ cwd, dataDir, profile: "interactive", modelProvider: baseProvider, model: { providerId: baseProvider.id, modelId: "scripted-model" } }); cleanup.push(() => base.close());
-  const composition = await createDeepseekComposition(base, dataDir); cleanup.push(() => composition.close()); const signal = new AbortController().signal;
-  await composition.catalog.call("credentials/set", { ref: "ACTUAL_TIMER_LOCAL_KEY", value: "loopback-only-timer-key" }, signal);
-  await composition.catalog.call("settings/update", { ns: "llm-pi-ai", patch: { providers: { timer: { api: "openai-completions", baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, apiKeyEnv: "ACTUAL_TIMER_LOCAL_KEY", models: [{ id: "actual-timer-model", name: "Actual local timer" }] } } } }, signal);
-  const { sessionId: external } = await composition.sessions.call("session/create", { request: {} }, signal) as { sessionId: SessionId };
-  await composition.owners.selectModel(external, { providerKey: "timer", modelId: "actual-timer-model" }, signal);
+  // A unique temporary directory can still hash to an occupied fixed lease
+  // port. Reallocate the disposable setup, never the live owner or task.
+  const prepared = await allocateAvailableLeaseFixture(async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-alias-real-timer-"))); cleanup.push(() => rm(directory, { recursive: true, force: true }));
+    const cwd = join(directory, "project"), dataDir = join(directory, "data"); await mkdir(cwd);
+    const baseProvider = new ScriptedModelProvider([ScriptedModelProvider.text("Unselected base route")]);
+    const base = await createHarness({ cwd, dataDir, profile: "interactive", modelProvider: baseProvider, model: { providerId: baseProvider.id, modelId: "scripted-model" } }); cleanup.push(() => base.close());
+    const composition = await createDeepseekComposition(base, dataDir); cleanup.push(() => composition.close()); const signal = new AbortController().signal;
+    await composition.catalog.call("credentials/set", { ref: "ACTUAL_TIMER_LOCAL_KEY", value: "loopback-only-timer-key" }, signal);
+    await composition.catalog.call("settings/update", { ns: "llm-pi-ai", patch: { providers: { timer: { api: "openai-completions", baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, apiKeyEnv: "ACTUAL_TIMER_LOCAL_KEY", models: [{ id: "actual-timer-model", name: "Actual local timer" }] } } } }, signal);
+    const { sessionId: external } = await composition.sessions.call("session/create", { request: {} }, signal) as { sessionId: SessionId };
+    await beforeSelection?.(cwd, dataDir);
+    await composition.owners.selectModel(external, { providerKey: "timer", modelId: "actual-timer-model" }, signal);
+    return { dataDir, base, composition, signal, external };
+  }, cleanup);
+  const { dataDir, base, composition, signal, external } = prepared;
   const native = composition.owners.nativeSessionId(external); expect(native).not.toBe(external); expect(composition.owners.externalSessionId(native)).toBe(external);
   await expect(composition.activity.call("schedule/list", { request: { sessionId: native } }, signal)).rejects.toMatchObject({ code: "session/not-found" });
   const owner = await composition.owners.ownerOf(external);
@@ -479,17 +527,50 @@ it("a replaced Web draft schedules through its native model context and the real
   expect(requests[2]!.latestUser).toBe("Actual timer coding followup");
   expect((await owner.store.listMessages(native)).filter(message => message.role === "assistant").map(message => message.content)).toContain("Actual timer model completed");
   expect(await base.store.listTurns(external)).toEqual([]);
+  return dataDir;
+}
+
+it("a replaced Web draft schedules through its native model context and the real timer returns to the stable owner's inbox", async () => {
+  await exerciseNativeTimer();
+});
+
+it("an occupied selected owner lease reallocates the draft before the real timer is admitted", async () => {
+  let blocker: DataDirLease | undefined;
+  let blockedPath: string | undefined;
+  let rejectedRoot: string | undefined;
+  let attempts = 0;
+  try {
+    const dataDir = await exerciseNativeTimer(async (cwd, dataDir) => {
+      attempts++;
+      if (blocker !== undefined) return;
+      const identity = createHash("sha256").update(JSON.stringify({ path: process.platform === "win32" ? cwd.toLowerCase() : cwd, selection: { providerKey: "timer", modelId: "actual-timer-model" } })).digest("hex");
+      blockedPath = join(dataDir, "deepseek", "owners", identity);
+      blocker = await acquireDataDirLease(blockedPath);
+      if (blocker === undefined) throw new Error("Expected real selected owner lease");
+      rejectedRoot = dataDir;
+    });
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(dataDir).not.toBe(rejectedRoot);
+    await expect(access(dirname(rejectedRoot!))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(acquireDataDirLease(blockedPath)).rejects.toMatchObject({ code: "HARNESS_DATA_DIR_IN_USE" });
+  } finally {
+    await blocker?.release();
+    if (rejectedRoot !== undefined) await rm(dirname(rejectedRoot), { recursive: true, force: true });
+  }
 });
 
 it("a human task commit holds the real owner's draft lock until its durable acknowledgement and serializes with in-place model selection", async () => {
-  const stack = await setup();
-  const selected = new ScriptedModelProvider([ScriptedModelProvider.text("Selected route")]);
-  const owners = await createOwnerManager(stack.harness, { dataDir: stack.dataDir, executeHostTool: stack.tools.executeHostTool,
-    workspace: async () => ({ path: stack.cwd }), newSessionsUseChildren: true,
-    extraSandboxPaths: [stack.path],
-    resolveSelection: async selection => ({ modelProvider: selected, model: { providerId: selected.id, modelId: selection.modelId } }),
-  }); cleanup.push(() => owners.close());
-  const draft = await owners.createSession(undefined, stack.signal); const native = owners.nativeSessionId(draft.id);
+  const { stack, owners, draft } = await allocateAvailableLeaseFixture(async () => {
+    const stack = await setup();
+    const selected = new ScriptedModelProvider([ScriptedModelProvider.text("Selected route")]);
+    const owners = await createOwnerManager(stack.harness, { dataDir: stack.dataDir, executeHostTool: stack.tools.executeHostTool,
+      workspace: async () => ({ path: stack.cwd }), newSessionsUseChildren: true,
+      extraSandboxPaths: [stack.path],
+      resolveSelection: async selection => ({ modelProvider: selected, model: { providerId: selected.id, modelId: selection.modelId } }),
+    }); cleanup.push(() => owners.close());
+    const draft = await owners.createSession(undefined, stack.signal);
+    return { stack, owners, draft };
+  }, cleanup); const native = owners.nativeSessionId(draft.id);
   const tools = createHostTools(owners.harnessFacade, stack.cwd, stack.dataDir, owners.ownerOf, owners.nativeSessionId);
   let atWrite!: () => void, release!: () => void;
   const committed = new Promise<void>(done => { atWrite = done; }), held = new Promise<void>(done => { release = done; });
