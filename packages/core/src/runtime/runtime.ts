@@ -1686,7 +1686,7 @@ export class AgentRuntime {
           modelResult.callId,
         );
         const toolAction = await this.handleToolResults(
-          ctx, [...executed, ...blocked], working, state, toolLedger, priorBlocks, lastReportTokens, turn,
+          ctx, [...executed, ...blocked], working, state, toolLedger, priorBlocks, lastReportTokens, turn, history,
         );
         if (toolAction.action === "finish") return toolAction.outcome;
         if (toolBreach !== undefined) return await this.recoveryController.finishTurn(
@@ -1858,6 +1858,7 @@ export class AgentRuntime {
     priorBlocks: ContextBlock[],
     lastReportTokens: number | undefined,
     turn: Turn,
+    visibleHistory?: readonly Message[],
   ): Promise<ToolResultsAction> {
     const { sessionId, turnId, signal, agent } = ctx;
     // P2-41/PROTOCOL: the wire protocol requires an assistant message carrying
@@ -1910,7 +1911,7 @@ export class AgentRuntime {
         state.countToolCall();
         continue;
       }
-      const content = await this.contextController.renderToolResultForContext(ctx, call, result);
+      const content = await this.contextController.renderToolResultForContext(ctx, call, result, visibleHistory);
       priorBlocks.push(toContextBlock(call.id, result, content));
       await this.store.appendMessage({
         id: newMessageId(),

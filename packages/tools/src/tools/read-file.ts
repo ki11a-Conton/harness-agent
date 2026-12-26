@@ -25,8 +25,9 @@ export interface ReadFileInput {
   limit?: number;
   maxBytes?: number;
   scan?: "window";
+  compareSha256?: string;
 }
-export interface VersionedFileOutput { path: string; content: string; sha256: string; bytes: number }
+export interface VersionedFileOutput { path: string; content: string; sha256: string; bytes: number; unchanged?: boolean }
 export interface PagedFileOutput extends ReadWindow { path: string; bytes: number; sha256?: string }
 export type WindowedFileOutput = { path: string } & Extract<ScannedReadWindow, { scanComplete: boolean }>;
 type ReadFileOutput = string | VersionedFileOutput | PagedFileOutput | WindowedFileOutput | ((RangedRead | AnchorExcerpt | AnchorBatchExcerpt | ScopeExcerpt | SymbolExcerpts) & { path: string });
@@ -90,6 +91,8 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
     }).refine(range => range.endLine >= range.startLine, "endLine must be at least startLine"))
       .min(1).max(16).optional().describe("1-based inclusive. Merge overlaps in source order, shared byte cap."),
     scan: z.enum(["window"]).optional().describe("No versioned=true or total counts."),
+    compareSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional().describe(
+      "Only full versioned=true reads. Freshly hash the file. The model view may omit repeated content only if an earlier complete same-turn read is present and passes security checks; changed or unconfirmed content is returned. No selectors; not edit authorization."),
   }),
   risk: "readonly",
   metadata: {
@@ -106,6 +109,12 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
   async execute(input, context: ToolExecutionContext): Promise<ToolResult<ReadFileOutput>> {
     if (context.signal.aborted) {
       return { status: "cancelled" };
+    }
+    if (input.compareSha256 !== undefined && (input.versioned !== true || typeof input.compareSha256 !== "string"
+      || !/^[a-fA-F0-9]{64}$/u.test(input.compareSha256)
+      || Object.entries(input).some(([key, value]) => value !== undefined && !["path", "versioned", "compareSha256"].includes(key)))) {
+      return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR",
+        "compareSha256 requires a valid hash and a full versioned=true read without selectors.") };
     }
     const { scopeLine, scopeSymbol, scopeSymbols } = input;
     const scopeCount = [scopeLine, scopeSymbol, scopeSymbols].filter(value => value !== undefined).length;
@@ -182,8 +191,11 @@ export const readFileTool: ToolDefinition<ReadFileInput, ReadFileOutput> = {
             const bytes = await readFullFile(handle, context.signal);
             throwIfFileCancelled(context.signal);
             if (input.versioned && bytes.length !== expectedBytes) throw readFileChanged();
-            const content = bytes.toString("utf8");
-            output = input.versioned ? { path: target, content, sha256: fileSha256(bytes), bytes: bytes.length } : content;
+            if (input.versioned) {
+              const sha256 = fileSha256(bytes);
+              output = { path: target, content: bytes.toString("utf8"), sha256, bytes: bytes.length,
+                ...(input.compareSha256 !== undefined ? { unchanged: input.compareSha256.toLowerCase() === sha256 } : {}) };
+            } else output = bytes.toString("utf8");
           }
           throwIfFileCancelled(context.signal);
           if (searched && (await resolveSearchScope(context.cwd, input.path))?.type !== "file") throw readFileChanged();
