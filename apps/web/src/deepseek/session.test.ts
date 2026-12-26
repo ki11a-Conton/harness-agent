@@ -14,11 +14,11 @@ import { createEventsService } from "./events.js";
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const action of cleanup.splice(0).reverse()) await action(); });
 async function setup(provider: ModelProvider = new ScriptedModelProvider([ScriptedModelProvider.text("actual answer")]),
-  dataStore: "jsonl" | "sqlite" = "jsonl", checkpoint = true) {
+  dataStore: "jsonl" | "sqlite" = "jsonl", checkpoint = true, now?: () => number) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-session-live-")));
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   const harness = await createHarness({ cwd: directory, dataDir: directory, dataStore, profile: "interactive", ...(checkpoint ? {} : { featureFlags: { checkpoint: false } }), modelProvider: provider,
-    model: { providerId: provider.id, modelId: "scripted-model" } });
+    model: { providerId: provider.id, modelId: "scripted-model" }, ...(now !== undefined ? { now } : {}) });
   cleanup.push(() => harness.close());
   const rpc = createRuntimeRpc(harness.runtime, { sessionService: harness.sessionService, sessions: harness.sessions,
     events: harness.events, approvalStore: harness.approvalStore });
@@ -953,6 +953,75 @@ it("recovers a lost acknowledgement alongside a later identical accepted prompt"
     const receipts = (await stack.service.metadata.read(stack.id)).requests;
     expect(Object.values(receipts).map(receipt => receipt.promptId)).toEqual((await stack.harness.inbox.listAll(stack.id)).map(row => row.id));
   } finally { spy.mockRestore(); }
+});
+
+it.each([
+  ["jsonl", "success"], ["sqlite", "success"], ["jsonl", "lost-ack"], ["sqlite", "lost-ack"],
+] as const)("correlates a durably admitted prompt across a backwards wall clock (%s, %s)", async (dataStore, outcome) => {
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const provider = new ScriptedModelProvider([ScriptedModelProvider.text("one"), ScriptedModelProvider.text("two")]);
+    const stack = await setup(provider, dataStore, true, () => now);
+    await stack.call("session/prompt", send(stack.id, "before"));
+    await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows.length === 1 && rows[0]?.status === "completed");
+    const previous = (await stack.harness.inbox.listAll(stack.id))[0]!;
+    now += 5_000;
+    const actor = await stack.harness.sessions.load(stack.id), admit = actor.enqueueFollowup.bind(actor);
+    const spy = vi.spyOn(actor, "enqueueFollowup").mockImplementationOnce(async input => {
+      // Both the Web receipt clock and the actor/store clock use this clock.
+      // The rollback is after reservation but before the durable admission.
+      now -= 10_000;
+      await admit(input);
+      if (outcome === "lost-ack") throw new Error("fixture: acknowledgement lost");
+    });
+    try {
+      const request = send(stack.id, "after");
+      const submitted = stack.call("session/prompt", request);
+      if (outcome === "lost-ack") await expect(submitted).rejects.toThrow("acknowledgement lost");
+      else await expect.soft(submitted).resolves.toEqual({ accepted: true });
+      await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows.length === 2 && rows.every(row => row.status === "completed"));
+      const records = await stack.harness.inbox.listAll(stack.id);
+      const admitted = records.find(row => row.id !== previous.id)!;
+      expect(records).toHaveLength(2);
+      expect(admitted.admittedAt).toBeLessThan(previous.admittedAt);
+      expect.soft(await projectedRequestIds(stack)).toEqual(["before", "after"]);
+      const restarted = createSessionService(stack.host);
+      cleanup.push(() => restarted.close());
+      await expect.soft(restarted.call("session/prompt", { request }, stack.signal)).resolves.toEqual({ accepted: true });
+      const receipts = (await restarted.metadata.read(stack.id)).requests;
+      expect.soft(receipts.after).toMatchObject({ status: "accepted", promptId: admitted.id, beforePromptIds: [] });
+      expect(receipts.before?.promptId).toBe(previous.id);
+      expect(provider.calls).toHaveLength(2);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await stack.harness.inbox.listAll(stack.id)).toHaveLength(2);
+    } finally { spy.mockRestore(); }
+  } finally { clock.mockRestore(); }
+});
+
+it("does not use a backwards wall clock to break ties between interrupted claims with equal inbox snapshots", async () => {
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const stack = await setup(undefined, "jsonl", true, () => now);
+    const actor = await stack.harness.sessions.load(stack.id), admit = actor.enqueueFollowup.bind(actor);
+    const spy = vi.spyOn(actor, "enqueueFollowup").mockRejectedValueOnce(new Error("fixture: before"))
+      .mockImplementationOnce(async input => { await admit(input); throw new Error("fixture: after"); });
+    try {
+      await expect(stack.call("session/prompt", send(stack.id, "older"))).rejects.toThrow("fixture: before");
+      now -= 10_000;
+      await expect(stack.call("session/prompt", send(stack.id, "newer"))).rejects.toThrow("fixture: after");
+      await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "completed");
+      expect.soft(await projectedRequestIds(stack)).toEqual([undefined]);
+      const restarted = createSessionService(stack.host);
+      cleanup.push(() => restarted.close());
+      for (const requestId of ["older", "newer"])
+        await expect.soft(restarted.call("session/prompt", { request: send(stack.id, requestId) }, stack.signal))
+          .rejects.toMatchObject({ code: "session/admission-uncertain" });
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(await stack.harness.inbox.listAll(stack.id)).toHaveLength(1);
+    } finally { spy.mockRestore(); }
+  } finally { clock.mockRestore(); }
 });
 
 it("does not guess between two interrupted claims for the same durable prompt", async () => {
