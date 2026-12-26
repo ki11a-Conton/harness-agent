@@ -1,4 +1,5 @@
 import { byteDirectoryOptions, directoryEntryName } from "./directory-entry-name.js";
+import { locateObservedSourcePackage, observedManifestReader, sourcePackageMarkers, SOURCE_PACKAGE_SELECTOR_ERROR, validSourceFileSelector, type SourcePackageSelection } from "./source-package-focus.js";
 import { classifyCommand } from "./command-classifier.js";
 /**
  * P2-31 Test / Build / Lint Command Discovery.
@@ -47,6 +48,8 @@ export interface CommandDiscoveryResult {
   scriptSelection?: { name: string; resolved: boolean };
   /** Counts only candidates collected by the existing bounded source readers. */
   kindSelection?: { kind: DiscoveredKind; matchedCommands: number; excludedCommands: number; omittedCommands: number; scope: "discovered-candidates" };
+  /** Exact source-file selector; a missing/unavailable candidate is not proof of absence. */
+  sourceSelection?: SourcePackageSelection;
   /** Directory enumeration did not visit every reachable subtree/file. */
   traversal?: { complete: false; unreadableDirectories: number; unrepresentableEntries?: number; fileLimitReached: boolean };
 }
@@ -86,9 +89,10 @@ function classify(cmd: string): { kind: DiscoveredKind; confidence: "high" | "me
 }
 
 /** Walk a repo directory returning repo-relative file paths. */
-async function listFiles(root: string, signal?: AbortSignal) {
+async function listFiles(root: string, signal?: AbortSignal, markerPaths?: ReadonlySet<string>) {
   const files: string[] = [];
   const maxFiles = 20_000;
+  const nonregularMarkers = new Set<string>();
   let unreadableDirectories = 0;
   let unrepresentableEntries = 0;
   let fileLimitReached = false;
@@ -113,6 +117,7 @@ async function listFiles(root: string, signal?: AbortSignal) {
       const name = directoryEntryName(entry.name);
       if (name === undefined) { unrepresentableEntries++; continue; }
       const child = rel ? `${rel}/${name}` : name;
+      if (markerPaths?.has(child) && !entry.isFile() && !entry.isSymbolicLink()) nonregularMarkers.add(child);
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(name)) continue;
         await walk(child);
@@ -122,7 +127,7 @@ async function listFiles(root: string, signal?: AbortSignal) {
     }
   }
   await walk("");
-  return { files, unreadableDirectories, unrepresentableEntries, fileLimitReached };
+  return { files, unreadableDirectories, unrepresentableEntries, fileLimitReached, nonregularMarkers };
 }
 
 async function readIfExists(root: string, rel: string, signal?: AbortSignal): Promise<string | null> {
@@ -140,7 +145,7 @@ interface PackageManifest {
   scripts?: Record<string, unknown>;
   packageManager?: unknown;
 }
-interface CommandDiscoveryOptions { includeInvocations?: boolean; packageFile?: string; scriptName?: string; kind?: DiscoveredKind; signal?: AbortSignal }
+interface CommandDiscoveryOptions { includeInvocations?: boolean; packageFile?: string; scriptName?: string; kind?: DiscoveredKind; forSourceFile?: string; signal?: AbortSignal }
 
 function parsePackageJson(text: string): PackageManifest | null {
   try {
@@ -344,19 +349,72 @@ export function parseCiRuns(text: string, file: string): DiscoveredCommand[] {
 async function discoverFromFiles(root: string, options: CommandDiscoveryOptions): Promise<CommandDiscoveryResult> {
   const discovered: DiscoveredCommand[] = [];
   const sourceFilesChecked: string[] = [];
-  const { signal, packageFile, scriptName, kind } = options;
+  const { signal, kind, scriptName, forSourceFile } = options;
+  let packageFile = options.packageFile;
+  const markerPaths = forSourceFile === undefined ? undefined
+    : new Set([...sourcePackageMarkers(forSourceFile), "pnpm-workspace.yaml"]);
+  const { files, unreadableDirectories, unrepresentableEntries, fileLimitReached, nonregularMarkers } = await listFiles(root, signal, markerPaths);
+  const partial = unreadableDirectories > 0 || unrepresentableEntries > 0 || fileLimitReached;
+  const traversal = partial ? {
+    complete: false as const, unreadableDirectories, fileLimitReached, ...(unrepresentableEntries ? { unrepresentableEntries } : {}),
+  } : undefined;
+  let sourceSelection: SourcePackageSelection | undefined;
+  let sourceReader: ((file: string) => Promise<string>) | undefined;
+  const unresolved = (selection: SourcePackageSelection): CommandDiscoveryResult => ({
+    root: resolve(root), discovered: [], sourceFilesChecked, sourceSelection: selection,
+    ...(selection.packageFile ? { packageSelection: { file: selection.packageFile, resolved: false, omittedCommands: 0 } } : {}),
+    ...(traversal ? { traversal } : {}),
+  });
+  if (forSourceFile !== undefined) {
+    const sourceSignal = signal ?? new AbortController().signal;
+    const observed = new Set(files);
+    sourceSelection = await locateObservedSourcePackage(root, forSourceFile, observed, nonregularMarkers, partial, SKIP_DIRS, sourceSignal);
+    packageFile = sourceSelection.packageFile;
+    if (!packageFile || sourceSelection.reason) return unresolved(sourceSelection);
+    if (nonregularMarkers.has("package.json") || nonregularMarkers.has("pnpm-workspace.yaml"))
+      return unresolved({ ...sourceSelection, reason: "manifest-unavailable" });
+    try {
+      sourceReader = await observedManifestReader(root, observed, SKIP_DIRS, sourceSignal);
+      const rootText = await sourceReader("package.json");
+      const rootManifest = rootText ? parsePackageJson(rootText) : null;
+      if (observed.has("package.json") && (!rootManifest || Array.isArray(rootManifest)))
+        return unresolved({ ...sourceSelection, reason: "manifest-invalid" });
+    } catch {
+      sourceSignal.throwIfAborted();
+      return unresolved({ ...sourceSelection, reason: "manifest-unavailable" });
+    }
+  }
   const packageSelection = packageFile === undefined ? undefined : { file: packageFile, resolved: false };
-  const { files, unreadableDirectories, unrepresentableEntries, fileLimitReached } = await listFiles(root, signal);
 
   // The only workspace candidates command discovery can use are parents of
   // manifests already found in this scan. Reuse them instead of walking twice.
   const manifests = findPackageManifests(files);
   const dirs = manifests.slice(1).map(row => row.dir).filter(isWorkspaceCandidateDirectory);
-  const ws = await resolveWorkspace(root, dirs, signal);
+  let ws: Awaited<ReturnType<typeof resolveWorkspace>>;
+  try {
+    ws = await resolveWorkspace(root, dirs, signal, sourceReader);
+  } catch (err) {
+    signal?.throwIfAborted();
+    if (!sourceSelection) throw err;
+    return unresolved({ ...sourceSelection, reason: "manifest-unavailable" });
+  }
   const memberDirs = ws.explicit ? new Set(ws.members) : null;
   // A partial listing may hide local lockfile evidence. In focused mode
   // report scripts, but do not infer a runner from an incomplete selection.
-  const partial = unreadableDirectories > 0 || unrepresentableEntries > 0 || fileLimitReached;
+  if (sourceSelection && memberDirs && packageFile !== "package.json" && !memberDirs.has(dirname(packageFile!).split(sep).join("/"))) {
+    return unresolved({ ...sourceSelection, reason: "manifest-not-admitted" });
+  }
+  if (sourceSelection && sourceReader) {
+    // Do not open the nearest manifest until the original workspace-member
+    // rule admits it. A failed candidate never becomes a farther ancestor.
+    try {
+      const selected = parsePackageJson(await sourceReader(packageFile!));
+      if (!selected || Array.isArray(selected)) return unresolved({ ...sourceSelection, reason: "manifest-invalid" });
+    } catch {
+      signal?.throwIfAborted();
+      return unresolved({ ...sourceSelection, reason: "manifest-unavailable" });
+    }
+  }
   const invocationFiles = options.includeInvocations && !(packageSelection && partial) ? new Set(files) : undefined;
   let workspaceManager: PackageManager | null | undefined;
   for (const { file, dir } of manifests) {
@@ -364,7 +422,8 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     // Compare only with manifests from this scan, never resolve the selector as
     // a new path. Keep the workspace root for package-manager evidence.
     if (packageSelection && dir !== "." && file !== packageFile) continue;
-    const text = await readIfExists(root, file, signal);
+    if (sourceReader && !files.includes(file)) continue;
+    const text = sourceReader ? await sourceReader(file) : await readIfExists(root, file, signal);
     if (text === null) continue;
     sourceFilesChecked.push(file);
     const manifest = parsePackageJson(text);
@@ -437,9 +496,10 @@ async function discoverFromFiles(root: string, options: CommandDiscoveryOptions)
     ...(kind === undefined ? {} : { kindSelection: { kind, matchedCommands: eligible.length,
       excludedCommands: discovered.length - eligible.length, omittedCommands: eligible.length - retained.size,
       scope: "discovered-candidates" as const } }),
-    ...(partial ? { traversal: {
-      complete: false, unreadableDirectories, fileLimitReached, ...(unrepresentableEntries ? { unrepresentableEntries } : {}),
-    } } : {}),
+    ...(sourceSelection ? { sourceSelection: packageSelection?.resolved
+      ? { ...sourceSelection, resolved: true }
+      : { ...sourceSelection, reason: "manifest-invalid" } } : {}),
+    ...(traversal ? { traversal } : {}),
   };
 }
 
@@ -506,6 +566,8 @@ export function mergeIntoWorkingState(state: WorkingState, result: CommandDiscov
 }
 
 export async function discoverCommands(root: string, options: CommandDiscoveryOptions = {}): Promise<CommandDiscoveryResult> {
+  if (options.forSourceFile !== undefined && (!validSourceFileSelector(options.forSourceFile)
+      || options.packageFile !== undefined || options.scriptName !== undefined)) throw new Error(SOURCE_PACKAGE_SELECTOR_ERROR);
   if (options.scriptName !== undefined && options.packageFile === undefined) throw new Error("scriptName requires packageFile.");
   if (options.kind !== undefined && (!KINDS.includes(options.kind) || options.scriptName !== undefined))
     throw new Error("kind must be one recognized command kind and cannot be combined with scriptName.");
