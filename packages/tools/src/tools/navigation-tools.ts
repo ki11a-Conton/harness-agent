@@ -133,6 +133,7 @@ export interface RepoTreeToolInput {
   path?: string;
   depth?: number;
   depthBase?: "workspace" | "scope";
+  traversal?: "depth-first" | "breadth-first";
   maxEntries?: number;
   includeSummary?: boolean;
 }
@@ -142,12 +143,13 @@ export type RepoTreeOutput = RepoTreeEntry[] | { summary: RepoTreeSummary; entri
 export const repoTreeTool: ToolDefinition<RepoTreeToolInput, RepoTreeOutput> = {
   name: "repo_tree",
   description:
-    "Return the nested file/dir tree of a workspace directory (skips .git/node_modules/dist/build). Bounded by depth (default 6, workspace-relative) and maxEntries (default 500). Use includeSummary=true before claiming completeness: {summary,entries} reports entry/depth bounds and unreadable/unavailable scopes. Legacy arrays are positive orientation evidence only; unavailable or unreadable scopes report SCAN_INCOMPLETE.",
+    "Return the nested file/dir tree of a workspace directory (skips .git/node_modules/dist/build). Bounded by depth (default 6, workspace-relative) and maxEntries (default 500). traversal=breadth-first prioritizes shallow entries across sibling subtrees before maxEntries and always returns a summary; default depth-first is unchanged. Use includeSummary=true before claiming completeness: {summary,entries} reports entry/depth bounds and unreadable/unavailable scopes. Legacy arrays are positive orientation evidence only; unavailable or unreadable scopes report SCAN_INCOMPLETE.",
   inputSchema: z.object({
     path: z.string().optional(),
     depth: z.number().int().min(0).max(12).optional(),
     depthBase: z.enum(["workspace", "scope"]).optional().describe("With scope, count depth from the selected directory and return only its descendants. Entry paths and depth fields remain relative to the workspace."),
     maxEntries: z.number().int().positive().max(5000).optional(),
+    traversal: z.enum(["depth-first", "breadth-first"]).optional().describe("Breadth-first spends the same entry budget on shallow siblings before deeper descendants; output paths remain sorted."),
     includeSummary: z.boolean().optional().describe("Expose scan completeness and entry/depth limits with the tree entries."),
   }),
   risk: "readonly",
@@ -165,17 +167,19 @@ export const repoTreeTool: ToolDefinition<RepoTreeToolInput, RepoTreeOutput> = {
   async execute(input: RepoTreeToolInput, context: ToolExecutionContext): Promise<ToolResult<RepoTreeOutput>> {
     try {
       const summary = createRepoTreeSummary();
+      const detailed = input.includeSummary || input.traversal === "breadth-first";
       const tree = await repoTree({
         root: context.cwd,
         relPath: input.path ?? ".",
         depth: input.depth ?? 6,
         depthBase: input.depthBase,
+        traversal: input.traversal,
         maxEntries: input.maxEntries ?? 500,
         signal: context.signal,
         summary,
       });
       context.signal.throwIfAborted();
-      if (!input.includeSummary && (summary.unavailableScope || summary.unreadableDirectories > 0 || summary.unrepresentableEntries)) {
+      if (!detailed && (summary.unavailableScope || summary.unreadableDirectories > 0 || summary.unrepresentableEntries)) {
         const reasons: string[] = [];
         if (summary.unavailableScope) reasons.push("selected scope is unavailable or is not a directory");
         if (summary.unreadableDirectories) reasons.push(String(summary.unreadableDirectories) + " directory(s) could not be read");
@@ -186,7 +190,7 @@ export const repoTreeTool: ToolDefinition<RepoTreeToolInput, RepoTreeOutput> = {
       }
       return {
         status: "success",
-        output: input.includeSummary ? { summary, entries: tree } : tree,
+        output: detailed ? { summary, entries: tree } : tree,
         metadata: { ...summary },
         evidence: [{ type: "file", description: `repo_tree: ${tree.length} entry(ies)`, source: input.path ?? ".", timestamp: Date.now() }],
       };
