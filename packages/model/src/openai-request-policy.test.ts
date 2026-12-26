@@ -21,11 +21,16 @@ const servers: Server[] = [];
 async function server(mode: "retry" | "hang") {
   let requests = 0;
   let closed = 0;
+  let markEntered!: () => void;
+  let markDisconnected!: () => void;
+  const entered = new Promise<void>(resolve => { markEntered = resolve; });
+  const disconnected = new Promise<void>(resolve => { markDisconnected = resolve; });
   const http = createServer((req, res) => {
     requests++;
     req.resume();
-    res.on("close", () => { closed++; });
+    res.on("close", () => { closed++; markDisconnected(); });
     req.on("end", () => {
+      markEntered();
       if (mode === "hang") return;
       if (requests <= 2) {
         res.writeHead(503, { "Content-Type": "application/json" });
@@ -38,7 +43,10 @@ async function server(mode: "retry" | "hang") {
   });
   await new Promise<void>(done => http.listen(0, "127.0.0.1", done));
   servers.push(http);
-  return { url: `http://127.0.0.1:${(http.address() as AddressInfo).port}/v1`, requests: () => requests, closed: () => closed };
+  return {
+    url: `http://127.0.0.1:${(http.address() as AddressInfo).port}/v1`,
+    requests: () => requests, closed: () => closed, entered, disconnected,
+  };
 }
 
 async function collect(provider: ModelProvider, config: ProviderConfig = {}, signal = new AbortController().signal) {
@@ -124,12 +132,55 @@ describe("OpenAI request policy: resolved once for a confirmed execution", () =>
     vi.stubEnv("OPENAI_REQUEST_TIMEOUT_MS", "0");
     vi.stubEnv("OPENAI_MAX_RETRIES", "0");
     const caller = new AbortController();
-    const fallback = setTimeout(() => caller.abort(), 1000);
+    const nativeFetch = globalThis.fetch;
+    const realSetTimeout = setTimeout;
+    const realClearTimeout = clearTimeout;
+    // A real 50ms deadline can expire before native fetch reaches the loopback
+    // socket on a busy runner. Force that admission gap without spending the
+    // provider's virtual monotonic deadline, and wait for the actual HTTP body.
+    let fallback: ReturnType<typeof setTimeout> | undefined;
     try {
-      const events = await collect(provider, {}, caller.signal);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        await new Promise<void>(resolve => realSetTimeout(resolve, 100));
+        return nativeFetch(input, init);
+      });
+      const watchdog = new Promise<never>((_resolve, reject) => {
+        fallback = realSetTimeout(() => {
+          caller.abort();
+          reject(new Error("loopback socket did not reach or settle at the controlled deadline"));
+        }, 5000);
+      });
+      let settled = false;
+      const pending = collect(provider, {}, caller.signal).then(events => { settled = true; return events; });
+      await Promise.race([
+        local.entered, watchdog,
+        pending.then(() => { throw new Error("provider settled before entering the loopback socket"); }),
+      ]);
       expect(local.requests()).toBe(1);
-      expect(events.some(event => event.type === "error")).toBe(true);
+      expect(transport).toHaveBeenCalledTimes(1);
+      const effectiveSignal = transport.mock.calls[0]?.[1]?.signal;
+      expect(effectiveSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(effectiveSignal?.aborted).toBe(false);
+      expect(settled).toBe(false);
+      expect(local.closed()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(effectiveSignal?.aborted).toBe(true);
+      const events = await Promise.race([pending, watchdog]);
+      expect(events.filter(event => event.type === "error")).toMatchObject([{
+        type: "error", error: { code: "MODEL_ERROR", message: expect.stringContaining("50ms"), provider: { kind: "timeout" } },
+      }]);
+      expect(events.filter(event => event.type === "retry" || event.type === "completed")).toHaveLength(0);
       expect(caller.signal.aborted).toBe(false);
-    } finally { clearTimeout(fallback); }
-  });
+      await Promise.race([local.disconnected, watchdog]);
+      expect(local.closed()).toBe(1);
+      expect(local.requests()).toBe(1);
+    } finally {
+      realClearTimeout(fallback);
+      caller.abort();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  }, 10_000);
 });
