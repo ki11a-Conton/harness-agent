@@ -36,6 +36,8 @@ function validExclusionMode(input: SearchFilesInput): boolean {
 export interface FileSearchSummary {
   /** Optional host hint: position in hits, not execution or a verdict. */
   verificationTargetIndex?: number;
+  /** All literal configured paths observed, in configured argument order. */
+  verificationTargetIndices?: number[];
   complete: boolean;
   limitReached: boolean;
   unreadableDirectories?: number;
