@@ -9,7 +9,7 @@ import { afterEach, expect, it, onTestFailed, vi } from "vitest";
 import { createHarness } from "@ar/harness";
 import { createRuntimeRpc } from "@ar/gateway";
 import { ScriptedModelProvider } from "@ar/model";
-import type { ModelEvent, ModelProvider, SessionId } from "@ar/contracts";
+import type { AskUserRequest, ModelEvent, ModelProvider, Session, SessionId, Turn } from "@ar/contracts";
 import { createHostTools } from "./host-tools.js";
 import { createSessionService, type SessionHost } from "./session.js";
 import { createActivityService, type ActivityHost } from "./activity.js";
@@ -366,6 +366,145 @@ it("killing an old waiting child job never cancels a different running turn in t
   expect(await stack.call("job/kill", { sessionId: stack.id, jobId: `subagent-${next.id}` })).toEqual({ outcome: "requested" });
   await running;
   expect((await stack.harness.store.getTurn(next.id))!.status).toBe("cancelled"); expect((await stack.harness.store.getTurn(old.id))!.status).toBe("waiting_for_user");
+});
+
+it.each(["jsonl", "sqlite"] as const)("Web cancellation of a recovered ask at the iteration cap remains cancellation (%s)", async dataStore => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-cancel-parked-cap-")));
+  cleanup.push(() => rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }));
+  let calls = 0;
+  const provider: ModelProvider = {
+    id: "parked-cap", getConfigIdentity: () => ({ implementation: "parked-cap/v1" }),
+    listModels: async () => [], createClient: () => ({
+      async *generate(): AsyncIterable<ModelEvent> {
+        calls++;
+        if (calls > 3) { yield* ScriptedModelProvider.text("New queued task completed"); return; }
+        yield* ScriptedModelProvider.toolCall("ask_user", { question: "Choose a target", reason: "choice_required", options: ["yes", "no"] });
+      },
+    }),
+  };
+  const config = { cwd: directory, dataDir: directory, dataStore, profile: "interactive" as const,
+    maxIterationsPerTurn: 1, modelProvider: provider, model: { providerId: provider.id, modelId: "scripted-model" } };
+  const initial = await createHarness(config); cleanup.push(() => initial.close());
+  const root = await initial.runtime.createSession({ agent: initial.agents[0]!, cwd: directory });
+  const child = await initial.runtime.createSession({ agent: initial.agents[0]!, cwd: directory, parentId: root.id });
+  const foreign = await initial.runtime.createSession({ agent: initial.agents[0]!, cwd: directory });
+  const parked: Array<{ owner: Session; turn: Turn; ask: AskUserRequest }> = [];
+  for (const owner of [root, child, foreign]) {
+    const turn = await initial.runtime.startTurn(owner.id, "Ask on the last permitted iteration");
+    const actor = await initial.sessions.load(owner.id);
+    const outcome = await actor.runTurn(turn.id);
+    expect(outcome.status).toBe("waiting_for_user");
+    const ask = (await initial.askUserStore!.listPending(owner.id))[0]!;
+    const checkpoint = await initial.checkpointStore!.loadLatest(owner.id);
+    expect(checkpoint).toMatchObject({ turnId: turn.id, phase: "waiting_user", iteration: 1 });
+    parked.push({ owner, turn, ask });
+  }
+  expect(calls).toBe(3);
+  await initial.close();
+  const reopened = await createHarness(config); cleanup.push(() => reopened.close());
+  const tools = createHostTools(reopened, directory, directory);
+  const rpc = createRuntimeRpc(reopened.runtime, { sessions: reopened.sessions, sessionService: reopened.sessionService,
+    events: reopened.events, approvalStore: reopened.approvalStore });
+  const activity = createActivityService({ harness: reopened, rpc, cwd: directory, dataDir: directory, ...tools });
+  cleanup.push(() => activity.close()); const signal = new AbortController().signal;
+  const interrupt = (parentSessionId: SessionId) => activity.call("subagent/interruptByParent", { parentSessionId, childSessionId: child.id, mode: "continuable" }, signal);
+  await expect(interrupt(foreign.id)).rejects.toMatchObject({ code: "subagent/unauthorized" });
+  const command = () => activity.call("commands/execute", { agentId: root.id, line: "/cancel", submittedAttachments: [] }, signal);
+  expect(await command()).toMatchObject({ result: { kind: "success" } });
+  expect(await interrupt(root.id)).toEqual({ accepted: true });
+  expect(await Promise.all(parked.map(async ({ turn }) => (await reopened.store.getTurn(turn.id))?.status))).toEqual(["cancelled", "cancelled", "waiting_for_user"]);
+  for (const { owner, turn, ask } of parked.slice(0, 2)) {
+    expect(await reopened.askUserStore!.get(ask.id)).toMatchObject({ status: "withdrawn" });
+    const events = (await reopened.events.list(owner.id)).filter(event => event.turnId === turn.id);
+    expect(events.filter(event => event.type === "turn.cancelled")).toHaveLength(1);
+    expect(events.filter(event => event.type === "run.limit_reached" || event.type === "turn.failed")).toEqual([]);
+    expect(events.filter(event => event.type === "model.started")).toHaveLength(1);
+    expect(await reopened.store.listTurns(owner.id)).toHaveLength(1);
+  }
+  expect(await reopened.askUserStore!.get(parked[2]!.ask.id)).toMatchObject({ status: "pending" });
+  expect(await command()).toMatchObject({ result: { kind: "success" } });
+  expect(await interrupt(root.id)).toEqual({ accepted: true });
+  expect(calls).toBe(3);
+  for (const { owner, turn } of parked.slice(0, 2)) {
+    expect((await reopened.events.list(owner.id)).filter(event => event.turnId === turn.id && event.type === "turn.cancelled")).toHaveLength(1);
+  }
+  // The parked cancellation must release its slot; a later actual Web queue
+  // request can execute independently and never reenter the cancelled ask.
+  const sessions = createSessionService({ harness: reopened, rpc, cwd: directory, dataDir: directory, ...tools });
+  cleanup.push(() => sessions.close());
+  const followup = { sessionId: root.id, requestId: "after-cap-cancel", mode: "queue", content: [{ type: "text", text: "A new independent task" }] };
+  await sessions.call("session/prompt", { request: followup }, signal);
+  await sessions.call("session/prompt", { request: followup }, signal);
+  const completed = await eventually(() => reopened.store.listTurns(root.id), rows => rows.length === 2 && rows.some(row => row.status === "completed"));
+  expect(completed.find(row => row.id === parked[0]!.turn.id)?.status).toBe("cancelled");
+  expect(await reopened.inbox.listAll(root.id)).toHaveLength(1);
+  expect(calls).toBe(4);
+});
+
+it("Web cancel does not reclaim a newer actor slot after the interrupt has joined", async () => {
+  let calls = 0, started!: () => void;
+  const runningModel = new Promise<void>(done => { started = done; });
+  const provider: ModelProvider = {
+    id: "cancel-slot", getConfigIdentity: () => ({ implementation: "cancel-slot/v1" }), listModels: async () => [],
+    createClient: () => ({ async *generate(_request, signal): AsyncIterable<ModelEvent> {
+      if (++calls === 1) { yield* ScriptedModelProvider.toolCall("ask_user", { question: "Old pause", reason: "choice_required" }); return; }
+      started(); await new Promise<void>(done => { if (signal.aborted) done(); else signal.addEventListener("abort", () => done(), { once: true }); });
+    } }),
+  };
+  const stack = await setup({ provider });
+  const actor = await stack.harness.sessions.load(stack.id);
+  const waiting = await stack.harness.runtime.startTurn(stack.id, "Waiting turn");
+  expect((await actor.runTurn(waiting.id)).status).toBe("waiting_for_user");
+  // A real fresh followup wins the slot in the awaited RPC/result boundary.
+  // The Web command must not take back the slot to run the old paused turn.
+  const invoke = stack.host.rpc.invoke.bind(stack.host.rpc);
+  let nextId: string | undefined;
+  const spy = vi.spyOn(stack.host.rpc, "invoke").mockImplementation(async (method, params, context) => {
+    const result = await invoke(method, params, context);
+    if (method === "session.interrupt" && nextId === undefined) {
+      await actor.enqueueFollowup({ sessionId: stack.id, text: "A newer followup" });
+      await runningModel;
+      nextId = actor.status().activeTurn?.turnId;
+    }
+    return result;
+  });
+  try {
+    const result = await stack.command("/cancel");
+    expect(result).toMatchObject({ result: { kind: "error", text: expect.stringContaining("another turn was not interrupted") } });
+    expect(nextId).toBeDefined(); expect(nextId).not.toBe(waiting.id);
+    expect(actor.status().activeTurn?.turnId).toBe(nextId);
+    expect(await stack.harness.store.getTurn(waiting.id)).toMatchObject({ status: "waiting_for_user" });
+    expect(await stack.harness.inbox.listAll(stack.id)).toHaveLength(1);
+    expect(calls).toBe(2);
+  } finally { spy.mockRestore(); await actor.interrupt(); }
+});
+
+it("Web cancel refuses a recovered user pause with no genuine checkpoint", async () => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-cancel-parked-no-checkpoint-")));
+  cleanup.push(() => rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }));
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.toolCall("ask_user", { question: "Choose a target", reason: "choice_required" })]);
+  const config = { cwd: directory, dataDir: directory, profile: "interactive" as const, featureFlags: { checkpoint: false },
+    modelProvider: provider, model: { providerId: provider.id, modelId: "scripted-model" } };
+  const initial = await createHarness(config); cleanup.push(() => initial.close());
+  const owner = await initial.runtime.createSession({ agent: initial.agents[0]!, cwd: directory });
+  const turn = await initial.runtime.startTurn(owner.id, "Ask with checkpoint disabled");
+  const actor = await initial.sessions.load(owner.id);
+  expect((await actor.runTurn(turn.id)).status).toBe("waiting_for_user");
+  const ask = (await initial.askUserStore!.listPending(owner.id))[0]!;
+  await initial.close();
+  const reopened = await createHarness(config); cleanup.push(() => reopened.close());
+  const rpc = createRuntimeRpc(reopened.runtime, { sessions: reopened.sessions, sessionService: reopened.sessionService,
+    events: reopened.events, approvalStore: reopened.approvalStore });
+  const activity = createActivityService({ harness: reopened, rpc, cwd: directory, dataDir: directory,
+    ...createHostTools(reopened, directory, directory) });
+  cleanup.push(() => activity.close());
+  const result = await activity.call("commands/execute", { agentId: owner.id, line: "/cancel", submittedAttachments: [] }, new AbortController().signal);
+  expect(result).toMatchObject({ result: { kind: "error", text: expect.stringContaining("no intact question-pause checkpoint") } });
+  expect(await reopened.store.getTurn(turn.id)).toMatchObject({ status: "waiting_for_user" });
+  expect(await reopened.askUserStore!.get(ask.id)).toMatchObject({ status: "pending" });
+  const events = (await reopened.events.list(owner.id)).filter(event => event.turnId === turn.id);
+  expect(events.filter(event => event.type === "model.started")).toHaveLength(1);
+  expect(events.filter(event => event.type === "turn.cancelled" || event.type === "turn.failed")).toEqual([]);
 });
 
 it("official boot catalog DTOs use real native roles and validate the observed inspect directory", async () => {
