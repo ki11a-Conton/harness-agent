@@ -1,8 +1,14 @@
 import { once } from "node:events";
 import { connect } from "node:net";
+import { mkdtemp, rm, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import WebSocket from "ws";
 import { createHarness } from "@ar/harness";
+import { createRuntimeRpc } from "@ar/gateway";
+import { createHostTools } from "./host-tools.js";
+import { createSessionService } from "./session.js";
 import { ScriptedModelProvider } from "@ar/model";
 import { WebChannelAdapter } from "../adapter.js";
 import { SessionBindings } from "../bindings.js";
@@ -72,4 +78,78 @@ it("a peer that never answers its close handshake cannot hold WebServer shutdown
   try { await stack.server.stop(); expect(Date.now() - started).toBeLessThan(1000); }
   finally { socket.destroy(); }
   expect(stack.counts().serviceClosed).toBe(1);
+});
+
+it.each(["jsonl", "sqlite"] as const)("host shutdown drains an already disconnected real session waterfall before closing its stores (%s)", async dataStore => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-waterfall-retire-")));
+  cleanups.push(() => rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }));
+  const provider = new ScriptedModelProvider([]);
+  const base = await createHarness({ cwd: directory, dataDir: directory, dataStore, profile: "interactive",
+    modelProvider: provider, model: { providerId: provider.id, modelId: "shutdown-test" } });
+  cleanups.push(() => base.close());
+  const rpc = createRuntimeRpc(base.runtime, { sessions: base.sessions, sessionService: base.sessionService,
+    events: base.events, approvalStore: base.approvalStore });
+  const service = createSessionService({ harness: base, rpc, cwd: directory, dataDir: directory, pollDelayMs: 1,
+    ...createHostTools(base, directory, directory) });
+  const signal = new AbortController().signal;
+  const { sessionId } = await service.call("session/create", { request: {} }, signal) as { sessionId: string };
+  await service.call("session/rename", { request: { sessionId, title: "Durable summary source" } }, signal);
+  let entered!: () => void, release!: () => void, closing!: () => void, settled!: () => void;
+  let didEnter = false;
+  const reading = new Promise<void>(done => { entered = done; });
+  const held = new Promise<void>(done => { release = done; });
+  const closeEntered = new Promise<void>(done => { closing = done; });
+  const readSettled = new Promise<void>(done => { settled = done; });
+  const order: string[] = [];
+  const read = service.metadata.read.bind(service.metadata);
+  service.metadata.read = async id => {
+    if (id !== sessionId) return read(id);
+    didEnter = true; entered(); await held;
+    try {
+      const row = await read(id);
+      expect(row.title).toBe("Durable summary source"); order.push("read-settled");
+      return row;
+    } finally { settled(); }
+  };
+  const server = new WebServer({ adapter: new WebChannelAdapter(), bindings: new SessionBindings(), events: base.events, store: base.store,
+    approvalStore: base.approvalStore, deepseekServices: [{ ...service, async close() {
+      closing(); await service.close(); order.push("service-closed");
+    } }], host: "127.0.0.1", port: 0 });
+  const { port } = await server.start(); cleanups.push(() => server.stop());
+  const first = new WebSocket(`ws://127.0.0.1:${port}/api/deepseek/socket`); await once(first, "open");
+  first.send(JSON.stringify({ type: "request", id: "waterfall_drain_request_012345", route: "open",
+    body: { endpoint: "$events", args: {}, streamId: "waterfall_drain_stream_012345" } }));
+  let second: WebSocket | undefined, stopping: Promise<void> | undefined;
+  try {
+    await reading;
+    const disconnected = once(first, "close"); first.close(); await disconnected;
+    // A stale tab's drainage must not close the shared session service or the
+    // other tab. The latter can still perform an actual ordinary Remote call.
+    second = new WebSocket(`ws://127.0.0.1:${port}/api/deepseek/socket`); await once(second, "open");
+    second.send(JSON.stringify({ type: "request", id: "waterfall_other_call_012345", route: "call",
+      body: { endpoint: "session/canOpenWorkspacePath", args: {}, requestId: "waterfall_other_rpc_012345" } }));
+    expect(JSON.parse(String((await once(second, "message"))[0]))).toMatchObject({ type: "result", status: 200, value: { ok: true, value: false } });
+    const paused = service.stream("$events", {}, signal)[Symbol.asyncIterator]();
+    expect((await paused.next()).value).toMatchObject({ type: "ready" });
+    stopping = server.stop(); await closeEntered;
+    await expect(service.call("session/canOpenWorkspacePath", {}, signal)).rejects.toMatchObject({ code: "gateway/cancelled" });
+    // Neither a successful cancellation nor reader disconnection proves that
+    // the already-admitted asynchronous storage operation has completed.
+    await new Promise(done => setTimeout(done, 25));
+    expect([...order]).toEqual([]);
+    release(); await stopping;
+    expect(order).toEqual(["read-settled", "service-closed"]);
+    expect((await paused.next()).done).toBe(true);
+    await expect(service.stream("$events", {}, signal)[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: "gateway/cancelled" });
+    expect(await read(sessionId)).toMatchObject({ title: "Durable summary source" });
+    await base.close();
+    const reopened = await createHarness({ cwd: directory, dataDir: directory, dataStore, profile: "interactive",
+      modelProvider: provider, model: { providerId: provider.id, modelId: "shutdown-test" } });
+    try { expect(await reopened.store.getSession(sessionId as import("@ar/contracts").SessionId)).toBeDefined(); }
+    finally { await reopened.close(); }
+  } finally {
+    release(); first.terminate(); second?.terminate();
+    if (didEnter) await readSettled;
+    await (stopping ?? server.stop());
+  }
 });
