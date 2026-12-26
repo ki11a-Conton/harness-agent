@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { dirname, join, resolve } from "node:path";
 const roots = process.argv.slice(2); assert.equal(roots.length, 2);
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|systemroot|windir|comspec|pathext|temp|tmp|tmpdir)$/i.test(k)));
@@ -15,7 +15,7 @@ const original = "exports.total = n => n * 10;\n";
 const manifest = (name, dependencies = {}) => JSON.stringify({ name, main: "src/index.cjs", scripts: { test: "node verify.cjs" }, dependencies });
 const verifier = amount => "const assert = require('node:assert/strict');\nconst { total } = require('../math/src/index.cjs');\nassert.equal(total(" + amount + "), " + (amount * 20) + ");\n";
 async function replay(root, arm, mode) {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "package-focus-")));
+  const dir = await realpath(await createAuditWorkspace({ prefix: "package-focus-" }));
   const cwd = join(dir, "project");
   const dense = mode !== "small";
   const fixtures = {

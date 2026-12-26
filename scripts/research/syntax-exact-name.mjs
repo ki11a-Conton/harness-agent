@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -53,7 +53,7 @@ function decide(run,body){
   return [];
 }
 async function probe(root, dense, deny = false) {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "syntax-exact-name-")));
+  const dir = await realpath(await createAuditWorkspace({ prefix: "syntax-exact-name-" }));
   const project = join(dir, "project");
   const run = { dense, deny, phase:"discover", discoveryBytes:0, tools:[], requests:0 };
   let failure;
@@ -93,7 +93,7 @@ async function probe(root, dense, deny = false) {
       OPENAI_BASE_URL: "http://127.0.0.1:" + server.address().port + "/v1", OPENAI_MAX_PROVIDER_RETRIES: "0",
       HARNESS_AGENT_PROMPT: "coding-v2", HARNESS_MEMORY: "0",
     };
-    const args = [join(root, "apps/cli/dist/main.js"), "--data-dir", join(dir, "state"), "run", project, goal, "--verify", "node verify.cjs"];
+    const args = [join(root, "apps/cli/dist/main.js"), "--data-dir", join(dir, "data"), "run", project, goal, "--verify", "node verify.cjs"];
     await new Promise((ok, reject) => {
       const child = execFile(process.execPath, args, { cwd: dir, env, timeout: 60000 }, (err, stdout, stderr) => {
         if (failure) return reject(failure);

@@ -50,6 +50,19 @@ it("selects the closest observed manifest and preserves the original package-man
   ], sourceFilesChecked: ["package.json", nearest] });
   expect(JSON.stringify(focused)).not.toMatch(/wrong\.cjs|unrelated\.cjs/);
 });
+it("applies the kind filter inside the observed package before the output cap", async () => {
+  await fixture();
+  const scripts = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`build:${i}`, "node build.cjs"]));
+  await write(nearest, JSON.stringify({ name: "web", scripts: { ...scripts, test: "node verify.cjs" } }));
+  const { run } = setup();
+  const result = await run({ forSourceFile: sourceFile, kind: "test", includeInvocations: true });
+  expect(result.output).toMatchObject({
+    sourceSelection: { file: sourceFile, packageFile: nearest, resolved: true },
+    kindSelection: { kind: "test", matchedCommands: 1, excludedCommands: 65, omittedCommands: 0 },
+    discovered: [{ command: "node verify.cjs", invocation: { cwd: join(root, "packages/web") } }],
+    summary: { test: "node verify.cjs" },
+  });
+});
 it("uses the explicitly selected discovery root and supports standalone nested packages without fabricating root observations", async () => {
   await fixture(); const { run } = setup();
   const scoped = (await run({ path: "packages/web", forSourceFile: "src/sub/index.cjs" })).output;

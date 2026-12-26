@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { dirname, join, resolve } from "node:path";
 const roots = process.argv.slice(2, 4); assert.equal(roots.length, 2);
 const modes = process.argv.length > 4 ? process.argv.slice(4) : ["dense", "small", "explicit", "nohint", "default", "wrong", "deny"];
@@ -17,7 +17,7 @@ const targets = ["tests/current-b/flow.test.cjs", "tests/current-a/flow.test.cjs
 const testCode = amount => "// CURRENT RATE assertion\nconst test = require('node:test'); const assert = require('node:assert/strict');\nconst { rate } = require('../../rates.cjs');\ntest('rate contract " + amount + "', () => assert.equal(rate(" + amount + "), " + (amount * 2) + "));\n";
 const decoyCode = index => "// ARCHIVED unrelated test, not the current rate contract\nconst test = require('node:test'); const assert = require('node:assert/strict');\ntest('archived " + index + "', () => assert.equal(" + index + ", " + index + "));\n";
 async function replay(root, arm, mode) {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "verification-multi-focus-")));
+  const dir = await realpath(await createAuditWorkspace({ prefix: "verification-multi-focus-" }));
   const cwd = join(dir, "project");
   const dense = mode !== "small";
   const fixtures = {

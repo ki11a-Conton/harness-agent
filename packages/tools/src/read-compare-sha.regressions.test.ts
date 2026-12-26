@@ -41,7 +41,7 @@ it("does not rely on unchanged size or decoded text", async () => {
 it.each([
  {versioned:false}, {compareSha256:"bad"}, {anchor:"hello"}, {anchors:["hello","world"]}, {ranges:[{startLine:1,endLine:1}]},
  {scopeLine:1}, {scopeSymbol:"foo"}, {scopeSymbols:["foo","bar"]}, {maxBytes:100},
- {offset:1}, {limit:2}, {scan:"window" as const}, {anchors:["hello","world"]} as Partial<ReadFileInput>,
+ {offset:1}, {limit:2}, {scan:"window" as const}, {tailLines:2},
 ])("rejects selectors and invalid digest %j",async input => {
   const f=await fixture(); const result=await f.read(input); expect(result.status).toBe("failed");
   expect(result.error?.code).toBe("TOOL_SCHEMA_ERROR"); expect(result.output).toBeUndefined();
