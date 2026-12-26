@@ -310,13 +310,10 @@ describe("managed commands through real permission/sandbox/executor", () => {
     await f.start(
       "const fs=require('node:fs');fs.writeFileSync('started','1');setTimeout(()=>fs.writeFileSync('late','bad'),700)",
     );
-    for (
-      let i = 0;
-      i < 60 && !(await readFile(join(f.cwd, "started")).catch(() => null));
-      i++
-    )
-      await delay(25);
-    expect(await readFile(join(f.cwd, "started"), "utf8")).toBe("1");
+    await expect.poll(
+      () => readFile(join(f.cwd, "started"), "utf8").catch(() => null),
+      { timeout: 1500, interval: 25 },
+    ).toBe("1");
     f.controller.abort();
     await f.managed.close();
     await delay(800);
@@ -627,14 +624,10 @@ it("explicit cancel of an actual service-like job settles before acknowledging d
   const code =
     "const fs=require('node:fs');require('node:child_process').spawn(process.execPath,['-e',\"setTimeout(()=>require('node:fs').writeFileSync('descendant-late','bad'),850)\"],{stdio:'inherit'});fs.writeFileSync('service-ready','1');setTimeout(()=>{},5000)";
   const id = (await f.start(code)).output.jobId;
-  for (
-    let i = 0;
-    i < 100 &&
-    !(await readFile(join(f.cwd, "service-ready")).catch(() => null));
-    i++
-  )
-    await delay(25);
-  expect(await readFile(join(f.cwd, "service-ready"), "utf8")).toBe("1");
+  await expect.poll(
+    () => readFile(join(f.cwd, "service-ready"), "utf8").catch(() => null),
+    { timeout: 2500, interval: 25 },
+  ).toBe("1");
   expect((await f.call("exec_cancel", { jobId: id })).output.state).toBe(
     "cancelled",
   );
