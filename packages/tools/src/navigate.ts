@@ -504,6 +504,8 @@ export interface RepoTreeInput {
   depth?: number;
   depthBase?: "workspace" | "scope";
   traversal?: "depth-first" | "breadth-first";
+  /** Directory orientation only; regular files do not consume the result cap. */
+  entryType?: "directories";
   maxEntries?: number;
   signal?: AbortSignal;
   /** Caller-owned diagnostics; the utility's legacy array shape is unchanged. */
@@ -517,11 +519,19 @@ export interface RepoTreeSummary {
   unreadableDirectories: number;
   unrepresentableEntries?: number;
   unavailableScope: boolean;
+  /** Completeness of explicit directory-only projection, never a file inventory. */
+  entryType?: "directories";
+  entriesScanned?: number;
+  entryScanLimitReached?: true;
 }
 
 export function createRepoTreeSummary(): RepoTreeSummary {
   return { complete: true, limitReached: false, depthLimitReached: false, unreadableDirectories: 0, unavailableScope: false };
 }
+
+// File-only entries are not returned in directory-only mode, but still cost
+// scan work. Bound all examined entries across traversed directories.
+const DIRECTORY_TREE_SCAN_LIMIT = 8192;
 
 /** Nested directory/file tree of the repo (for orientation / repo map). */
 export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
@@ -536,6 +546,17 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
   const summary = input.summary ?? createRepoTreeSummary();
   const out: RepoTreeEntry[] = [];
   const breadthFirst = input.traversal === "breadth-first";
+  const directoriesOnly = input.entryType === "directories";
+  if (directoriesOnly) {
+    summary.entryType = "directories";
+    summary.entriesScanned = 0;
+  }
+  function reachedScanLimit(): boolean {
+    if (!directoriesOnly || summary.entriesScanned! < DIRECTORY_TREE_SCAN_LIMIT) return false;
+    summary.complete = false;
+    summary.entryScanLimitReached = true;
+    return true;
+  }
   const queuedDirectories: string[] = [];
 
   // Preserve the old subpath output's ancestors, but verify real directories
@@ -592,11 +613,12 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
 
   async function visit(relDir: string): Promise<boolean> {
     input.signal?.throwIfAborted();
+    if (reachedScanLimit()) return false;
     // An explicitly selected ignored directory remains selectable, as before.
     // Queued children were normal directories when their parent was listed,
     // but may have changed in the meantime. Revalidate all descendants before
     // the deferred read so a discovered symlink replacement is not followed.
-    if (breadthFirst && relDir !== ".") {
+    if ((breadthFirst || directoriesOnly) && relDir !== ".") {
       const scope = await resolveSearchScope(base, relDir, new Set<string>());
       input.signal?.throwIfAborted();
       if (scope?.type !== "directory") {
@@ -618,6 +640,13 @@ export async function repoTree(input: RepoTreeInput): Promise<RepoTreeEntry[]> {
     if (breadthFirst) entries.sort((a, b) => Buffer.compare(a.name, b.name));
     for (const entry of entries) {
       input.signal?.throwIfAborted();
+      if (reachedScanLimit()) return false;
+      if (directoriesOnly) {
+        summary.entriesScanned! += 1;
+        // Ignore filenames entirely; excluded file names cannot make a
+        // directory-only projection incomplete, but count against scan work.
+        if (!entry.isDirectory()) continue;
+      }
       if (!entry.isDirectory() && !entry.isFile()) continue;
       const name = directoryEntryName(entry.name);
       if (name === undefined) { markUnrepresentableEntry(summary); continue; }
