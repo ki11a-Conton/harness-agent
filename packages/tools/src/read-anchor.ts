@@ -80,3 +80,52 @@ export async function readAnchorFromHandle(handle: FileHandle, expectedBytes: nu
   return { sha256: fileSha256(bytes), bytes: expectedBytes, anchorStartLine: hit + 1, anchorEndLine: hit + wanted.length,
     startLine: start + 1, endLine: end, content: excerpt(start, end) };
 }
+
+/** A single, versioned preflight for disjoint exact edit blocks. The range
+ * positions are in request order; excerpts are in source order. No partial
+ * receipt can imply that a missing/ambiguous later anchor was established. */
+export interface AnchorBatchExcerpt {
+  sha256: string;
+  bytes: number;
+  anchors: LineRange[];
+  ranges: Array<LineRange & { content: string }>;
+}
+
+export function validReadAnchors(anchors: unknown): anchors is string[] {
+  return Array.isArray(anchors) && anchors.length >= 2 && anchors.length <= 8
+    && anchors.every(a => typeof a === "string" && validReadAnchor(a))
+    && new Set(anchors.map(a => a.replace(/\r\n/g, "\n").replace(/\n$/, ""))).size === anchors.length;
+}
+
+export async function readAnchorsFromHandle(handle: FileHandle, expectedBytes: number, signal: AbortSignal,
+  anchors: readonly string[], maxBytes = DEFAULT_READ_BYTES): Promise<AnchorBatchExcerpt> {
+  const { bytes, raw, line, finalLf, excerpt } = await readSourceLines(handle, expectedBytes, signal, "anchor");
+  const matches: LineRange[] = [];
+  for (const anchor of anchors) {
+    const wanted = anchor.replace(/\r\n/g, "\n").split("\n");
+    if (anchor.endsWith("\n")) wanted.pop();
+    const eligible = raw.length - Number(anchor.endsWith("\n") && !finalLf);
+    let hit: number | undefined;
+    for (let i = 0; i + wanted.length <= eligible; i++) {
+      signal.throwIfAborted();
+      if (!wanted.every((value, j) => {
+        const actual = line(i + j);
+        return i + j === 0 && !value.startsWith("\ufeff") ? actual.replace(/^\ufeff/, "") === value : actual === value;
+      })) continue;
+      if (hit !== undefined) throw new Error("Anchor batch is ambiguous at index " + matches.length + "; inspect that anchor individually.");
+      hit = i;
+    }
+    if (hit === undefined) throw new Error("Anchor batch not found at index " + matches.length + "; inspect that anchor individually.");
+    const range = { startLine: hit + 1, endLine: hit + wanted.length };
+    if (matches.some(other => range.startLine <= other.endLine && other.startLine <= range.endLine))
+      throw new Error("Anchor batch requires disjoint matches; overlapping anchors cannot be edited together.");
+    matches.push(range);
+  }
+  const ranges = [...matches].sort((a, b) => a.startLine - b.startLine).map(range => ({
+    ...range, content: excerpt(range.startLine - 1, range.endLine),
+  }));
+  if (ranges.reduce((sum, range) => sum + Buffer.byteLength(range.content), 0) > maxBytes)
+    throw new Error("Anchor batch exceeds maxBytes; narrow anchors or increase the budget.");
+  signal.throwIfAborted();
+  return { sha256: fileSha256(bytes), bytes: expectedBytes, anchors: matches, ranges };
+}
