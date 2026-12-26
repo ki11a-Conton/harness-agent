@@ -2,7 +2,7 @@ import { z } from "zod";
 import { resolve } from "node:path";
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@ar/contracts";
 import { errorInfo } from "@ar/contracts";
-import { discoverCommands, summarize, type CommandDiscoveryResult } from "../command-discovery.js";
+import { discoverCommands, summarize, type CommandDiscoveryResult, type DiscoveredKind } from "../command-discovery.js";
 
 /**
  * P2-31 discover_commands tool. Read-only; policy (permission + sandbox path
@@ -15,6 +15,7 @@ export interface DiscoverCommandsToolInput {
   path?: string;
   packageFile?: string;
   scriptName?: string;
+  kind?: DiscoveredKind;
   includeInvocations?: boolean;
 }
 
@@ -28,9 +29,12 @@ const inputSchema = z.object({
     .describe("Only scripts from this exact manifest relative to path (apps/web/package.json). Keeps workspace runner evidence; check packageSelection.resolved and omittedCommands."),
   scriptName: z.string().min(1).max(128).refine(name => /^[A-Za-z0-9]/u.test(name) && !/[^A-Za-z0-9_.:-]/u.test(name), "Expected an exact safe script key.").optional()
     .describe("Requires packageFile. Select an exact recognized verification/build script name before the 60-command limit; check scriptSelection.resolved. No wildcard or command execution."),
+  kind: z.enum(["test", "build", "lint", "typecheck", "check", "verify"]).optional().describe(
+    "Select one classified command kind before the 60-candidate output limit. Counts cover existing bounded discovery candidates only; no hits is not proof of absence. Omit scriptName."),
   includeInvocations: z.boolean().optional().describe("Add exec {command,args,cwd} for Make targets and scripts with a known runner to preserve dependencies and lifecycle."),
 }).refine(input => input.scriptName === undefined || input.packageFile !== undefined,
-  { message: "scriptName requires packageFile." });
+  { message: "scriptName requires packageFile." })
+  .refine(input => input.kind === undefined || input.scriptName === undefined, { message: "kind cannot be combined with scriptName." });
 
 export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, CommandDiscoveryResult & { summary: Partial<Record<string, string>> }> = {
   name: "discover_commands",
@@ -53,7 +57,7 @@ export const discoverCommandsTool: ToolDefinition<DiscoverCommandsToolInput, Com
     try {
       const root = resolve(context.cwd, input.path ?? ".");
       const result = await discoverCommands(root, {
-        includeInvocations: input.includeInvocations === true, packageFile: input.packageFile, scriptName: input.scriptName, signal: context.signal,
+        includeInvocations: input.includeInvocations === true, packageFile: input.packageFile, scriptName: input.scriptName, kind: input.kind, signal: context.signal,
       });
       context.signal.throwIfAborted();
       return {
