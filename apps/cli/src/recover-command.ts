@@ -4,6 +4,7 @@ import type {
   CheckpointStore,
   SessionStore,
 } from "@ar/contracts";
+import { terminalInlineText } from "./terminal-text.js";
 
 /**
  * P12-3: `agent recover list` — startup recovery scan. Reports unfinished
@@ -94,8 +95,7 @@ export async function recoverListCmd(deps: {
     // The persisted model question is untrusted terminal text. Keep this
     // preview on a single line, including CR/LF and tabs, so it cannot forge
     // scan rows or invoke terminal controls. Do not mutate the scan or store.
-    const preview = Array.from(ask.question.slice(0, 120)).slice(0, 60).join("")
-      .replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, ch => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
+    const preview = terminalInlineText(Array.from(ask.question.slice(0, 120)).slice(0, 60).join(""));
     lines.push(`    - ${ask.askId}: ${preview}`);
   }
   lines.push(`  orphan child sessions: ${scan.orphanChildren.length}`);

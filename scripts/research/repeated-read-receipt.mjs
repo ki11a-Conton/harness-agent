@@ -2,15 +2,15 @@
 import assert from "node:assert/strict";
 import {spawn,spawnSync} from "node:child_process";
 import {once} from "node:events";
-import {mkdtemp,readFile,realpath,rm,writeFile} from "node:fs/promises";
+import {readFile,realpath,rm,writeFile} from "node:fs/promises";
 import {createServer} from "node:http";
-import {tmpdir} from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import {join,resolve} from "node:path";
 const roots=process.argv.slice(2);
 assert.equal(roots.length,2);
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(path|systemroot|windir|comspec|pathext|temp|tmp|tmpdir)$/i.test(k)));
 async function replay(root,arm,mode){
-  const cwd=await realpath(await mkdtemp(join(tmpdir(),"repeated-read-")));
+  const cwd=await realpath(await createAuditWorkspace({ prefix: "repeated-read-" }));
   const path="rates.cjs";
   const original="exports.local = () => 500;\n"+(mode==="small"?"// tiny\n":"// unchanged discount policy\n".repeat(300))+"exports.other = () => 9;\n";
   const external=mode==="changed"?original.replace("other = () => 9","other = () => 8"):original;

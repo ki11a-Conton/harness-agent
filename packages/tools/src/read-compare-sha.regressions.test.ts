@@ -39,7 +39,7 @@ it("does not rely on unchanged size or decoded text", async () => {
   expect((await f.read()).output).toEqual({path:f.path,content:"�",sha256:hash(Buffer.from([0xfe])),bytes:1,unchanged:false});
 });
 it.each([
- {versioned:false}, {compareSha256:"bad"}, {anchor:"hello"}, {ranges:[{startLine:1,endLine:1}]},
+ {versioned:false}, {compareSha256:"bad"}, {anchor:"hello"}, {anchors:["hello","world"]}, {ranges:[{startLine:1,endLine:1}]},
  {scopeLine:1}, {scopeSymbol:"foo"}, {scopeSymbols:["foo","bar"]}, {maxBytes:100},
  {offset:1}, {limit:2}, {scan:"window" as const}, {anchors:["hello","world"]} as Partial<ReadFileInput>,
 ])("rejects selectors and invalid digest %j",async input => {

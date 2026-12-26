@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -52,7 +52,7 @@ function decide(run, body) {
 }
 
 async function probe(root,dense,deny=false) {
-  const dir=await realpath(await mkdtemp(join(tmpdir(),"env-selection-")));
+  const dir=await realpath(await createAuditWorkspace({ prefix: "env-selection-" }));
   const project=join(dir,"project");
   const binary=dense?"git":process.execPath;
   const run={dense,deny,phase:"discover",tools:[],requests:0,runtime:dense?"git":"node",
@@ -81,7 +81,7 @@ async function probe(root,dense,deny=false) {
     await new Promise((ok,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",ok);});
     const env={PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,OPENAI_MODEL:"local-fixture",OPENAI_API_KEY:"offline",
       OPENAI_BASE_URL:"http://127.0.0.1:"+server.address().port+"/v1",OPENAI_MAX_PROVIDER_RETRIES:"0",HARNESS_AGENT_PROMPT:"coding-v2",HARNESS_MEMORY:"0"};
-    const args=[join(root,"apps/cli/dist/main.js"),"--data-dir",join(dir,"state"),"run",project,
+    const args=[join(root,"apps/cli/dist/main.js"),"--data-dir",join(dir,"data"),"run",project,
       "Update version.txt with the exact measured "+run.runtime+" version from env_snapshot. Preserve verifier. Verify.","--verify","node verify.cjs"];
     await new Promise((ok,reject)=>{
       const child=execFile(process.execPath,args,{cwd:dir,env,timeout:60000},(err,stdout,stderr)=>{
