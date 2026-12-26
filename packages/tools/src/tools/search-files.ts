@@ -13,11 +13,21 @@ export interface SearchFilesInput {
   path?: string;
   maxResults?: number;
   excludeGlobs?: string[];
+  /** Additional positive globs, combined by union under one search scope and result cap. */
+  additionalPatterns?: string[];
   /** Include whether the selected scan finished before its result bound. */
   includeSummary?: boolean;
 }
 
 const EXCLUSION_MODE_ERROR = "excludeGlobs requires mode=glob.";
+
+const UNION_MODE_ERROR = "additionalPatterns requires glob mode and 1–7 additional nonempty globs (each pattern up to 256 characters).";
+function validUnionMode(input: SearchFilesInput): boolean {
+  return input.additionalPatterns === undefined || ((input.mode ?? "glob") === "glob" &&
+    typeof input.pattern === "string" && input.pattern.length > 0 && input.pattern.length <= 256 &&
+    Array.isArray(input.additionalPatterns) && input.additionalPatterns.length >= 1 && input.additionalPatterns.length <= 7 &&
+    input.additionalPatterns.every(p => typeof p === "string" && p.length > 0 && p.length <= 256));
+}
 
 function validExclusionMode(input: SearchFilesInput): boolean {
   return input.excludeGlobs === undefined || (input.mode ?? "glob") === "glob";
@@ -61,15 +71,17 @@ function directoryFilter(pattern: string): ((relativePath: string) => boolean) |
  */
 export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput> = {
   name: "search_files",
-  description: "Recursively find files matching a glob pattern (e.g. **/*.ts), capped at maxResults (default 1000). Paths are relative to the session cwd. Use includeSummary=true before claiming completeness or absence: {summary,hits} reports whether enumeration finished. Legacy arrays are bounded positive evidence only. excludeGlobs skips matches before the result limit and returns {summary,hits}; completeness is for the filtered scope. For a misspelled basename use mode=similar and path=its parent directory. This ranks regular sibling files, examines up to 4096 entries and returns {summary,hits} (default 5). entryLimitReached marks a partial directory scan; limitReached marks omitted candidates.",
+  description: "Recursively find files matching a glob pattern (e.g. **/*.ts), capped at maxResults (default 1000). Paths are relative to the session cwd. Use includeSummary=true before claiming completeness or absence: {summary,hits} reports whether enumeration finished. Legacy arrays are bounded positive evidence only. excludeGlobs skips matches before the result limit and returns {summary,hits}; completeness is for the filtered scope. Use additionalPatterns for a deduplicated union of up to eight positive globs, under one result cap and scope. ExcludeGlobs still wins. For a misspelled basename use mode=similar and path=its parent directory. This ranks regular sibling files, examines up to 4096 entries and returns {summary,hits} (default 5). entryLimitReached marks a partial directory scan; limitReached marks omitted candidates.",
   inputSchema: z.object({
     pattern: z.string().min(1).describe("Match a basename at any depth (*.ts) or a path relative to the selected directory (./*.ts for its immediate children)."),
     mode: z.enum(["glob", "similar", "fuzzy"]).optional().describe("Default glob. similar: typo in one basename, path=parent (4096 entries). fuzzy: ordered case-insensitive path fragments across directories, e.g. invoice fee (no globs, 128 UTF-16 units, 8192 entries, maxResults<=50)."),
     path: z.string().optional(),
+    additionalPatterns: z.array(z.string().min(1).max(256)).min(1).max(7).optional().describe("Glob mode only. Additional positive patterns combined by OR with pattern; one traversal, deduplicated {summary,hits}, shared maxResults. A partial union cannot establish absence."),
     excludeGlobs: z.array(z.string().min(1).max(256)).min(1).max(8).optional().describe("Glob mode only. Exclude basenames or paths relative to the selected directory before collecting hits, e.g. *.test.ts or **/generated/**. Returns excludedFiles and excludedDirectories in summary."),
     maxResults: z.number().int().positive().max(10_000).optional(),
     includeSummary: z.boolean().optional().describe("Return readable matches with complete, limitReached, and counts for unreadable directories or names that cannot be represented as UTF-8."),
-  }).refine(validExclusionMode, { message: EXCLUSION_MODE_ERROR }),
+  }).refine(validExclusionMode, { message: EXCLUSION_MODE_ERROR })
+    .refine(validUnionMode, { message: UNION_MODE_ERROR }),
   risk: "readonly",
   metadata: {
     name: "search_files",
@@ -87,6 +99,7 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
     if (!validExclusionMode(input)) {
       return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", EXCLUSION_MODE_ERROR) };
     }
+    if (!validUnionMode(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", UNION_MODE_ERROR) };
     try {
       const { readdir } = await import("node:fs/promises");
       const { join, relative, resolve, sep } = await import("node:path");
@@ -112,12 +125,15 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
       }
       const hits: string[] = [];
 
-      const pattern = normalizePath(input.pattern);
-      const wantBasename = !pattern.includes("/");
-      const dotPrefix = pattern.startsWith("./") ? "./" : "";
-      const includeDirectory = directoryFilter(pattern);
+      // Pattern semantics stay identical to independent calls, but entries
+      // are visited once and overlapping positive globs cannot duplicate a hit.
+      const patterns = [input.pattern, ...(input.additionalPatterns ?? [])].map(raw => {
+        const pattern = normalizePath(raw);
+        return { pattern, wantBasename: !pattern.includes("/"),
+          dotPrefix: pattern.startsWith("./") ? "./" : "", includeDirectory: directoryFilter(pattern) };
+      });
       const exclusions = input.excludeGlobs?.map(searchGlob);
-      const detailed = !!input.includeSummary || exclusions !== undefined;
+      const detailed = !!input.includeSummary || exclusions !== undefined || input.additionalPatterns !== undefined;
       let excludedDirectories = 0;
       let excludedFiles = 0;
       let unreadableDirectories = 0;
@@ -142,7 +158,7 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
           const abs = join(dir, base);
           const rel = relative(root, abs).split(sep).join("/");
           if (entry.isDirectory()) {
-            if (includeDirectory?.(rel) === false) continue;
+            if (!patterns.some(pattern => pattern.includeDirectory?.(rel) !== false)) continue;
             if (exclusions?.some(glob => glob.excludesTree(rel + "/"))) {
               excludedDirectories++;
               continue;
@@ -150,8 +166,8 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
             const ok = await walk(abs);
             if (!ok) return false;
           } else if (entry.isFile() || entry.isSymbolicLink()) {
-            const candidate = wantBasename ? base : dotPrefix + rel;
-            if (matchNormalizedSearchGlob(pattern, candidate)) {
+            if (patterns.some(({ pattern, wantBasename, dotPrefix }) =>
+              matchNormalizedSearchGlob(pattern, wantBasename ? base : dotPrefix + rel))) {
               if (exclusions?.some(glob => glob.matches(rel, base))) {
                 excludedFiles++;
                 continue;
@@ -177,7 +193,7 @@ export const searchFilesTool: ToolDefinition<SearchFilesInput, FileSearchOutput>
         status: "success",
         output: detailed ? { summary, hits } : hits,
         metadata: { ...summary },
-        evidence: [{ type: "file", description: `search_files: ${hits.length} match(es) for ${input.pattern}${exclusions ? " (excludeGlobs filter)" : ""}`, source: input.pattern, timestamp: Date.now() }],
+        evidence: [{ type: "file", description: `search_files: ${hits.length} match(es) for ${input.pattern}${input.additionalPatterns !== undefined ? " (additionalPatterns union)" : ""}${exclusions ? " (excludeGlobs filter)" : ""}`, source: input.pattern, timestamp: Date.now() }],
       };
     } catch (err) {
       if (context.signal.aborted) return { status: "cancelled" };
