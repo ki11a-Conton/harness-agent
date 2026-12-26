@@ -1513,7 +1513,7 @@ export class AgentRuntime {
             const result = await this.modelCallController.callModelWithRetry(summaryCtx, client,
               [...request.messages], request.system ?? "", working, state, toolLedger,
               lastReportTokens, true, budget, preparationStep, { maxTokens });
-            const duration = budget.onDurationCheck();
+            const duration = result.status === "duration_limit" ? result.breach : budget.onDurationCheck();
             if (result.status !== "completed") {
               if (duration) { await this.emit(sessionId, "run.limit_reached", { ...duration }, turnId); return { limit: duration }; }
               const spent = budget.snapshot();
@@ -1564,6 +1564,13 @@ export class AgentRuntime {
 
         if (modelResult.status === "cancelled") {
           return await this.recoveryController.finishTurn(ctx, "cancelled", state, working, undefined, "cancelled", toolLedger);
+        }
+        if (modelResult.status === "duration_limit") {
+          if (signal.aborted) return await this.recoveryController.finishTurn(ctx, "cancelled", state, working, undefined, "cancelled", toolLedger);
+          const breach = modelResult.breach;
+          await this.emit(sessionId, "run.limit_reached", { ...breach }, turnId);
+          return await this.recoveryController.finishTurn(ctx, "failed", state, working,
+            errorInfo("RESOURCE_LIMIT", `maxDurationMs (${breach.allowed}ms) exceeded after ${breach.used}ms`), "time_limit", toolLedger);
         }
         if (modelResult.status === "failed") {
           return await this.recoveryController.finishTurn(ctx, "failed", state, working, modelResult.error, "model_error", toolLedger);

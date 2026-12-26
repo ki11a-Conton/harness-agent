@@ -568,6 +568,7 @@ export type ModelCallResult =
       reactiveCompacted: boolean;
     }
   | { status: "cancelled" }
+  | { status: "duration_limit"; breach: import("@ar/contracts").LimitBreach }
   | { status: "failed"; error: ReturnType<typeof errorInfo> }
   | {
       /** P23-6: the model-visible world changed (reactive compaction of a
