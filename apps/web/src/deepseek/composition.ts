@@ -214,7 +214,7 @@ export async function createDeepseekComposition(base: Harness, dataDir?: string,
   let deliverables!: ReturnType<typeof createDeliverablesService>;
   const sessionHost = { harness, cwd, dataDir, rpc: owners.rpcFacade, ...tools,
     withSessionLock: owners.withSessionLock,
-    beforePrompt: (id: string, requestId: string) => controls?.beforePrompt(id, requestId) ?? Promise.resolve(),
+    beforePrompt: (id: string, requestId: string, admission: import("./session.js").PromptAdmission) => controls?.beforePrompt(id, requestId, admission) ?? Promise.resolve(),
     resolveWorkspace: (id: string, signal: AbortSignal) => workspace.workspace(id, signal),
     createSession: async (workspaceId, signal) => {
       const session = await owners.createSession(workspaceId, signal);

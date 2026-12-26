@@ -4,7 +4,7 @@ import { newEventId, type AgentEvent, type ModelRequest, type SessionId, type To
 import type { Harness } from "@ar/harness";
 import { fail, keys, object, string } from "./events.js";
 import { createSessionMetadataStore, type SessionMetadata } from "./metadata.js";
-import { sessionMetadataTool, type SessionHost } from "./session.js";
+import { sessionMetadataTool, type SessionHost, type PromptAdmission } from "./session.js";
 import { controlsSchema, defaultControls, permissionPresets, type Goal, type SessionControls } from "./controls-state.js";
 
 interface ControlsHost extends SessionHost {
@@ -18,6 +18,9 @@ const signal = () => new AbortController().signal;
 // Retain legacy revision-number claims on restart. New round claims use a
 // separate namespace so they cannot collide with a legacy numeric receipt.
 const isGoalRequestId = (id: string) => /^goal-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-(?:round-)?[1-9]\d*$/u.test(id);
+
+const isPlanRequestId = (id: string) => /^plan-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(id);
+const planApprovalPrompt = (content: string) => `I approve this plan. Implement it and verify the result:\n${content}`;
 
 const goalPromptIdsOf = (receipts: SessionMetadata["requests"]) =>
   new Set(Object.entries(receipts).filter(([requestId]) => isGoalRequestId(requestId)).map(([, receipt]) => receipt.promptId));
@@ -261,19 +264,37 @@ export function createControlsService(host: ControlsHost) {
       }
     });
     if (approved !== undefined) {
-      await host.submitPrompt({ sessionId: id, requestId: approvedRequestId!, mode: "queue", content: [{ type: "text", text: `I approve this plan. Implement it and verify the result:\n${approved}` }] }, abort);
+      await host.submitPrompt({ sessionId: id, requestId: approvedRequestId!, mode: "queue", content: [{ type: "text", text: planApprovalPrompt(approved) }] }, abort);
       await serial(id, async () => { if ((await read(id)).plan.requestId === approvedRequestId) await write(id, data => { data.plan.admitted = true; }); });
     }
     return name === "permission" ? "Session permission saved." : approved === undefined ? "Plan mode saved; unapproved plans cannot change project state." : "Plan approved and execution queued.";
   }
-  /** Admission guard runs under the SAME owner lock as pause/edit/clear. */
-  async function beforePrompt(id: string, requestId: string) {
+  /** Admission guard runs under the SAME owner lock as pause/edit/clear
+   * and plan-mode revision changes. Already-admitted receipts are handled
+   * before this guard, so acknowledging an old receipt cannot start work. */
+  async function beforePrompt(id: string, requestId: string, admission: PromptAdmission) {
     if (closed) fail("gateway/cancelled", "Session controls are closed");
     const state = await read(id);
     // Plan mode can begin between the driver's reservation and this admission.
     // Defer the same durable claim, without spending another round on resume.
     if (isGoalRequestId(requestId) && dispatchableGoal(state)?.pending?.requestId !== requestId) {
       fail("goal/stale-dispatch", "Goal continuation was paused or changed before admission");
+    }
+    // Approving releases the owner lock before dispatch, to avoid reentering
+    // that lock through session/prompt. A newer human plan command may win the
+    // lock before admission. A stale approval must not enqueue its old plan.
+    if (isPlanRequestId(requestId)) {
+      const plan = state.plan;
+      if (plan.status !== "approved" || plan.requestId !== requestId || plan.admitted === true || !plan.content) {
+        fail("plan/stale-dispatch", "Plan approval was withdrawn or changed before admission");
+      }
+      // A recognized, reserved ID is not authorization for substituted text,
+      // file content, arbitrary steer or a different receipt fingerprint.
+      const part = admission.content[0];
+      if (admission.mode !== "queue" || admission.clientTimeZone !== undefined || admission.content.length !== 1
+        || part?.type !== "text" || part.text !== planApprovalPrompt(plan.content!)) {
+        fail("plan/dispatch-conflict", "Plan dispatch does not match its approved instruction");
+      }
     }
     if (state.compaction?.pending) (await host.resolveHarness(id)).context.pipeline.requestCompaction(host.nativeSessionId(id));
   }
