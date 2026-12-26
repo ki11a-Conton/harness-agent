@@ -151,6 +151,17 @@ function replayCheckpointBudget(checkpoint: CheckpointData, budget: RunBudget, e
     .filter(event => typeof event.payload.toolCallId === "string");
   const restored = structuredClone(budget);
   restored.usedToolCalls += requested.filter(event => event.payload.name !== "update_plan").length;
+  // An over-budget reservation is deliberately not dispatched and therefore
+  // has no tool.requested event. The already-published limit high-watermark
+  // is part of the same turn's replay evidence, even if a crash prevented the
+  // post-batch side-effect checkpoint. Do not add it twice.
+  for (const event of replay) {
+    const used = event.payload.used;
+    if (event.type === "run.limit_reached" && event.payload.limit === "maxToolCalls"
+      && typeof used === "number" && Number.isSafeInteger(used) && used >= 0) {
+      restored.usedToolCalls = Math.max(restored.usedToolCalls, used);
+    }
+  }
   restored.subagentsSpawned += requested.filter(event => isDelegationTool(event.payload.name)).length;
   for (const event of replay.filter(event => event.type === "model.completed")) {
     const usage = event.payload.usage as import("@ar/contracts").UsageSnapshot | undefined;
@@ -1339,15 +1350,20 @@ export class AgentRuntime {
       );
     }
     // Replay may have incorporated a completion committed after the last
-    // checkpoint. Check its already-spent cost/output before any new model or
+    // checkpoint. Check its already-spent cost/output/tool budget before any new model or
     // retrieval work; recovery never grants another call after a known breach.
     if (opts.budgetSeed !== undefined) {
-      const restoredBreach = budget.onModelUsage(0, 0, 0) ?? budget.onOutput(0);
+      const restoredBreach = budget.onModelUsage(0, 0, 0) ?? budget.onOutput(0) ?? budget.checkToolCallLimit();
       if (restoredBreach !== undefined) {
-        await this.emit(sessionId, "run.limit_reached", { ...restoredBreach }, turnId);
+        // The tool reservation publishes its limit event before executing the
+        // admitted prefix. A same-turn restart must not count that event twice.
+        const published = restoredBreach.limit === "maxToolCalls" && (await this.events.list(sessionId)).some(event =>
+          event.turnId === turnId && event.type === "run.limit_reached" && event.payload.limit === restoredBreach.limit
+          && event.payload.used === restoredBreach.used && event.payload.allowed === restoredBreach.allowed);
+        if (!published) await this.emit(sessionId, "run.limit_reached", { ...restoredBreach }, turnId);
         return await this.recoveryController.finishTurn(ctx, "failed", state, working,
           errorInfo("RESOURCE_LIMIT", `${restoredBreach.limit} (${restoredBreach.allowed}) exceeded before recovery (${restoredBreach.used})`),
-          "agent_limit", toolLedger);
+          restoredBreach.limit === "maxToolCalls" ? "tool_limit" : "agent_limit", toolLedger);
       }
     }
     if (verificationFailures >= this.maxVerificationFailures) {
