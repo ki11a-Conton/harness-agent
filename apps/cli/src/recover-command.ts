@@ -91,7 +91,12 @@ export async function recoverListCmd(deps: {
   lines.push(`  pending approvals: ${scan.pendingApprovals.length}`);
   lines.push(`  pending asks: ${scan.pendingAsks.length}`);
   for (const ask of scan.pendingAsks.slice(0, 5)) {
-    lines.push(`    - ${ask.askId}: ${ask.question.slice(0, 60)}`);
+    // The persisted model question is untrusted terminal text. Keep this
+    // preview on a single line, including CR/LF and tabs, so it cannot forge
+    // scan rows or invoke terminal controls. Do not mutate the scan or store.
+    const preview = Array.from(ask.question.slice(0, 120)).slice(0, 60).join("")
+      .replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, ch => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
+    lines.push(`    - ${ask.askId}: ${preview}`);
   }
   lines.push(`  orphan child sessions: ${scan.orphanChildren.length}`);
   for (const orphan of scan.orphanChildren.slice(0, 5)) {
