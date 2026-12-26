@@ -34,15 +34,16 @@ it("configured durable tasks remain unavailable when their host executor is miss
   for (const result of observed) expect(result).toMatchObject({ status: "rejected", reason: { code: "schedule/unavailable" } });
 });
 afterEach(async () => { for (const action of cleanup.splice(0).reverse()) await action(); vi.unstubAllEnvs(); });
-async function setup(options: { provider?: ModelProvider; clock?: "real"; denyModelEdits?: boolean; admitTaskPath?: boolean } = {}) {
+async function setup(options: { provider?: ModelProvider; clock?: "real"; denyModelEdits?: boolean; admitTaskPath?: boolean; dataStore?: "jsonl" | "sqlite" } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "dsh-activity-real-"))); cleanup.push(() => rm(directory, { recursive: true, force: true }));
   const cwd = join(directory, "project"); const dataDir = join(directory, "state"); await mkdir(cwd); await mkdir(dataDir);
   const clock = { value: Date.parse("2026-10-11T00:00:00.000Z") };
   const now = options.clock === "real" ? Date.now : () => clock.value;
   const provider = options.provider ?? new ScriptedModelProvider([ScriptedModelProvider.text("真实执行 completed")]);
   const path = join(dataDir, "deepseek", "schedules.json");
-  const harness = await createHarness({ cwd, dataDir, profile: "interactive", modelProvider: provider,
-    model: { providerId: provider.id, modelId: "scripted-model" }, sandboxPolicy: { filesystem: { mode: "workspace-write", allowedPaths: options.admitTaskPath === false ? [cwd] : [cwd, path] }, network: { mode: "deny" }, process: {} } });
+  const harnessOptions = { cwd, dataDir, profile: "interactive" as const, modelProvider: provider, dataStore: options.dataStore ?? "jsonl" as const,
+    model: { providerId: provider.id, modelId: "scripted-model" }, sandboxPolicy: { filesystem: { mode: "workspace-write" as const, allowedPaths: options.admitTaskPath === false ? [cwd] : [cwd, path] }, network: { mode: "deny" as const }, process: {} } };
+  const harness = await createHarness(harnessOptions);
   cleanup.push(() => harness.close());
   const tools = createHostTools(harness, cwd, dataDir);
   const rpc = createRuntimeRpc(harness.runtime, { sessions: harness.sessions, sessionService: harness.sessionService, events: harness.events, approvalStore: harness.approvalStore });
@@ -73,7 +74,7 @@ async function setup(options: { provider?: ModelProvider; clock?: "real"; denyMo
     expect(reply.result.kind).toBe("success"); return JSON.parse(reply.result.text) as { id: string; kind: string; title: string; prompt: string; scheduledAt: string };
   };
   const call = (endpoint: string, request: Record<string, unknown>) => activity.call(endpoint, { request }, signal);
-  return { directory, cwd, dataDir, path, clock, harness, tools, host, sessions, activity, signal, id: created.sessionId, command, create, call, submissions, publications };
+  return { directory, cwd, dataDir, path, clock, harnessOptions, harness, tools, host, sessions, activity, signal, id: created.sessionId, command, create, call, submissions, publications };
 }
 async function eventually<T>(read: () => Promise<T>, accepts: (value: T) => boolean, attempts = 400): Promise<T> {
   let last: T | undefined;
@@ -158,6 +159,99 @@ it("shutdown after durable inbox admission but before task receipt recovers only
   expect(stack.submissions).toHaveLength(2); expect(new Set(stack.submissions.map(item => item.requestId)).size).toBe(1);
   expect(await stack.harness.inbox.listAll(stack.id)).toHaveLength(1); expect(await stack.harness.store.listTurns(stack.id)).toHaveLength(1);
   expect(await restarted.call("schedule/catalog", {}, stack.signal)).toMatchObject([{ id: task.id, status: "inactive" }]);
+});
+
+it.each(["jsonl", "sqlite"] as const)("stopping a recovered dispatch cannot discard its prior durable admission (%s)", async dataStore => {
+  const provider = new ScriptedModelProvider([ScriptedModelProvider.text("Actual reminder completed")]);
+  const stack = await setup({ dataStore, provider }); const task = await stack.create(); stack.clock.value += 1001;
+  const original = stack.host.executeHostTool!;
+  let reachedReceipt!: () => void;
+  const atReceipt = new Promise<void>(done => { reachedReceipt = done; });
+  stack.host.executeHostTool = async (owner, definition, args, signal) => {
+    if (stack.submissions.length > 0 && definition.name === "web_activity_metadata" && definition.risk !== "readonly") {
+      reachedReceipt();
+      await new Promise<void>((_resolve, reject) => {
+        const abort = () => reject(new Error("Fixture shutdown before receipt write"));
+        if (signal.aborted) abort(); else signal.addEventListener("abort", abort, { once: true });
+      });
+    }
+    return original(owner, definition, args, signal);
+  };
+  const initialDrive = stack.activity.drive();
+  await Promise.race([atReceipt, initialDrive.then(() => { throw new Error("Expected blocked receipt write before dispatch settled"); })]);
+  await stack.activity.close(); await initialDrive;
+  const [priorTurn] = await eventually(() => stack.harness.store.listTurns(stack.id), rows => rows[0]?.status === "completed", 1200);
+  const priorInbox = await eventually(() => stack.harness.inbox.listAll(stack.id), rows => rows[0]?.status === "consumed", 1200);
+  expect(priorInbox).toHaveLength(1);
+  const priorReceipt = stack.submissions[0]!;
+  expect(priorInbox[0]!.id).toBe(priorReceipt.messageId);
+  const disk = async () => (JSON.parse(await readFile(stack.path, "utf8")) as { tasks: Record<string, { claim?: { requestId: string }; status: string; deliveries: unknown[] }> }).tasks[task.id]!;
+  const committed = (await disk()).claim;
+  expect(committed).toMatchObject({ requestId: priorReceipt.requestId });
+  await stack.sessions.close(); await stack.harness.close();
+
+  // Reopen the real store before constructing the new service, not merely a
+  // second dispatch loop over the old in-memory actor.
+  const reopened = await createHarness(stack.harnessOptions); cleanup.push(() => reopened.close());
+  const tools = createHostTools(reopened, stack.cwd, stack.dataDir);
+  const rpc = createRuntimeRpc(reopened.runtime, { sessions: reopened.sessions, sessionService: reopened.sessionService, events: reopened.events, approvalStore: reopened.approvalStore });
+  const sessionHost: SessionHost = { harness: reopened, rpc, cwd: stack.cwd, dataDir: stack.dataDir, pollDelayMs: 10, ...tools };
+  const sessions = createSessionService(sessionHost); cleanup.push(() => sessions.close());
+  let retrySubmissions = 0;
+  let claimReturned!: () => void, release!: () => void;
+  const reachedClaim = new Promise<void>(done => { claimReturned = done; });
+  const held = new Promise<void>(done => { release = done; });
+  let armed = true;
+  const host: ActivityHost = { ...sessionHost, now: () => stack.clock.value,
+    async submitPrompt(request, signal) {
+      retrySubmissions++;
+      await sessions.call("session/prompt", { request }, signal);
+      const messageId = (await sessions.metadata.read(request.sessionId)).requests[request.requestId]?.promptId;
+      if (!messageId) throw new Error("Missing real admission receipt");
+      return { messageId };
+    },
+    async executeHostTool(owner, definition, args, signal) {
+      const result = await tools.executeHostTool(owner, definition, args, signal);
+      if (armed && owner === stack.id && definition.name === "web_activity_metadata" && definition.risk !== "readonly") {
+        armed = false; claimReturned(); await held;
+      }
+      return result;
+    },
+  };
+  const activity = createActivityService(host); cleanup.push(() => activity.close());
+  const drive = activity.drive();
+  await Promise.race([reachedClaim, drive.then(() => { throw new Error("Expected blocked recovered claim before dispatch settled"); })]);
+  const stopping = activity.stopSessionActivity(stack.id, stack.signal);
+  try {
+    await eventually(disk, row => row.status === "inactive", 1200);
+  } finally { release(); }
+  await drive;
+  expect(await stopping).toMatchObject({ activeSchedules: 0, pendingDispatches: 0, unresolvedClaims: 1 });
+  expect(await disk()).toMatchObject({ claim: committed, status: "inactive", deliveries: [] });
+  const request = { sessionId: stack.id, id: task.id };
+  await expect(activity.call("schedule/delete", { request }, stack.signal)).rejects.toThrow("Wait for the admitted occurrence before deleting its task");
+  expect(await activity.call("schedule/history", { request: { ...request, limit: 10 } }, stack.signal)).toMatchObject({ records: [] });
+  await activity.drive();
+  expect(retrySubmissions).toBe(0);
+  expect(await reopened.inbox.listAll(stack.id)).toEqual(priorInbox);
+  expect((await reopened.store.listTurns(stack.id)).map(row => [row.id, row.status])).toEqual([[priorTurn!.id, "completed"]]);
+  expect(provider.calls).toHaveLength(1);
+  await activity.close(); await sessions.close();
+  // The production composition treats the unresolved durable claim as active
+  // work. A second stop or archive must not make it disappear after reopening.
+  const foreign = await reopened.runtime.createSession({ cwd: stack.cwd, agent: reopened.agents[0]! });
+  const composition = await createDeepseekComposition(reopened, stack.dataDir);
+  cleanup.push(() => composition.close());
+  const archive = (sessionId: string, stopActivity: boolean) => composition.workspace.call("workspace/archiveSession", { request: { sessionId, stopActivity } }, stack.signal);
+  for (const stop of [false, true, true]) {
+    await expect(archive(stack.id, stop)).rejects.toMatchObject({ code: "workspace/session-active", details: { activity: expect.arrayContaining([{ kind: "schedule" }]) } });
+    expect(await disk()).toMatchObject({ claim: committed, status: "inactive", deliveries: [] });
+  }
+  await expect(composition.activity.call("schedule/delete", { request: { sessionId: foreign.id, id: task.id } }, stack.signal)).resolves.toMatchObject({ deleted: false, code: "schedule_not_found" });
+  await expect(archive(foreign.id, false)).resolves.toEqual({ archivedSessionIds: [foreign.id] });
+  expect(await composition.harness.inbox.listAll(stack.id)).toEqual(priorInbox);
+  expect((await composition.harness.store.listTurns(stack.id)).map(row => [row.id, row.status])).toEqual([[priorTurn!.id, "completed"]]);
+  expect(provider.calls).toHaveLength(1);
 });
 
 it("an uncertain admission is retained as unresolved and never silently retried or shown as delivered", async () => {

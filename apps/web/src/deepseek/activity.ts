@@ -196,10 +196,10 @@ export function createActivityService(host: ActivityHost) {
       let claim: ScheduleTask["claim"];
       try {
         const signal = AbortSignal.any([lifetime.signal, controller.signal]);
-        claim = await mutate(observed.sessionId, signal, current => {
+        const reservation = await mutate(observed.sessionId, signal, current => {
           const task = current.tasks[id];
           if (task === undefined || task.status !== "active" || task.failure !== undefined) return undefined;
-          if (task.claim !== undefined) return task.claim;
+          if (task.claim !== undefined) return { claim: task.claim, created: false };
           // CAS can postpone a task after the scan snapshot. Its current
           // committed target, rather than that snapshot, owns admission.
           if (Date.parse(task.record.scheduledAt) > now()) return undefined;
@@ -207,15 +207,18 @@ export function createActivityService(host: ActivityHost) {
           const requestId = `schedule_${createHash("sha256").update(`${id}\0${occurrence.occurrenceAt}`).digest("hex")}`;
           task.claim = { requestId, scheduledAt: occurrence.occurrenceAt, prompt: task.record.prompt,
             ...(occurrence.nextScheduledAt === undefined ? {} : { nextScheduledAt: occurrence.nextScheduledAt }) };
-          return task.claim;
+          return { claim: task.claim, created: true };
         });
-        if (claim === undefined) continue;
+        if (reservation === undefined) continue;
+        claim = reservation.claim;
         const admittedClaim = claim;
         if (lifetime.signal.aborted) break;
         if (controller.signal.aborted) {
-          // No inbox submission has begun, so this stopped carrier is known
-          // safe to release. Uncertain submissions retain their claims below.
-          await mutate(observed.sessionId, lifetime.signal, current => {
+          // Only a claim created by this transaction is known not to
+          // have started admission. A recovered claim may represent an
+          // already-committed inbox receipt from the previous process.
+          // Preserve that uncertainty as a stop/archive blocker.
+          if (reservation.created) await mutate(observed.sessionId, lifetime.signal, current => {
             const task = current.tasks[id]; if (task?.claim?.requestId === admittedClaim.requestId) delete task.claim;
           });
           continue;
