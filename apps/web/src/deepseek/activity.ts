@@ -278,10 +278,25 @@ export function createActivityService(host: ActivityHost) {
     return projectJob(owner, child!, turn!);
   }
   async function interrupt(owner: Session, signal: AbortSignal): Promise<void> {
-    await host.rpc.invoke("session.interrupt", { sessionId: owner.id }, { signal });
-    for (const turn of await host.harness.store.listTurns(owner.id)) if (turn.status === "waiting_for_user") {
-      const actor = await host.harness.sessions.load(owner.id); const cancelled = new AbortController(); cancelled.abort(); await actor.runTurn(turn.id, cancelled.signal);
-    }
+    await serial(owner.id, async () => {
+      signal.throwIfAborted();
+      await host.rpc.invoke("session.interrupt", { sessionId: owner.id }, { signal });
+      for (const turn of await host.harness.store.listTurns(owner.id)) if (turn.status === "waiting_for_user") {
+        signal.throwIfAborted();
+        // An interrupted turn may park while the interrupt is joining it.
+        // The actor's precise cancellation owner can finish that durable
+        // pause without rerunning execution, exhausted budgets or reflection.
+        if ((await host.harness.store.getTurn(turn.id))?.status !== "waiting_for_user") continue;
+        const actor = await host.harness.sessions.load(owner.id);
+        const result = await actor.cancelTurn(turn.id);
+        // A newer followup can reserve the actor while this cancellation is
+        // checking the parked turn. Do not retry via a run/interrupt that
+        // might affect unrelated work or claim the pause was cancelled.
+        if (result.disposition === "not_running" && (await host.harness.store.getTurn(turn.id))?.status === "waiting_for_user") {
+          fail("session/cancellation-unavailable", "The waiting turn has no cancellable actor slot; another turn was not interrupted");
+        }
+      }
+    });
   }
   async function recordCommand(owner: Session, command: Record<string, unknown>, signal: AbortSignal): Promise<void> {
     if (host.executeHostTool === undefined) fail("command/unavailable", "Command journal owner is unavailable");
