@@ -6,7 +6,7 @@
  * only `this.<field>` → `this.deps.<field>` changed.
  */
 
-import type { CompletionEvidence, SessionStore, TaskSpec, VerificationSpec, Verifier, VerificationContext } from "@ar/contracts";
+import type { CompletionEvidence, SessionStore, TaskSpec, VerificationSpec, Verifier, VerificationContext, WorkingState, ToolExecutionRecord } from "@ar/contracts";
 import { RuntimeVerifier } from "../verification/runtime-verifier.js";
 import { rethrowIfKill, type TurnContext } from "./turn-helpers.js";
 
@@ -44,7 +44,7 @@ function groupCommands(run: (commands: readonly Command[]) => Promise<CommandRes
 }
 
 export interface VerificationControllerDeps {
-  executeCommands?: (ctx: TurnContext, commands: readonly Command[], timeLimitExceeded: () => boolean) => Promise<CommandResult[]>;
+  executeCommands?: (ctx: TurnContext, commands: readonly Command[], working: WorkingState, ledger: ToolExecutionRecord[], timeLimitExceeded: () => boolean) => Promise<CommandResult[]>;
   task?: TaskSpec;
   verifier?: Verifier;
   store: SessionStore;
@@ -68,14 +68,15 @@ export class VerificationController {
 
   async runVerificationGate(
     ctx: TurnContext,
-    filesChanged: readonly string[],
+    working: WorkingState,
+    ledger: ToolExecutionRecord[],
     timeLimitExceeded: () => boolean,
   ): Promise<VerificationGateResult | undefined> {
     const { session, turnId } = ctx;
     // P1-15: completion policy runs before the verifier — objective task
     // requirements gate completion even when no verifier is configured.
     const policy = this.deps.task?.completionPolicy;
-    const changed = [...(this.deps.changedPathsProvider?.() ?? filesChanged)];
+    const changed = [...(this.deps.changedPathsProvider?.() ?? working.filesChanged)];
     if (policy?.requiresNoSideEffects === true && changed.length > 0) {
       const sample = changed.slice(0, 5).join(", ");
       return {
@@ -121,7 +122,7 @@ export class VerificationController {
       this.deps.store,
       {
         signal: ctx.signal,
-        ...(executeCommands && { executeCommand: groupCommands(commands => executeCommands(ctx, commands, timeLimitExceeded)) }),
+        ...(executeCommands && { executeCommand: groupCommands(commands => executeCommands(ctx, commands, working, ledger, timeLimitExceeded)) }),
         cwd: session.cwd,
         runStartedAt: ctx.turnStartedAt,
         changedPaths: changed,

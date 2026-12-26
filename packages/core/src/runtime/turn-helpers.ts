@@ -161,6 +161,7 @@ export function updateWorkingState(
   result: ToolResult,
   working: WorkingState,
   semantics: ToolSemantics,
+  includeFailure = true,
 ): void {
   if (semantics.sideEffectScope === "filesystem" && typeof call.args.path === "string") {
     if (result.status === "success") {
@@ -173,7 +174,7 @@ export function updateWorkingState(
     const classified = classifyCommand(call.args.command);
     if (classified.kind === "test") working.testsRun.push(call.args.command);
   }
-  if (result.status === "failed" || result.status === "timeout" || result.status === "denied") {
+  if (includeFailure && (result.status === "failed" || result.status === "timeout" || result.status === "denied")) {
     working.failures.push(`${call.name}: ${result.error?.message ?? result.status}`);
   }
 }

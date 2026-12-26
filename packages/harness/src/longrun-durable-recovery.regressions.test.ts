@@ -178,7 +178,13 @@ describe.each(["jsonl", "sqlite"] as const)("long-running actor recovery after c
       expect(await readFile(join(cwd, "old.txt"), "utf8")).toBe("durable completed work");
       const latest = (await reopened.checkpointStore!.loadLatest(session.id))!;
       const budget = fullBudget(latest), previousBudget = fullBudget(checkpoint);
-      expect(latest.iteration).toBe(4); expect(latest.toolLedger).toEqual(checkpoint.toolLedger);
+      expect(latest.iteration).toBe(4);
+      expect(latest.toolLedger.filter(row => row.purpose !== "verification")).toEqual(checkpoint.toolLedger.filter(row => row.purpose !== "verification"));
+      const checks = latest.toolLedger.filter(row => row.purpose === "verification");
+      expect(checks).toHaveLength(3);
+      expect(checks[0]).toEqual(checkpoint.toolLedger.find(row => row.purpose === "verification"));
+      expect(checks.every(row => row.status === "failed" && row.verificationExitCode === 1)).toBe(true);
+      expect(new Set(checks.map(row => row.toolCallId)).size).toBe(3);
       expect(latest.budgetUsage?.verificationRetries).toBe(3); expect(latest.state.failures).toHaveLength(3);
       expect(budget.runId).toBe(previousBudget.runId); expect(budget.limits).toEqual(previousBudget.limits);
       expect(budget.usedToolCalls).toBe(1); expect(budget.outputChars).toBe("first answersecond answerthird answer".length);

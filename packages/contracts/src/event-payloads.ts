@@ -35,6 +35,13 @@ export interface ToolRequestedPayload {
   args?: Record<string, unknown>;
 }
 
+/** Host verification admission: command arguments remain in the paired private message. */
+export interface VerificationCommandRequestedPayload {
+  toolCallId: string;
+  tool: "exec";
+  argsHash: string;
+}
+
 /** tool.started — execution of a tool call began. */
 export interface ToolStartedPayload {
   toolCallId: string;
@@ -459,6 +466,7 @@ export interface EventPayloadMap {
   "model.completed": ModelCompletedPayload;
   "model.failed": ModelFailedPayload;
   "model.retry": ModelRetryPayload;
+  "verification.command_requested": VerificationCommandRequestedPayload;
   "verification.completed": VerificationCompletedPayload;
   "verification.step_started": VerificationStepPayload;
   "verification.step_completed": VerificationStepPayload;
@@ -535,6 +543,7 @@ export const EVENT_PAYLOAD_TYPES = {
   "tool.failed": true,
   "model.completed": true,
   "model.retry": true,
+  "verification.command_requested": true,
   "verification.completed": true,
   "verification.failed": true,
   "context.compacted": true,
