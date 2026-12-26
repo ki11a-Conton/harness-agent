@@ -32,7 +32,7 @@ import { recoverListCmd } from "./recover-command.js";
 import { configExplainCmd } from "./config-command.js";
 import { releaseGateCmd, releaseVerifyCmd } from "./release-command.js";
 import { chatResumeLines } from "./chat-resume.js";
-import { terminalText } from "./terminal-text.js";
+import { terminalInlineText, terminalText } from "./terminal-text.js";
 
 /** Minimal RPC client surface (InMemoryTransport matches structurally). */
 export interface RpcClient {
@@ -711,7 +711,7 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
         `grade: ${outcome.grade ?? "ungraded"}`,
         `termination: ${outcome.terminationReason ?? "unknown"}`,
         `summary: ${terminalText(summary ?? "(no assistant text)")}`,
-        `files changed: ${files.length === 0 ? "(none)" : files.join(", ")}`,
+        `files changed: ${files.length === 0 ? "(none)" : files.map(terminalInlineText).join(", ")}`,
         `tests: ${terminalText(verification)}`,
         `verification: ${terminalText(verification)}`,
         `remaining issues: ${terminalText(issues)}`,
