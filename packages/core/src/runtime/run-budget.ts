@@ -46,6 +46,12 @@ export class RunBudgetTracker {
   /** Returns a LimitBreach when maxToolCalls restricts. */
   onToolCall(): LimitBreach | undefined {
     this.usedToolCalls += 1;
+    return this.checkToolCallLimit();
+  }
+
+  /** A recovered checkpoint may already contain a rejected reservation.
+   * Check that consumption without reserving another logical call. */
+  checkToolCallLimit(): LimitBreach | undefined {
     return this.alarm("maxToolCalls", this.usedToolCalls, this.limits.maxToolCalls);
   }
 

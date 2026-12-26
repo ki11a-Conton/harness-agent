@@ -134,6 +134,55 @@ describe.each(["jsonl", "sqlite"] as const)("long-running durable batch and comp
     } finally { await reopened.close(); }
   });
 
+  it.each(["after-checkpoint", "before-checkpoint", "exact-limit"] as const)(
+    "preserves a rejected tool reservation across durable %s recovery", async scenario => {
+      const cwd = await workspace(), firstRequests: ModelRequest[] = [], resumedRequests: ModelRequest[] = [];
+      const beforeCheckpoint = scenario === "before-checkpoint", overLimit = scenario !== "exact-limit";
+      const limit = beforeCheckpoint ? 2 : 1;
+      const prior: ToolCall = { id: newToolCallId(), name: "write_file", args: { path: "prior.txt", content: "prior" } };
+      const accepted: ToolCall = { id: newToolCallId(), name: "write_file", args: { path: "accepted.txt", content: "accepted" } };
+      const blocked: ToolCall = { id: newToolCallId(), name: "write_file", args: { path: "blocked.txt", content: "never" } };
+      const finalBatch = batch(overLimit ? [accepted, blocked] : [accepted]);
+      const limits = { maxTurns: 1, maxToolCalls: limit, maxEstimatedCostUsd: 2, maxOutputChars: 1000 };
+      const first = await createHarness(config(cwd, dataStore, provider(beforeCheckpoint ? [batch([prior]), finalBatch] : [finalBatch], firstRequests), { limits }));
+      let session!: Session, turn!: Turn, checkpoint!: CheckpointData;
+      try {
+        ({ session, turn } = await promotedTurn(first));
+        const fault = beforeCheckpoint ? "tool.completed" : "tool.checkpointed";
+        injectCrash(first, (point, ctx) => {
+          if (point === fault && ctx.toolCallId === accepted.id) throw new RuntimeKilledError(point);
+        });
+        await expect(first.runtime.runTurn(session.id, turn.id, new AbortController().signal)).rejects.toMatchObject({ point: fault });
+        checkpoint = (await first.checkpointStore!.loadLatest(session.id))!;
+        expect(checkpoint.budgetUsage?.run?.usedToolCalls).toBe(beforeCheckpoint || !overLimit ? 1 : 2);
+        const breached = (await first.events.list(session.id)).filter(event => event.type === "run.limit_reached");
+        expect(breached.map(event => [event.payload.limit, event.payload.used, event.payload.allowed])).toEqual(overLimit ? [["maxToolCalls", limit + 1, limit]] : []);
+        expect(firstRequests).toHaveLength(beforeCheckpoint ? 2 : 1);
+        expect(await readFile(join(cwd, "accepted.txt"), "utf8")).toBe("accepted");
+        if (beforeCheckpoint) expect(await readFile(join(cwd, "prior.txt"), "utf8")).toBe("prior");
+        await expect(readFile(join(cwd, "blocked.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+      } finally { await first.close(); }
+
+      const reopened = await createHarness(config(cwd, dataStore, provider([stop("The work is done.")], resumedRequests), { limits }));
+      try {
+        expect(await reopened.checkpointStore!.loadLatest(session.id)).toEqual(checkpoint);
+        const outcome = await recoverWithActor(reopened, session, turn);
+        expect.soft(outcome).toMatchObject(overLimit ? { status: "failed", terminationReason: "tool_limit", statusDetail: "failed_with_effects", error: { code: "RESOURCE_LIMIT" } }
+          : { status: "completed", terminationReason: "model_stopped" });
+        expect.soft(resumedRequests).toHaveLength(overLimit ? 0 : 1);
+        expect.soft((await reopened.store.getTurn(turn.id))?.status).toBe(overLimit ? "failed" : "completed");
+        const events = await reopened.events.list(session.id);
+        expect(events.filter(event => event.type === "run.limit_reached").map(event => [event.payload.limit, event.payload.used, event.payload.allowed]))
+          .toEqual(overLimit ? [["maxToolCalls", limit + 1, limit]] : []);
+        expect(events.filter(event => event.type === "tool.started").map(event => event.payload.toolCallId)).toEqual(beforeCheckpoint ? [prior.id, accepted.id] : [accepted.id]);
+        expect(events.filter(event => event.type === "turn.failed")).toHaveLength(overLimit ? 1 : 0);
+        expect(events.filter(event => event.type === "turn.completed")).toHaveLength(overLimit ? 0 : 1);
+        expect(await readFile(join(cwd, "accepted.txt"), "utf8")).toBe("accepted");
+        if (beforeCheckpoint) expect(await readFile(join(cwd, "prior.txt"), "utf8")).toBe("prior");
+        await expect(readFile(join(cwd, "blocked.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+      } finally { await reopened.close(); }
+    });
+
   it.each(["cost", "output"] as const)("stops before any new model call when a post-checkpoint durable completion exhausted %s", async kind => {
     const cwd = await workspace(), firstRequests: ModelRequest[] = [], resumedRequests: ModelRequest[] = [];
     const limits = { maxTurns: 1, maxToolCalls: 2, maxEstimatedCostUsd: kind === "cost" ? 1 : 10, maxOutputChars: kind === "output" ? 5 : 1000 };
