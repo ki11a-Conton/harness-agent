@@ -71,7 +71,8 @@ export async function loadWorkspacePatterns(root: string, signal?: AbortSignal):
 
 // An empty declared list is authoritative. Null preserves legacy discovery
 // in repositories with no declaration (including settings-only pnpm YAML).
-async function readWorkspaceDeclaration(root: string, signal?: AbortSignal): Promise<string[] | null> {
+async function readWorkspaceDeclaration(root: string, signal?: AbortSignal,
+  observedReader?: (file: "package.json" | "pnpm-workspace.yaml") => Promise<string>): Promise<string[] | null> {
   const patterns: string[] = [];
   let declared = false;
   function collect(list: unknown) {
@@ -81,8 +82,9 @@ async function readWorkspaceDeclaration(root: string, signal?: AbortSignal): Pro
       if (typeof item === "string" && item.trim()) patterns.push(item.trim());
     }
   }
-  const read = async (name: string) => {
+  const read = async (name: "package.json" | "pnpm-workspace.yaml") => {
     signal?.throwIfAborted();
+    if (observedReader) return observedReader(name);
     const contents = await fs.readFile(join(root, name), { encoding: "utf8", signal }).catch(() => {
       signal?.throwIfAborted();
       return "";
@@ -97,7 +99,8 @@ async function readWorkspaceDeclaration(root: string, signal?: AbortSignal): Pro
       const { parse } = await import("yaml");
       const parsed = parse(pnpmYaml, { logLevel: "silent" }) as { packages?: unknown } | null;
       collect(parsed?.packages);
-    } catch {
+    } catch (err) {
+      if (observedReader) throw err;
       process.stderr.write("[degraded] workspace.parse-pnpm-manifest: invalid workspace YAML\n");
     }
   }
@@ -111,6 +114,7 @@ async function readWorkspaceDeclaration(root: string, signal?: AbortSignal): Pro
       const ws = parsed?.workspaces;
       collect(Array.isArray(ws) ? ws : ws?.packages);
     } catch (err) {
+      if (observedReader) throw err;
       process.stderr.write(`[degraded] workspace.parse-root-manifest: ${err instanceof Error ? err.message : String(err)}\n`);
     }
   }
@@ -217,9 +221,11 @@ export async function resolveWorkspace(
   root: string,
   candidateDirs?: string[],
   signal?: AbortSignal,
+  /** Explicit bounded observation; never use it to widen the candidate dirs. */
+  observedReader?: (file: "package.json" | "pnpm-workspace.yaml") => Promise<string>,
 ): Promise<WorkspaceSettings> {
   const abs = resolve(root);
-  const patterns = await readWorkspaceDeclaration(abs, signal);
+  const patterns = await readWorkspaceDeclaration(abs, signal, observedReader);
   if (!patterns?.length) {
     return { patterns: [], members: [], explicit: patterns !== null, candidateDirs: candidateDirs ?? [] };
   }
