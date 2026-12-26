@@ -38,8 +38,10 @@ it.each(languages)("scoped repository map reaches $name targets beyond the globa
   const map = result.output!.relevantCode!;
   expect(map.scope).toBe("zzz-target"); expect(map.filesIndexed).toBe(2); expect(map.complete).toBe(true); expect(map.semantic).toBe(false);
   expect(map.files.map(f => f.path)).toContain(`zzz-target/target.${sample.ext}`); expect(map.files.map(f => f.path)).toContain(`zzz-target/caller.${sample.ext}`);
-  expect(result.output!.fileCount).toBe(20); expect(result.output!.complete).toBe(false);
-  expect(result.output!.files.every(f => f.path.startsWith("aaa-noise/"))).toBe(true); // overview stays independently global/bounded
+  const overview = result.output!;
+  if (!("files" in overview)) throw new Error("default repo_map must include its overview");
+  expect(overview.fileCount).toBe(20); expect(overview.complete).toBe(false);
+  expect(overview.files.every(f => f.path.startsWith("aaa-noise/"))).toBe(true); // overview stays independently global/bounded
   expect(Buffer.byteLength(JSON.stringify(map))).toBeLessThanOrEqual(6400);
 });
 it("scoped map fingerprints describe their subset and ignore unrelated content changes", async () => {
