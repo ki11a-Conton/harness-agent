@@ -76,6 +76,8 @@ export function createSessionService(host: SessionHost) {
   const continuations = new Map<string, Promise<void>>();
   const continuationActors = new Map<string, { interrupt(): Promise<unknown> }>();
   const pendingCalls = new Set<Promise<void>>();
+  const streamLifetime = new AbortController();
+  const activeStreams = new Set<() => Promise<void>>();
   let stopped = false, closing: Promise<void> | undefined;
 
   async function serial<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -359,11 +361,18 @@ export function createSessionService(host: SessionHost) {
     close(): Promise<void> {
       return closing ??= (async () => {
         stopped = true;
+        // A dropped browser connection can leave its waterfall inside an
+        // already admitted summary read. Its transport abort is not a storage
+        // settlement fence. Retire our own iterators (including those paused
+        // at yield), and drain their actual IO before the owner/store closes.
+        streamLifetime.abort();
+        const streams = Promise.allSettled([...activeStreams].map(retire => retire()));
         await Promise.all([...pendingCalls]);
         const interrupted = await Promise.allSettled([...new Set(continuationActors.values())].map(actor => actor.interrupt()));
         await Promise.all([...continuations.values()]);
+        const retired = await streams;
         await metadata.drain();
-        for (const result of interrupted) if (result.status === "rejected") throw result.reason;
+        for (const result of [...interrupted, ...retired]) if (result.status === "rejected") throw result.reason;
       })();
     },
     /** Resolve the official browser seq to the owning Harness journal seq.
@@ -649,6 +658,26 @@ export function createSessionService(host: SessionHost) {
     const settled = new Promise<void>(resolve => { done = resolve; }); pendingCalls.add(settled);
     try { return await dispatch(endpoint, args, signal); }
     finally { done(); pendingCalls.delete(settled); }
+  };
+  const dispatchStream = service.stream.bind(service);
+  service.stream = async function* (endpoint, args, signal, uplink): AsyncIterable<unknown> {
+    if (stopped) fail("gateway/cancelled", "Session service is closed");
+    signal.throwIfAborted();
+    const lifetime = AbortSignal.any([signal, streamLifetime.signal]);
+    const source = dispatchStream(endpoint, args, lifetime, uplink)[Symbol.asyncIterator]();
+    let retiring: Promise<void> | undefined;
+    const retire = () => retiring ??= (async () => {
+      try { await source.return?.(); }
+      finally { activeStreams.delete(retire); }
+    })();
+    activeStreams.add(retire);
+    try {
+      while (!lifetime.aborted) {
+        const frame = await source.next();
+        if (frame.done || lifetime.aborted) return;
+        yield frame.value;
+      }
+    } finally { await retire(); }
   };
   return service;
 
