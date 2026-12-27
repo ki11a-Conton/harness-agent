@@ -58,7 +58,7 @@ it("requires opt-in both in the provider schema and at dispatch, without changin
   const spec = (registry: ToolRegistry) => registry.specs().find(tool => tool.name === "symbol_search")!;
   expect(spec(off)).toEqual(spec(production(false)));
   expect(on.get("symbol_search")?.metadata).toMatchObject({ sideEffect: false, network: false, process: false });
-  expect(spec(off).inputSchema.properties).toMatchObject({ mode: { enum: ["lexical", "syntax"] } });
+  expect(spec(off).inputSchema.properties).toMatchObject({ mode: { enum: ["lexical", "syntax", "outline"] } });
   expect(spec(on).inputSchema.properties).toMatchObject({ mode: { enum: expect.arrayContaining(["definition"]) }, line: {}, column: {} });
   expect(await run(call, { registry: off })).toMatchObject({ status: "failed", error: { code: "TOOL_SCHEMA_ERROR" } });
   await write("source.ts", leaf);

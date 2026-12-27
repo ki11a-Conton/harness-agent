@@ -4,7 +4,7 @@ import { errorInfo } from "@ar/contracts";
 import { createGrepScanSummary, createRepoTreeSummary, grepFiles, repoTree, symbolSearch, type GrepScanSummary, type GrepCountOutput, type GrepHit, type SymbolHit, type RepoTreeEntry, type RepoTreeSummary } from "../navigate.js";
 import { indexedSymbolSearch, isIndexedSourceFile, SYMBOL_INDEX_SKIP_DIRS, type LexicalScanSummary } from "../symbol-index.js";
 import type { LineRange } from "../read-ranges.js";
-import { syntaxSymbolSearch, type SyntaxTag } from "../syntax-index.js";
+import { syntaxFileOutline, syntaxSymbolSearch, type SyntaxTag } from "../syntax-index.js";
 import { needsReadGuard } from "../secondary-read.js";
 import { definitionReader } from "../definition-source.js";
 import { resolveLocalJsDefinition, type LocalJsDefinitionResult } from "../local-js-definition.js";
@@ -231,15 +231,23 @@ export const repoTreeTool: ToolDefinition<RepoTreeToolInput, RepoTreeOutput> = {
 };
 
 export interface SymbolSearchToolInput {
-  symbol: string;
+  symbol?: string;
   path?: string;
   maxResults?: number;
-  mode?: "lexical" | "syntax";
+  mode?: "lexical" | "syntax" | "outline";
   role?: SyntaxTag["role"];
   nameMatch?: "exact";
 }
 
-export interface SymbolSearchToolOutput {
+interface SymbolLimits {
+  limitReached?: boolean;
+  limitReason?: string;
+  limitMessage?: string;
+}
+
+type OutlineOutput = Awaited<ReturnType<typeof syntaxFileOutline>> & SymbolLimits;
+
+export interface SymbolSearchToolOutput extends SymbolLimits {
   fallback: boolean;
   indexer: string;
   hits: Array<SymbolHit & { declarationRange?: LineRange; sha256?: string }>;
@@ -252,30 +260,37 @@ export interface SymbolSearchToolOutput {
   supplementalSearch?: string;
   supplementalSummary?: GrepScanSummary;
   supplementalWarning?: string;
-  limitReached?: boolean;
-  limitReason?: string;
-  limitMessage?: string;
 }
 
 // A result-count limit alone still allows thousands of very long snippets to
 // fill a model context. Keep complete JSON objects and report any omission.
 const MAX_SYMBOL_OUTPUT_BYTES = 64 * 1024;
-function boundSymbolOutput<T extends { hits: unknown[] }>(output: T, maxResults: number): T & {
-  limitReached?: boolean; limitReason?: string; limitMessage?: string;
-} {
+function boundSymbolOutput<T extends { hits: unknown[] }>(
+  output: T, maxResults: number, source: "prelimited" | "all" = "prelimited",
+): T & SymbolLimits {
   const hits: unknown[] = [];
   const limited = { ...output, hits, ...("complete" in output ? { complete: false } : {}), limitReached: true, limitReason: "output_bytes",
     limitMessage: "Results may be incomplete; narrow the path or use read_file for a specific line." };
   let size = Buffer.byteLength(JSON.stringify(limited), "utf8");
   for (const hit of output.hits) {
+    if (hits.length === maxResults) return { ...limited, limitReason: "max_results" } as T & typeof limited;
     const next = Buffer.byteLength(JSON.stringify(hit), "utf8") + (hits.length ? 1 : 0);
     if (size + next > MAX_SYMBOL_OUTPUT_BYTES) return limited as T & typeof limited;
     hits.push(hit); size += next;
   }
-  if (hits.length >= maxResults && !("complete" in output && output.complete === true)) {
+  // A prelimited search can hide further hits. With all observed tags in hand
+  // we report a display limit only upon seeing the first omitted record above.
+  if (source === "prelimited" && hits.length >= maxResults && !("complete" in output && output.complete === true)) {
     return { ...limited, limitReason: "max_results" } as T & typeof limited;
   }
   return { ...output, hits } as T;
+}
+
+const targetError = "Provide symbol except in mode=outline, which requires one file path and no symbol.";
+function validSymbolTarget(input: { symbol?: string; mode?: string; path?: string }): boolean {
+  return input.mode === "outline"
+    ? input.symbol === undefined && typeof input.path === "string" && input.path.trim().length > 0 && input.path.length <= 2048
+    : typeof input.symbol === "string" && input.symbol.length > 0;
 }
 
 const nameMatchError = "nameMatch=exact requires explicit mode=syntax.";
@@ -284,22 +299,22 @@ function validNameMatch(input: { nameMatch?: unknown; mode?: string }): boolean 
 }
 const syntaxRoles = ["definition", "import", "reference"] as const;
 const symbolSearchSchema = z.object({
-  symbol: z.string().min(1),
+  symbol: z.string().min(1).optional().describe("Required except for outline. For outline give path and omit symbol."),
   path: z.string().optional(),
   maxResults: z.number().int().positive().max(5000).optional(),
-  mode: z.enum(["lexical", "syntax"]).optional(),
+  mode: z.enum(["lexical", "syntax", "outline"]).optional(),
   nameMatch: z.enum(["exact"]).optional().describe("Syntax only. Exact raw parser spelling (case-sensitive, no NFKC), before maxResults; not semantic binding. Omit for existing folded matching."),
   role: z.enum(syntaxRoles).optional().describe("Syntax mode only. Select one AST role before maxResults; complete covers roleFilter only. References are same-name candidates."),
 });
 
 export const symbolSearchTool: ToolDefinition<
   SymbolSearchToolInput,
-  SymbolSearchToolOutput
+  SymbolSearchToolOutput | OutlineOutput
 > = {
   name: "symbol_search",
   description:
-    "Find symbols in a file/directory. mode:syntax uses TS/JS, Python, Rust and Go Tree-sitter tags (512 KiB/file; skips comments/strings). Multiline definitions may include declarationRange for read_file ranges (1-based inclusive). Check sha256 with versioned=true. References are candidates, not LSP. In syntax mode role=definition/import/reference selects only that role before maxResults. nameMatch=exact filters by raw parser identifier spelling (case-sensitive, no NFKC; not semantic binding). Default lexical mode: TS/JS index + heuristics. Long lines are excerpts (truncated=true); skips files over 24 MiB, approximates lines above 1M chars. For complete=false, limitReached, supplementalSearch=incomplete/skipped_limit or scanSummary.complete=false, narrow the path, read the file or use an approved command.",
-  inputSchema: symbolSearchSchema.refine(input => input.role === undefined || input.mode === "syntax",
+    "Find symbols in a file/directory. mode:outline lists definitions incl. locals from one file in source order without bodies. mode:syntax uses TS/JS, Python, Rust and Go Tree-sitter tags (512 KiB/file; skips comments/strings). Multiline definitions may include declarationRange for read_file ranges (1-based inclusive). Check sha256 with versioned=true. References are candidates, not LSP. In syntax mode role=definition/import/reference selects only that role before maxResults. nameMatch=exact filters by raw parser identifier spelling (case-sensitive, no NFKC; not semantic binding). Default lexical mode: TS/JS index + heuristics. Long lines are excerpts (truncated=true); skips files over 24 MiB, approximates lines above 1M chars. For complete=false, limitReached, supplementalSearch=incomplete/skipped_limit or scanSummary.complete=false, narrow the path, read the file or use an approved command.",
+  inputSchema: symbolSearchSchema.refine(validSymbolTarget, { message: targetError }).refine(input => input.role === undefined || input.mode === "syntax",
     { message: "role requires explicit mode=syntax." }).refine(validNameMatch, { message: nameMatchError }),
   risk: "readonly",
   metadata: {
@@ -316,13 +331,19 @@ export const symbolSearchTool: ToolDefinition<
   async execute(
     input: SymbolSearchToolInput,
     context: ToolExecutionContext,
-  ): Promise<ToolResult<SymbolSearchToolOutput>> {
+  ): Promise<ToolResult<SymbolSearchToolOutput | OutlineOutput>> {
     try {
       context.signal.throwIfAborted();
       if (input.role !== undefined && (input.mode !== "syntax" || !syntaxRoles.includes(input.role))) {
         return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "role requires explicit mode=syntax and a valid AST role.") };
       }
       if (!validNameMatch(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", nameMatchError) };
+      if (input.mode === "outline") {
+        if (!validSymbolTarget(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", targetError) };
+        const result = await syntaxFileOutline(context.cwd, input.path!, context.signal);
+        return { status: "success", output: boundSymbolOutput(result, input.maxResults ?? 200, "all") };
+      }
+      if (!input.symbol) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", targetError) };
       // P7-4 (EXPERIMENT): prefer matching TS/JS hits. Unrelated indexed files
       // must not mask other languages' existing heuristic fallback.
       if (input.mode === "syntax") {
@@ -416,11 +437,11 @@ export const symbolSearchTool: ToolDefinition<
 // Keep the legacy schema unchanged unless explicitly selected. An object
 // schema (not a top-level union) remains compatible with strict providers.
 const definitionSchema = symbolSearchSchema.extend({
-  mode: z.enum(["lexical", "syntax", "definition"]).optional(),
+  mode: z.enum(["lexical", "syntax", "outline", "definition"]).optional(),
   line: z.number().int().positive().optional().describe("Required for definition: 1-based call-site line."),
   column: z.number().int().positive().optional().describe("Required for definition: 1-based UTF-16 column on the local identifier."),
-}).refine(input => input.mode === "definition"
-  ? !!input.path && input.path.length <= 1024 && input.symbol.length <= 256 && input.line !== undefined &&
+}).refine(validSymbolTarget, { message: targetError }).refine(input => input.mode === "definition"
+  ? !!input.path && input.path.length <= 1024 && !!input.symbol && input.symbol.length <= 256 && input.line !== undefined &&
     input.column !== undefined && input.maxResults === undefined
   : input.line === undefined && input.column === undefined,
   { message: "Only definition mode takes line and column; provide path, symbol, line and column without maxResults." })
@@ -428,7 +449,7 @@ const definitionSchema = symbolSearchSchema.extend({
   .refine(validNameMatch, { message: nameMatchError });
 
 export const symbolSearchWithDefinition: ToolDefinition<
-  z.infer<typeof definitionSchema>, SymbolSearchToolOutput | LocalJsDefinitionResult
+  z.infer<typeof definitionSchema>, SymbolSearchToolOutput | OutlineOutput | LocalJsDefinitionResult
 > & { [needsReadGuard]: true } = {
   ...symbolSearchTool,
   [needsReadGuard]: true,
@@ -437,6 +458,7 @@ export const symbolSearchWithDefinition: ToolDefinition<
   inputSchema: definitionSchema,
   async execute(input, context) {
     if (input.mode !== "definition") return symbolSearchTool.execute({ ...input, mode: input.mode }, context);
+    if (!input.symbol) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", targetError) };
     if (!validNameMatch(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", nameMatchError) };
     if (input.role !== undefined) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "role requires explicit mode=syntax.") };
     try {

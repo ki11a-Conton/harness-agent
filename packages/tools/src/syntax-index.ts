@@ -147,12 +147,16 @@ export interface SyntaxIndex { files: SyntaxFile[]; complete: boolean; skippedFi
  * enumerated. Each query hashes bounded source bytes, so same-size/mtime edits
  * invalidate parsed tags immediately. AST references remain candidates, not LSP. */
 export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortSignal, maxFiles = 500): Promise<SyntaxIndex> {
+  return collectSyntaxIndex(root, path, signal, maxFiles, false);
+}
+
+async function collectSyntaxIndex(root: string, path: string, signal: AbortSignal | undefined, maxFiles: number, fileOnly: boolean): Promise<SyntaxIndex> {
   if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > 5000) throw new TypeError("invalid syntax file budget");
   signal?.throwIfAborted();
   const result: SyntaxIndex = { files: [], complete: true, skippedFiles: 0, fingerprint: "", indexer: "tree-sitter-wasm-v1" };
   const scope = await resolveSearchScope(root, path, skipped);
   signal?.throwIfAborted();
-  if (!scope) return { ...result, complete: false };
+  if (!scope || (fileOnly && scope.type !== "file")) return { ...result, complete: false };
   const realRoot = await realpath(scope.root);
   const expectedPath = (name: string) => resolve(realRoot, relative(scope.root, name));
   const enterDirectory = async (directory: string, inherited: IgnoreLayer[]): Promise<IgnoreLayer[] | undefined> => {
@@ -190,6 +194,8 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
     try { stat = await lstat(name); } catch { result.complete = false; return; }
     if (stat.isSymbolicLink() || ignored(name, stat.isDirectory(), inherited)) return;
     if (stat.isDirectory()) {
+      // A file replaced by a directory after scope resolution must not start a walk.
+      if (fileOnly) { result.complete = false; return; }
       const local = name === scope.path ? inherited : await enterDirectory(name, inherited);
       if (!local || !samePath(await realpath(name), expectedPath(name))) { result.complete = false; return; }
       try {
@@ -227,6 +233,25 @@ export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortS
   signal?.throwIfAborted();
   result.fingerprint = hash(JSON.stringify(result.files.map(file => [file.file, file.sha256])));
   return result;
+}
+
+/** Single-file orientation, in syntax walk order. Do not copy source excerpts,
+ * references or imports into the model context. Empty and unavailable differ. */
+export async function syntaxFileOutline(root: string, path: string, signal?: AbortSignal) {
+  const index = await collectSyntaxIndex(root, path, signal, 1, true);
+  const file = index.files[0];
+  const hits = [];
+  for (const tag of file?.tags ?? []) {
+    if (tag.role !== "definition") continue;
+    const { name, kind, line, column, declarationRange } = tag;
+    hits.push({ name, kind, line, column, ...(declarationRange ? { declarationRange } : {}) });
+  }
+  return {
+    mode: "outline" as const, indexer: index.indexer, semantic: false,
+    filesIndexed: index.files.length, complete: !!file && index.complete,
+    ...(file ? { file: file.file, sha256: file.sha256, language: file.language } : {}),
+    definitionsObserved: hits.length, hits,
+  };
 }
 
 export async function syntaxSymbolSearch(input: { root: string; path?: string; symbol: string; role?: SyntaxTag["role"]; nameMatch?: "exact"; maxResults?: number; signal?: AbortSignal }) {
