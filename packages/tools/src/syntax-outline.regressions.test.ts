@@ -147,3 +147,133 @@ it("does not widen a directory, follow aliases, index ignored paths, or parse on
   expect(await setup(false, AbortSignal.abort()).run(outline)).toMatchObject({ status: "cancelled" });
   expect(parse).not.toHaveBeenCalled();
 });
+
+const structure = { ...outline, outlineScope: "structure" };
+const noisy = [
+  "export class Invoice {",
+  "  rate = 2;",
+  "  cost() { const total = this.rate; return total; }",
+  "}",
+  "const scale = () => { const factor = 2; return factor; };",
+  "function render() { function local() {} const amount = scale(); }",
+  "export function quoteRetail() {",
+  "  const subtotal = new Invoice().cost();",
+  "  return subtotal;",
+  "}",
+].join("\n");
+
+it.each([false, true])("filters structure and literal names before display limits, definition=%s", async enabled => {
+  const { spec, run } = setup(enabled);
+  expect(spec.inputSchema.properties).toMatchObject({
+    outlineScope: { enum: ["structure"] }, outlineQuery: { type: "string" },
+  });
+  await write(outline.path, noisy);
+  const result = await run({ ...structure, outlineQuery: "ＲＥＴＡＩＬ", maxResults: 1 });
+  expect(result.output).toMatchObject({
+    complete: true, outlineScope: "structure", definitionsObserved: 6, definitionsMatched: 1,
+    hits: [{ name: "quoteRetail", line: 7, declarationRange: { startLine: 7, endLine: 10 } }],
+  });
+  expect(result.output).not.toHaveProperty("limitReached");
+  expect((await run({ ...structure, outlineQuery: ".*" })).output).toMatchObject({ complete: true, definitionsMatched: 0, hits: [] });
+  const both = await run({ ...structure, outlineQuery: "r", maxResults: 1 });
+  expect(both.output).toMatchObject({ complete: false, definitionsMatched: 3, hits: [{ name: "rate" }], limitReason: "max_results" });
+});
+
+it.each([false, true])("keeps full and structure caches independent in either order, structure first=%s", async first => {
+  const path = outline.path;
+  await write(path, noisy + "\n// cache order " + first);
+  const { run } = setup();
+  const whole = async () => {
+    const result = await run(outline);
+    expect(result.output).toMatchObject({ complete: true, definitionsObserved: 11 });
+    expect(result.output).not.toHaveProperty("outlineScope");
+    expect(result.output).not.toHaveProperty("definitionsMatched");
+    expect((await run({ ...outline, outlineQuery: "local" })).output).toMatchObject({ definitionsMatched: 1, hits: [{ name: "local" }] });
+    expect((await run({ path, mode: "syntax", symbol: "total" })).output).toMatchObject({ hits: [{ role: "definition" }, { role: "reference" }] });
+    return result.output;
+  };
+  const compact = async () => {
+    const result = await run(structure);
+    expect(result.output).toMatchObject({ complete: true, definitionsObserved: 6, hits: [
+      { name: "Invoice" }, { name: "rate" }, { name: "cost" }, { name: "scale" }, { name: "render" }, { name: "quoteRetail" },
+    ] });
+    return result.output;
+  };
+  const a = first ? compact : whole, b = first ? whole : compact;
+  const initial = await a();
+  await b();
+  expect(await a()).toEqual(initial);
+});
+
+it.each([
+  ["mod.js", "const run = function() { const hidden = 1; };\nfunction* list() { const x = 1; }", ["run", "list"]],
+  ["mod.ts", "class A { go = () => { const x = 1; }; }\n[1].map(v => { const y = v; });", ["A", "go"]],
+  ["mod.py", "class A:\n    def work(self):\n        hidden = 1\n\ndef entry():\n    def nested(): pass\n", ["A", "work", "entry"]],
+  ["mod.go", "package demo\nfunc Run() { var local int }\nvar f = func() { var inner int }\n", ["Run", "f"]],
+  ["mod.rs", "struct Price; impl Price { fn value() { const LOCAL: i32 = 0; } }\nfn main() {}", ["Price", "value", "main"]],
+])("keeps named members and skips callable interiors for %s", async (path, text, names) => {
+  await write(path, text);
+  const result = await setup().run({ ...structure, path });
+  expect(result.output).toMatchObject({ complete: true, hits: names.map(name => ({ name })) });
+});
+
+it("can reach later definitions past 5,000 function-body tags without broadening the normal index", async () => {
+  const lines = "function earlier() {\n" + " call();\n".repeat(5100) + "}\nfunction afterBudget() {}\n";
+  await write(outline.path, lines);
+  const { run } = setup();
+  expect((await run(outline)).output).toMatchObject({ complete: false, hits: [{ name: "earlier" }] });
+  expect((await run(structure)).output).toMatchObject({ complete: true, hits: [{ name: "earlier" }, { name: "afterBudget", line: 5103 }] });
+  expect((await run({ ...outline, outlineQuery: "Budget" })).output).toMatchObject({ complete: false, definitionsMatched: 0, hits: [] });
+});
+
+it("retains parse errors and file changes even when the affected body is hidden", async () => {
+  await write(outline.path, "function read() {\n const x = ;\n}");
+  const { run } = setup();
+  const broken = await run(structure);
+  expect(broken.output).toMatchObject({ complete: false, hits: [{ name: "read" }] });
+  expect(JSON.stringify(broken.output)).not.toContain("declarationRange");
+  await write(outline.path, noisy);
+  const before = await run(structure);
+  await write(outline.path, noisy.replace("return factor", "return 100000"));
+  const after = await run(structure);
+  expect(after.output).toMatchObject({ complete: true, definitionsObserved: 6 });
+  expect((after.output as { sha256: string }).sha256).not.toBe((before.output as { sha256: string }).sha256);
+});
+
+it.each([false, true])("accepts outline selectors only with an explicit outline request, definition=%s", async enabled => {
+  await write(outline.path, noisy);
+  const { run } = setup(enabled);
+  const parse = vi.spyOn(syntaxParser, "withSyntaxTree");
+  for (const args of [{ ...outline, outlineScope: "all" }, { ...outline, outlineQuery: "" }, { ...outline, outlineQuery: " " },
+    { ...outline, outlineQuery: "a".repeat(129) }, { ...outline, outlineQuery: 42 }, { symbol: "foo", outlineScope: "structure" },
+    { mode: "syntax", symbol: "foo", outlineQuery: "foo" }, { mode: "definition", path: outline.path, symbol: "foo", line: 1, column: 1, outlineScope: "structure" }]) {
+    expect(await run(args)).toMatchObject({ status: "failed", error: { code: "TOOL_SCHEMA_ERROR" } });
+  }
+  expect(parse).not.toHaveBeenCalled();
+});
+
+it("selects a matching name beyond the byte cap, retaining the original source coordinates", async () => {
+  const declarations = Array.from({ length: 350 }, (_, i) => `const veryLong${"甲".repeat(70)}${i} = 1;`);
+  await write(outline.path, [...declarations, "function emitInvoice() {}"].join("\n"));
+  const { run } = setup();
+  const broad = await run({ ...structure, maxResults: 500 });
+  expect(broad.output).toMatchObject({ complete: false, definitionsObserved: 351, limitReason: "output_bytes" });
+  expect(JSON.stringify(broad.output)).not.toContain("emitInvoice");
+  const filtered = await run({ ...structure, outlineQuery: "Invoice", maxResults: 1 });
+  expect(filtered.output).toMatchObject({ complete: true, definitionsObserved: 351, definitionsMatched: 1,
+    hits: [{ name: "emitInvoice", line: 351, column: 10 }] });
+});
+
+it("applies the same single-file and read policy boundaries to filtered structure", async () => {
+  await write(outline.path, noisy);
+  await write("src/.gitignore", "lib.ts\n");
+  const args = { ...structure, outlineQuery: "quote" };
+  const parse = vi.spyOn(syntaxParser, "withSyntaxTree");
+  const { run } = setup();
+  for (const path of ["src", outline.path]) {
+    expect((await run({ ...args, path })).output).toMatchObject({ filesIndexed: 0, complete: false, hits: [] });
+  }
+  expect(await setup(false, new AbortController().signal, false).run(args)).toMatchObject({ status: "denied" });
+  expect(await setup(false, AbortSignal.abort()).run(args)).toMatchObject({ status: "cancelled" });
+  expect(parse).not.toHaveBeenCalled();
+});

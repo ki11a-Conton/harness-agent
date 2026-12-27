@@ -8,10 +8,15 @@ import { createAuditWorkspace } from "./source-audit-20261007/process-owner.mjs"
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// --structure compares a baseline that already has outline with the scoped view.
+const compareStructure = process.argv.includes("--structure");
 const hash = text => createHash("sha256").update(text).digest("hex");
 const file = "src/prices.cjs";
 const implementation = "function quoteRetail() {\n  return 1;\n}";
-const source = "/* Usage examples\n" + "function quoteRetail() { return sample; }\n".repeat(12)
+const prelude = compareStructure
+  ? "function calculate() {\n" + Array.from({ length: 64 }, (_, i) => `  const quotePart${i} = ${i};\n`).join("") + "}\n"
+  : "";
+const source = prelude + "/* Usage examples\n" + "function quoteRetail() { return sample; }\n".repeat(12)
   + "*/\n" + implementation + "\nexports.quote = quoteRetail;\n";
 const goal = "Find the sole quote-prefixed function in src/prices.cjs. Ignore commented examples. Confirm the declaration with syntax tags, read its versioned range, change its return value to 2 and verify.";
 const named = symbol => ["symbol_search", { path: file, mode: "syntax", symbol, role: "definition", nameMatch: "exact" }];
@@ -26,6 +31,13 @@ function decide(run, body) {
     run.schemaBytes = Buffer.byteLength(JSON.stringify(tool));
     run.outline = tool.parameters.properties.mode.enum.includes("outline");
     if (run.known) return named("quoteRetail");
+    if (compareStructure) {
+      assert(run.outline);
+      const fields = tool.parameters.properties;
+      run.scoped = !!fields.outlineScope && !!fields.outlineQuery;
+      return ["symbol_search", { path: file, mode: "outline", maxResults: 8,
+        ...(run.scoped ? { outlineScope: "structure", outlineQuery: "quote" } : {}) }];
+    }
     if (run.outline) return ["symbol_search", { path: file, mode: "outline" }];
     run.phase = "findName";
     return ["grep_search", { path: file, pattern: "^function quote[a-zA-Z]+", includeSummary: true }];
@@ -42,6 +54,17 @@ function decide(run, body) {
   }
   if (run.phase === "discover") {
     run.discoveryBytes += Buffer.byteLength(last);
+    if (compareStructure && result.limitReason === "max_results" && !run.retried) {
+      assert.equal(result.complete, false);
+      assert.equal(result.sha256, hash(source));
+      run.retried = true;
+      return ["symbol_search", { path: file, mode: "outline", maxResults: 128 }];
+    }
+    if (run.scoped) {
+      assert.equal(result.outlineScope, "structure");
+      assert.equal(result.definitionsObserved, 2);
+      assert.equal(result.definitionsMatched, 1);
+    }
     assert.equal(result.complete, true);
     const hits = result.hits.filter(hit => hit.kind === "function_declaration" && hit.name.startsWith("quote"));
     assert.equal(hits.length, 1);
@@ -147,10 +170,13 @@ for (const [known, deny] of [[false, false], [true, false], [false, true]]) {
   const baseline = await probe(resolve(process.argv[2]), known, deny);
   const candidate = await probe(fileURLToPath(new URL("../../", import.meta.url)), known, deny);
   console.log(JSON.stringify({ baseline, candidate }));
-  assert(!baseline.outline && candidate.outline);
+  if (compareStructure) {
+    assert(baseline.outline && candidate.outline);
+    if (!known) assert(!baseline.scoped && baseline.retried && candidate.scoped && !candidate.retried);
+  } else assert(!baseline.outline && candidate.outline);
   for (const field of ["before", "after", "approvals"]) assert.equal(baseline[field], candidate[field]);
   assert.deepEqual(candidate.tools, ["symbol_search", "read_file", "edit_file"]);
-  assert.deepEqual(baseline.tools, known ? candidate.tools : ["grep_search", ...candidate.tools]);
+  assert.deepEqual(baseline.tools, known ? candidate.tools : [compareStructure ? "symbol_search" : "grep_search", ...candidate.tools]);
   assert.equal(baseline.requests - candidate.requests, known ? 0 : 1);
   if (known) assert.equal(candidate.discoveryBytes, baseline.discoveryBytes);
   else assert(candidate.discoveryBytes < baseline.discoveryBytes);

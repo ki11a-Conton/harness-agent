@@ -38,8 +38,13 @@ function tagExcerpt(line: string, column: number, nameLength: number): { text: s
   return line.length > cap ? { text, truncated: true } : { text };
 }
 
-async function parseTags(content: string, language: string, signal?: AbortSignal): Promise<ParsedTags> {
-  const key = language + ":" + hash(content);
+// Stop at executable scopes, not class or module bodies. For a named function
+// visit the name itself so its parent still supplies the full declaration range.
+const callable = /^(?:function_declaration|generator_function_declaration|function_expression|generator_function|arrow_function|method_definition|method_declaration|function_definition|lambda|function_item|closure_expression|func_literal)$/;
+
+async function parseTags(content: string, language: string, signal: AbortSignal | undefined, structure: boolean): Promise<ParsedTags> {
+  // The projections share a bounded LRU, but never satisfy each other's reads.
+  const key = (structure ? "structure:" : "") + language + ":" + hash(content);
   const existing = cache.get(key);
   if (existing) { cache.delete(key); cache.set(key, existing); return existing; }
   return withSyntaxTree(content, language, signal, (root, deadline) => {
@@ -52,7 +57,7 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
     while (stack.length && visited++ < 100000 && tags.length < 5000) {
       if (visited % 256 === 0) { signal?.throwIfAborted(); if (performance.now() > deadline) throw new Error("syntax walk deadline"); }
       const node = stack.pop()!;
-      const children = node.namedChildren;
+      const children = structure && callable.test(node.type) ? node.childrenForFieldName("name") : node.namedChildren;
       const binding = bindings.get(node.id);
       if (binding) bindings.delete(node.id);
       if (declaration.test(node.type)) {
@@ -74,7 +79,7 @@ async function parseTags(content: string, language: string, signal?: AbortSignal
           if (target) bindings.set(target.id, binding);
         }
       }
-      if (identifier.test(node.type)) {
+      if ((!structure || binding) && identifier.test(node.type)) {
         const parent = node.parent;
         let imported = false;
         for (let ancestor = parent, depth = 0; ancestor && depth++ < 4; ancestor = ancestor.parent) {
@@ -147,10 +152,13 @@ export interface SyntaxIndex { files: SyntaxFile[]; complete: boolean; skippedFi
  * enumerated. Each query hashes bounded source bytes, so same-size/mtime edits
  * invalidate parsed tags immediately. AST references remain candidates, not LSP. */
 export async function buildSyntaxIndex(root: string, path = ".", signal?: AbortSignal, maxFiles = 500): Promise<SyntaxIndex> {
-  return collectSyntaxIndex(root, path, signal, maxFiles, false);
+  return collectSyntaxIndex(root, path, signal, maxFiles, "search");
 }
 
-async function collectSyntaxIndex(root: string, path: string, signal: AbortSignal | undefined, maxFiles: number, fileOnly: boolean): Promise<SyntaxIndex> {
+async function collectSyntaxIndex(
+  root: string, path: string, signal: AbortSignal | undefined, maxFiles: number, mode: "search" | "outline" | "structure",
+): Promise<SyntaxIndex> {
+  const fileOnly = mode !== "search";
   if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > 5000) throw new TypeError("invalid syntax file budget");
   signal?.throwIfAborted();
   const result: SyntaxIndex = { files: [], complete: true, skippedFiles: 0, fingerprint: "", indexer: "tree-sitter-wasm-v1" };
@@ -221,7 +229,7 @@ async function collectSyntaxIndex(root: string, path: string, signal: AbortSigna
       if (!bytes || bytes.includes(0)) { result.skippedFiles++; result.complete = false; return; }
       if (bytesTotal + bytes.length > 16 * 1024 * 1024) { result.skippedFiles++; result.complete = false; return; }
       bytesTotal += bytes.length;
-      const parsed = await parseTags(bytes.toString("utf8"), language, signal);
+      const parsed = await parseTags(bytes.toString("utf8"), language, signal, mode === "structure");
       result.complete &&= parsed.complete;
       if (tagsTotal + parsed.tags.length > 100000) { result.skippedFiles++; result.complete = false; return; }
       tagsTotal += parsed.tags.length;
@@ -235,14 +243,26 @@ async function collectSyntaxIndex(root: string, path: string, signal: AbortSigna
   return result;
 }
 
+export interface SyntaxOutlineOptions {
+  outlineScope?: "structure";
+  outlineQuery?: string;
+}
+
+const foldedName = (name: string) => name.normalize("NFKC").toLowerCase();
+
 /** Single-file orientation, in syntax walk order. Do not copy source excerpts,
  * references or imports into the model context. Empty and unavailable differ. */
-export async function syntaxFileOutline(root: string, path: string, signal?: AbortSignal) {
-  const index = await collectSyntaxIndex(root, path, signal, 1, true);
+export async function syntaxFileOutline(root: string, path: string, signal?: AbortSignal, options: SyntaxOutlineOptions = {}) {
+  const { outlineScope, outlineQuery } = options;
+  const index = await collectSyntaxIndex(root, path, signal, 1, outlineScope === "structure" ? "structure" : "outline");
   const file = index.files[0];
+  const query = outlineQuery === undefined ? undefined : foldedName(outlineQuery);
+  let definitionsObserved = 0;
   const hits = [];
   for (const tag of file?.tags ?? []) {
     if (tag.role !== "definition") continue;
+    definitionsObserved++;
+    if (query !== undefined && !foldedName(tag.name).includes(query)) continue;
     const { name, kind, line, column, declarationRange } = tag;
     hits.push({ name, kind, line, column, ...(declarationRange ? { declarationRange } : {}) });
   }
@@ -250,7 +270,8 @@ export async function syntaxFileOutline(root: string, path: string, signal?: Abo
     mode: "outline" as const, indexer: index.indexer, semantic: false,
     filesIndexed: index.files.length, complete: !!file && index.complete,
     ...(file ? { file: file.file, sha256: file.sha256, language: file.language } : {}),
-    definitionsObserved: hits.length, hits,
+    ...(outlineScope ? { outlineScope } : {}),
+    definitionsObserved, ...(query === undefined ? {} : { definitionsMatched: hits.length }), hits,
   };
 }
 
@@ -259,7 +280,7 @@ export async function syntaxSymbolSearch(input: { root: string; path?: string; s
   // Raw parser spelling is useful in case-sensitive languages; this is
   // not semantic identifier resolution (language-specific escapes and Unicode
   // normalization may still refer to the same symbol).
-  const comparableName = (name: string) => input.nameMatch === "exact" ? name : name.normalize("NFKC").toLowerCase();
+  const comparableName = (name: string) => input.nameMatch === "exact" ? name : foldedName(name);
   const needle = comparableName(input.symbol);
   // Match the explicitly selected role before sorting/slicing. Completeness
   // still depends on full bounded indexing, not just the returned role.

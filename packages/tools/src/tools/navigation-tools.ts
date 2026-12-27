@@ -4,7 +4,7 @@ import { errorInfo } from "@ar/contracts";
 import { createGrepScanSummary, createRepoTreeSummary, grepFiles, repoTree, symbolSearch, type GrepScanSummary, type GrepCountOutput, type GrepHit, type SymbolHit, type RepoTreeEntry, type RepoTreeSummary } from "../navigate.js";
 import { indexedSymbolSearch, isIndexedSourceFile, SYMBOL_INDEX_SKIP_DIRS, type LexicalScanSummary } from "../symbol-index.js";
 import type { LineRange } from "../read-ranges.js";
-import { syntaxFileOutline, syntaxSymbolSearch, type SyntaxTag } from "../syntax-index.js";
+import { syntaxFileOutline, syntaxSymbolSearch, type SyntaxOutlineOptions, type SyntaxTag } from "../syntax-index.js";
 import { needsReadGuard } from "../secondary-read.js";
 import { definitionReader } from "../definition-source.js";
 import { resolveLocalJsDefinition, type LocalJsDefinitionResult } from "../local-js-definition.js";
@@ -230,7 +230,7 @@ export const repoTreeTool: ToolDefinition<RepoTreeToolInput, RepoTreeOutput> = {
   },
 };
 
-export interface SymbolSearchToolInput {
+export interface SymbolSearchToolInput extends SyntaxOutlineOptions {
   symbol?: string;
   path?: string;
   maxResults?: number;
@@ -286,6 +286,14 @@ function boundSymbolOutput<T extends { hits: unknown[] }>(
   return { ...output, hits } as T;
 }
 
+const outlineOptionError = "outlineScope and outlineQuery require mode=outline. Use structure and/or a nonblank name fragment up to 128 characters.";
+function validOutlineOptions(input: SyntaxOutlineOptions & { mode?: string }): boolean {
+  const { outlineScope, outlineQuery } = input;
+  if (outlineScope === undefined && outlineQuery === undefined) return true;
+  return input.mode === "outline" && (outlineScope === undefined || outlineScope === "structure")
+    && (outlineQuery === undefined || (typeof outlineQuery === "string" && outlineQuery.length <= 128 && !!outlineQuery.trim()));
+}
+
 const targetError = "Provide symbol except in mode=outline, which requires one file path and no symbol.";
 function validSymbolTarget(input: { symbol?: string; mode?: string; path?: string }): boolean {
   return input.mode === "outline"
@@ -303,6 +311,8 @@ const symbolSearchSchema = z.object({
   path: z.string().optional(),
   maxResults: z.number().int().positive().max(5000).optional(),
   mode: z.enum(["lexical", "syntax", "outline"]).optional(),
+  outlineScope: z.enum(["structure"]).optional().describe("Outline only. Keep members, skip function interiors before the tag budget."),
+  outlineQuery: z.string().min(1).max(128).optional().describe("Outline only. Literal name substring (NFKC, lowercase) before maxResults."),
   nameMatch: z.enum(["exact"]).optional().describe("Syntax only. Exact raw parser spelling (case-sensitive, no NFKC), before maxResults; not semantic binding. Omit for existing folded matching."),
   role: z.enum(syntaxRoles).optional().describe("Syntax mode only. Select one AST role before maxResults; complete covers roleFilter only. References are same-name candidates."),
 });
@@ -314,8 +324,10 @@ export const symbolSearchTool: ToolDefinition<
   name: "symbol_search",
   description:
     "Find symbols in a file/directory. mode:outline lists definitions incl. locals from one file in source order without bodies. mode:syntax uses TS/JS, Python, Rust and Go Tree-sitter tags (512 KiB/file; skips comments/strings). Multiline definitions may include declarationRange for read_file ranges (1-based inclusive). Check sha256 with versioned=true. References are candidates, not LSP. In syntax mode role=definition/import/reference selects only that role before maxResults. nameMatch=exact filters by raw parser identifier spelling (case-sensitive, no NFKC; not semantic binding). Default lexical mode: TS/JS index + heuristics. Long lines are excerpts (truncated=true); skips files over 24 MiB, approximates lines above 1M chars. For complete=false, limitReached, supplementalSearch=incomplete/skipped_limit or scanSummary.complete=false, narrow the path, read the file or use an approved command.",
-  inputSchema: symbolSearchSchema.refine(validSymbolTarget, { message: targetError }).refine(input => input.role === undefined || input.mode === "syntax",
-    { message: "role requires explicit mode=syntax." }).refine(validNameMatch, { message: nameMatchError }),
+  inputSchema: symbolSearchSchema.refine(validSymbolTarget, { message: targetError })
+    .refine(validOutlineOptions, { message: outlineOptionError })
+    .refine(input => input.role === undefined || input.mode === "syntax",
+      { message: "role requires explicit mode=syntax." }).refine(validNameMatch, { message: nameMatchError }),
   risk: "readonly",
   metadata: {
     name: "symbol_search",
@@ -338,9 +350,10 @@ export const symbolSearchTool: ToolDefinition<
         return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "role requires explicit mode=syntax and a valid AST role.") };
       }
       if (!validNameMatch(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", nameMatchError) };
+      if (!validOutlineOptions(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", outlineOptionError) };
       if (input.mode === "outline") {
         if (!validSymbolTarget(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", targetError) };
-        const result = await syntaxFileOutline(context.cwd, input.path!, context.signal);
+        const result = await syntaxFileOutline(context.cwd, input.path!, context.signal, input);
         return { status: "success", output: boundSymbolOutput(result, input.maxResults ?? 200, "all") };
       }
       if (!input.symbol) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", targetError) };
@@ -440,10 +453,12 @@ const definitionSchema = symbolSearchSchema.extend({
   mode: z.enum(["lexical", "syntax", "outline", "definition"]).optional(),
   line: z.number().int().positive().optional().describe("Required for definition: 1-based call-site line."),
   column: z.number().int().positive().optional().describe("Required for definition: 1-based UTF-16 column on the local identifier."),
-}).refine(validSymbolTarget, { message: targetError }).refine(input => input.mode === "definition"
-  ? !!input.path && input.path.length <= 1024 && !!input.symbol && input.symbol.length <= 256 && input.line !== undefined &&
-    input.column !== undefined && input.maxResults === undefined
-  : input.line === undefined && input.column === undefined,
+}).refine(validSymbolTarget, { message: targetError })
+  .refine(validOutlineOptions, { message: outlineOptionError })
+  .refine(input => input.mode === "definition"
+    ? !!input.path && input.path.length <= 1024 && !!input.symbol && input.symbol.length <= 256 && input.line !== undefined &&
+      input.column !== undefined && input.maxResults === undefined
+    : input.line === undefined && input.column === undefined,
   { message: "Only definition mode takes line and column; provide path, symbol, line and column without maxResults." })
   .refine(input => input.role === undefined || input.mode === "syntax", { message: "role requires explicit mode=syntax." })
   .refine(validNameMatch, { message: nameMatchError });
@@ -458,6 +473,7 @@ export const symbolSearchWithDefinition: ToolDefinition<
   inputSchema: definitionSchema,
   async execute(input, context) {
     if (input.mode !== "definition") return symbolSearchTool.execute({ ...input, mode: input.mode }, context);
+    if (!validOutlineOptions(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", outlineOptionError) };
     if (!input.symbol) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", targetError) };
     if (!validNameMatch(input)) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", nameMatchError) };
     if (input.role !== undefined) return { status: "failed", error: errorInfo("TOOL_SCHEMA_ERROR", "role requires explicit mode=syntax.") };
