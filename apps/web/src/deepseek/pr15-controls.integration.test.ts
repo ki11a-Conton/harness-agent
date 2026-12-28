@@ -325,19 +325,26 @@ it('PR15 resumes the same admitted goal inbox after restart without inventing an
   mark('restart:composition-open');
   const restored = await createDeepseekComposition(base, f.config.dataDir); cleanup.push(() => restored.close());
   mark('restart:composition-ready');
-  mark('proof:wait');
-  await expect.poll(() => readFile(join(f.cwd, 'proof.txt'), 'utf8').catch(() => ''), { timeout: 5000 }).toBe('real bytes');
-  mark('proof:visible');
-  // The write is an intermediate effect. The second model response, terminal
-  // persistence and durable inbox acknowledgement still have to finish.
+  // One deadline for the original admission. The file can appear before the
+  // turn settles, or after a slow restart. Inspect its final bytes only once
+  // the durable acknowledgement for this exact prompt is visible.
   mark('inbox:wait-consumed');
   await expect.poll(async () => {
-    observedInboxStatus = (await restored.harness.inbox.listAll(f.sessionId as SessionId))[0]?.status;
+    const inbox = await restored.harness.inbox.listAll(f.sessionId as SessionId);
+    observedInboxStatus = inbox.find(item => item.id === prompt.id)?.status;
     return observedInboxStatus;
   }, { timeout: 15000 }).toBe('consumed');
   mark('inbox:consumed');
   const inbox = await restored.harness.inbox.listAll(f.sessionId as SessionId);
-  expect(inbox).toHaveLength(1); expect(inbox[0]!.id).toBe(prompt.id); expect(inbox[0]!.promotedTurnId).toBeDefined();
+  expect(inbox).toHaveLength(1);
+  expect(inbox[0]).toMatchObject({ id: prompt.id, status: 'consumed' });
+  expect(inbox[0]!.promotedTurnId).toBeDefined();
+  const turns = await restored.harness.store.listTurns(f.sessionId as SessionId);
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({ id: inbox[0]!.promotedTurnId, status: 'completed' });
+  expect(f.config.modelProvider.calls).toHaveLength(2);
+  mark('proof:read');
+  expect(await readFile(join(f.cwd, 'proof.txt'), 'utf8')).toBe('real bytes');
   mark('assertions:complete');
 });
 
