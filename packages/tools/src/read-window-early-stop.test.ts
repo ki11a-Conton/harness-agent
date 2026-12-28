@@ -993,3 +993,42 @@ it("scopeSymbol follows TypeScript angle assertions only to the bound value", as
   expect((await invoke({ path, scopeSymbol: "api.run" })).output).toMatchObject({ startLine: 2 });
   expect((await invoke({ path, scopeSymbol: "wrapped" })).status).toBe("failed");
 });
+
+it.each(["js", "ts", "tsx"])("does not skip class expressions when qualifying members in %s", async extension => {
+  const path = "builder." + extension;
+  const lines = [
+    "class Outer {",
+    "  nested = class Inner {",
+    "    run() { return 1; }",
+    "  };",
+    "  run() { return 2; }",
+    "}",
+    "function build() {",
+    "  const Client = (class {",
+    "    request() { return 3; }",
+    "  });",
+    "  register(class {",
+    "    request() { return 4; }",
+    "  });",
+    "}",
+  ];
+  const source = lines.join("\r\n");
+  await fs.writeFile(join(cwd, path), source);
+  const run = await invoke({ path, scopeSymbol: "Outer.run", versioned: true });
+  expect(run.output).toMatchObject({ content: lines[4], scopeLine: 5, sha256: createHash("sha256").update(source).digest("hex") });
+  const batch = await invoke({ path, scopeSymbols: ["build.Client.request", "Outer.nested.run"] });
+  expect(batch.output).toMatchObject({ ranges: [{ content: lines[2] }, { content: lines[8] }] });
+  expect((await invoke({ path, scopeSymbol: "request" })).error?.message).toContain("[9,12]");
+  expect((await invoke({ path, scopeSymbol: "build.request" })).error?.message).toContain("No supported declaration");
+  expect((await invoke({ path, scopeLine: 12 })).output).toMatchObject({ content: lines[11] });
+});
+
+it("never attributes a sole anonymous class method to an enclosing factory", async () => {
+  const path = "factory.js";
+  await fs.writeFile(join(cwd, path), "function build() {\n  return class {\n    fetch() { return 1; }\n  };\n}\n");
+  const wrong = await invoke({ path, scopeSymbol: "build.fetch", versioned: true });
+  expect(wrong.status).toBe("failed");
+  expect(wrong.output).toBeUndefined();
+  expect(wrong.evidence).toBeUndefined();
+  expect((await invoke({ path, scopeSymbol: "fetch" })).output).toMatchObject({ scopeLine: 3 });
+});

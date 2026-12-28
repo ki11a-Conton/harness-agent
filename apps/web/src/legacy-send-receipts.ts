@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { atomicWriteFile } from "@ar/store-integrity";
+import { readMetadataFile } from "./deepseek/metadata-file.js";
 
 const REQUEST_ID = /^([0-9]{13})\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const FROM_ID = /^[A-Za-z0-9-]{8,64}$/;
@@ -75,12 +76,7 @@ export class LegacySendReceipts {
       if (!info.isFile() || info.size > MAX_BYTES) throw new Error("Legacy receipt ledger is not a bounded regular file");
       const file = await open(this.path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
       try {
-        const stat = await file.stat();
-        if (!stat.isFile() || stat.size > MAX_BYTES) throw new Error("Invalid legacy receipt ledger");
-        const bytes = Buffer.alloc(stat.size + 1);
-        const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-        if (bytesRead !== stat.size) throw new Error("Legacy receipt ledger changed during read");
-        const doc = JSON.parse(bytes.subarray(0, bytesRead).toString("utf8")) as Document;
+        const doc = await readMetadataFile(file, MAX_BYTES, "Legacy receipt ledger") as Document;
         if (!doc || doc.version !== 1 || !Number.isSafeInteger(doc.floor) || doc.floor < 0 ||
           !doc.rows || typeof doc.rows !== "object" || Array.isArray(doc.rows)) throw new Error("Invalid legacy receipt ledger");
         const rows = Object.entries(doc.rows);

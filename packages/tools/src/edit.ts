@@ -567,7 +567,7 @@ export function applyLineRange(
   // appended separately, so it cannot participate in internal line alignment.
   const retainEnd = hasFollowingLine || (body.endsWith("\n") && !text.endsWith("\n"));
   const boundary = retainEnd ? (body[end - 2] === "\r" ? "\r\n" : "\n") : "";
-  let inserted = replacementEol(text, body.slice(start, end - boundary.length), eol);
+  let inserted = replacementEol(text, body.slice(start, end - boundary.length), eol, boundary);
   let head = body.slice(0, start);
   if (inserted.length > 0) {
     if (startOffset === undefined) {

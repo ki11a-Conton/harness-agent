@@ -557,3 +557,21 @@ it.each(["\r\n", "\n"])("lineEdits preserves the selected final separator on app
   expect(undo.output?.sha256).toBe(f.expectedSha256);
   expect(await readFile(f.path, "utf8")).toBe(original);
 });
+
+it.each(["\r\n", "\n"])("single line range uses the same final separator as the batch path, inner EOL=%j", async inner => {
+  const boundary = inner === "\n" ? "\r\n" : "\n";
+  for (const tail of ["", "untouched\n"]) {
+    const block = "first" + inner + "last" + boundary;
+    const original = "\ufeff" + block + tail;
+    const f = await fixture(original);
+    const patch = { path: f.path, profile: "strict" as const, expectedSha256: f.expectedSha256,
+      lineStart: 1, lineEnd: 2, replacement: "first\nlast\nadded" };
+    const append = await editFileTool.execute(patch, f.context);
+    expect(append.status).toBe("success");
+    expect(await readFile(f.path, "utf8")).toBe("\ufeff" + block + "added" + boundary + tail);
+    const undo = await editFileTool.execute({ ...patch, expectedSha256: append.output!.sha256,
+      lineStart: 3, lineEnd: 3, replacement: "" }, f.context);
+    expect(undo.output?.sha256).toBe(f.expectedSha256);
+    expect(await readFile(f.path, "utf8")).toBe(original);
+  }
+});

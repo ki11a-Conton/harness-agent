@@ -236,3 +236,35 @@ describe("package script invocations", () => {
     }
   });
 });
+
+describe("Makefile command boundaries", () => {
+  async function discover(lines: string[], separator = "\n") {
+    const root = mkdtempSync(join(tmpdir(), "ar-make-"));
+    try {
+      writeFileSync(join(root, "Makefile"), lines.join(separator) + separator);
+      const result = await discoverCommands(root, { includeInvocations: true });
+      return result.discovered.filter(row => row.source === "Makefile");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+
+  it.each(["\n", "\r\n"])("keeps each adjacent target and its own recipe with %j", async eol => {
+    const found = await discover([".PHONY: test check build", "", "all:", "test: check",
+      "build:", "\tnode build.js", "", "check:", "\t# run checks", "\tnode check.js"], eol);
+    expect(summarize(found)).toEqual({ test: "make test", build: "node build.js", check: "node check.js" });
+    expect(found.find(t => t.kind === "test")).toMatchObject({
+      confidence: "medium", invocation: { command: "make", args: ["-f", "Makefile", "test"] },
+    });
+  });
+
+  it("does not mistake recipe text, assignments or a continuation for targets", async () => {
+    const found = await discover(["test := value", "typecheck ::= other", "all:", "\t@echo work",
+      "\tlint: example", "SOURCES = one \\", "check: two", "verify:", "\tnode verify.js"]);
+    expect(summarize(found)).toEqual({ verify: "node verify.js" });
+  });
+
+  it("does not substitute the following rule for an inline recipe", async () => {
+    const found = await discover(["test: ; node run.js", "build:", "\tnode build.js"]);
+    expect(found.find(t => t.kind === "test")?.command).toBe("node run.js");
+    expect(found.find(t => t.kind === "build")?.command).toBe("node build.js");
+  });
+});

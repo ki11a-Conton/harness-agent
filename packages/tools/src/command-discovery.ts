@@ -195,27 +195,34 @@ function findPackageManifests(files: string[]): Array<{ file: string; dir: strin
   return ["package.json", ...nested].map(file => ({ file, dir: dirname(file).split(sep).join("/") }));
 }
 
+// Match headers on one physical line. In particular, whitespace after an
+// empty rule must never consume the next rule (which may be the test gate).
 function parseMakefile(text: string, file: string, cwd?: string): DiscoveredCommand[] {
   const out: DiscoveredCommand[] = [];
-  const targetRe = /^\s*([a-zA-Z0-9_.][\w./-]*)\s*:\s*(?:[^=].*)?$/gm;
-  let m: RegExpExecArray | null;
-  const kernels: Array<{ name: string; label: string; line: number }> = [];
-  while ((m = targetRe.exec(text)) !== null) {
-    const name = m[1]!;
-    const parts = name.split("/");
-    const label = (parts[parts.length - 1] ?? "").toLowerCase();
-    kernels.push({ name, label, line: text.slice(0, m.index).split("\n").length });
-  }
-  for (const t of kernels) {
-    const kind = kindOfMakeLabel(t.label);
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length && out.length < 12; i++) {
+    const line = lines[i]!;
+    const rule = /^ *([a-zA-Z0-9_.][\w./-]*)[ \t]*:(?!:{0,2}=)(.*)$/.exec(line);
+    // Continued prerequisites, variable values and recipes are not headers.
+    const first = i;
+    while (i + 1 < lines.length && makeContinues(lines[i]!)) i++;
+    if (!rule) continue;
+    const name = rule[1]!;
+    const kind = kindOfMakeLabel(name.slice(name.lastIndexOf("/") + 1).toLowerCase());
     if (!kind) continue;
-    const recipe = recipeFor(text, t.line);
+    const recipe = first === i ? recipeFor(rule[2]!, lines, i + 1) : undefined;
     out.push({
-      kind, command: recipe || `make ${t.name}`, source: "Makefile", file, confidence: recipe ? "high" : "medium",
-      ...(cwd === undefined ? {} : { invocation: { command: "make", args: ["-f", file, t.name], cwd } }),
+      kind, command: recipe || `make ${name}`, source: "Makefile", file, confidence: recipe ? "high" : "medium",
+      ...(cwd === undefined ? {} : { invocation: { command: "make", args: ["-f", file, name], cwd } }),
     });
   }
-  return out.slice(0, 12);
+  return out;
+}
+
+function makeContinues(line: string): boolean {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === "\\") end--;
+  return (line.length - end) % 2 === 1;
 }
 
 function kindOfMakeLabel(label: string): DiscoveredKind | null {
@@ -228,15 +235,21 @@ function kindOfMakeLabel(label: string): DiscoveredKind | null {
   return null;
 }
 
-function recipeFor(text: string, targetLine: number): string | null {
-  const lines = text.split("\n");
-  for (let i = targetLine; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (i > targetLine && /^\S/.test(line)) break; // next target
-    const m = /^\t+(.+)$/.exec(line) ?? /^\s{2,}([^\s#].+)$/.exec(line);
-    if (m) return m[1]!.trim();
+function recipeFor(header: string, lines: string[], start: number): string | undefined {
+  // Only display a simple inline recipe. For a complex header or continued
+  // command, use the full Make target instead of quoting a fragment.
+  if (header.includes(";")) {
+    const inline = /^[^;#$\\]*;(.*)$/.exec(header)?.[1]?.trim();
+    return inline && !inline.startsWith("#") ? inline : undefined;
   }
-  return null;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (makeContinues(line)) return;
+    const command = line.trim();
+    if (!command || command.startsWith("#")) continue;
+    // The first non-recipe line belongs to a different rule or directive.
+    return line.startsWith("\t") ? command : undefined;
+  }
 }
 
 function parseGuidance(text: string, file: string): DiscoveredCommand[] {

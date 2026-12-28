@@ -274,3 +274,16 @@ describe("final filesystem evidence after authorized verification commands", () 
     expect(result.requests).toBe(1);
   });
 });
+
+it.skipIf(process.platform === "win32")("does not grade a passing Make build as verified when an adjacent test fails", async () => {
+  const cwd = await fixture({}, {
+    Makefile: "all:\ntest:\n\tnode required.cjs\nbuild:\n\tnode build.cjs\n",
+    "required.cjs": 'require("node:fs").writeFileSync("test-ran", "yes"); process.exit(7);',
+    "build.cjs": "process.exit(0);",
+  });
+  const result = await run(cwd);
+  expect(result.outcome.terminationReason).toBe("verification_failed");
+  expect(await readFile(join(cwd, "test-ran"), "utf8")).toBe("yes");
+  expect(result.events.some(event => event.type === "verification.failed")).toBe(true);
+  expect(result.events.some(event => event.type === "verification.completed")).toBe(false);
+});

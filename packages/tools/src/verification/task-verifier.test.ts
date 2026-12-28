@@ -422,3 +422,61 @@ it("rejects a zero exit returned by a standalone adapter after cancellation", as
   expect(result.passed).toBe(false);
   expect(result.checks[0]?.error?.message).toContain("cancelled");
 });
+
+describe("verification cancellation at the observation boundary", () => {
+  const artifact = task([{ kind: "artifact", path: "out.txt" }]);
+
+  it("does not announce steps for a check cancelled before admission", async () => {
+    const phases: string[] = [];
+    const verifier = new TaskVerifier({ onStep: event => phases.push(event.phase) });
+    await expect(verifier.verify(artifact, context({ signal: AbortSignal.abort() }))).rejects.toMatchObject({ name: "AbortError" });
+    expect(phases).toEqual([]);
+  });
+
+  it("pairs a start listener's synchronous cancellation without launching a command", async () => {
+    const controller = new AbortController(), phases: string[] = [];
+    const verifier = new TaskVerifier({ onStep: event => {
+      phases.push(event.phase + ":" + String(event.passed));
+      if (event.phase === "started") controller.abort();
+    } });
+    let executions = 0;
+    const pending = verifier.verify(task([{ kind: "command", command: "example" }]), context({
+      signal: controller.signal, executeCommand: async () => { executions++; return { status: "success", output: { exitCode: 0, durationMs: 1 } }; },
+    }));
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(executions).toBe(0);
+    expect(phases).toEqual(["started:undefined", "completed:false"]);
+  });
+
+  it("does not emit a passing file check after cancellation during the await", async () => {
+    const controller = new AbortController(), completed: boolean[] = [];
+    const verifier = new TaskVerifier({ onStep: event => {
+      if (event.phase === "started") queueMicrotask(() => controller.abort());
+      else completed.push(event.passed!);
+    } });
+    const result = await verifier.verify(artifact, context({ signal: controller.signal }));
+    expect(result).toMatchObject({ passed: false, level: 1, checks: [{ passed: false, error: { message: "verification cancelled" } }] });
+    expect(completed).toEqual([false]);
+  });
+
+  it("cannot promote an interrupted aggregate after its last completed event", async () => {
+    const controller = new AbortController();
+    const verifier = new TaskVerifier({ onStep: event => {
+      if (event.phase === "completed") queueMicrotask(() => controller.abort());
+    } });
+    await expect(verifier.verify(artifact, context({ signal: controller.signal }))).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("reports a cancelled host command even if the adapter returns exit zero", async () => {
+    const controller = new AbortController();
+    const result = await new TaskVerifier().verify(task([{ kind: "command", command: "example" }]), context({
+      signal: controller.signal,
+      executeCommand: async () => {
+        controller.abort();
+        return { status: "success", output: { exitCode: 0, durationMs: 1 } };
+      },
+    }));
+    expect(result.passed).toBe(false);
+    expect(result.checks[0]?.error?.message).toBe("verification cancelled");
+  });
+});

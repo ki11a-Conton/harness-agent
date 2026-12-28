@@ -4,8 +4,8 @@ import { appendDurable, withLock } from "@ar/store-integrity";
 import { isNodeErrorCode } from "@ar/contracts";
 import { discoverCommands, isCommandDiscoverySource, selectDiscoveredCommands, summarize, type VerificationPlanInput } from "@ar/tools";
 
-/** Earlier generations may point to a non-member script or omit a BOM-prefixed root test. */
-export const COMMAND_DISCOVERY_VERSION = "workspace-entrypoints-v2";
+/** Earlier generations could skip a Makefile test immediately after an empty rule. */
+export const COMMAND_DISCOVERY_VERSION = "workspace-entrypoints-v3";
 
 /**
  * P7-6: lazy command discovery for code-changing turns. The agent does not

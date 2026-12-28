@@ -265,6 +265,7 @@ async function switchSession(from) {
     controller: new AbortController(),
     es: null,
     running: false,
+    activityStatus: null,
     connected: false,
     historyLoading: true,
     historyRequestStarted: false,
@@ -334,7 +335,8 @@ async function loadHistoryForView(view) {
     if (isCurrent(view)) {
       view.historyLoading = false;
       $("messages").setAttribute("aria-busy", "false");
-      $("agent-status").textContent = "就绪";
+      // A reconnect or a receipt refresh may replay only events we already saw.
+      $("agent-status").textContent = view.activityStatus ?? "就绪";
       const frames = view.buffer.splice(0);
       for (const frame of frames) dispatch(frame, view);
       recoverUnconfirmed(view.from);
@@ -423,6 +425,7 @@ function setStatus(text, className = "", view = state.view) {
   if (!node) { node = el("div", "line status-line"); node.id = "status-line"; appendNode(node); }
   node.textContent = text;
   node.className = `line status-line${className ? ` ${className}` : ""}`;
+  view.activityStatus = text;
   $("agent-status").textContent = text;
   scrollBottom();
 }

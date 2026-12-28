@@ -576,3 +576,23 @@ it("does not write back a restored matching draft on navigation after a differen
   await first.navigate(b);
   expect(first.drafts()[a]).toBe("keep this edit");
 });
+
+it("keeps the active turn status and stop control in sync across history refreshes", async () => {
+  const web = await browser();
+  expect(web.node("agent-status").textContent).toBe("就绪");
+  web.event({ type: "turn.started", sequence: 1 });
+  web.event({ type: "model.started", sequence: 2 });
+  await web.refresh();
+  expect(web.node("agent-status").textContent).toBe("正在思考…");
+  expect(web.node("cancel-btn").disabled).toBe(false);
+  web.event({ type: "tool.permission_requested", sequence: 3 });
+  await web.refresh();
+  expect(web.node("agent-status").textContent).toBe("等待你的审批…");
+  web.event({ type: "turn.completed", sequence: 4 });
+  await web.refresh();
+  expect(web.node("agent-status").textContent).toBe("任务已完成");
+  expect(web.node("cancel-btn").disabled).toBe(true);
+  await web.navigate(b);
+  expect(web.node("agent-status").textContent).toBe("就绪");
+  expect(web.node("cancel-btn").disabled).toBe(true);
+});

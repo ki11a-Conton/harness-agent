@@ -102,3 +102,20 @@ describe("T1: invalidate only incompatible persisted discovery generations", () 
     expect(service.hints(root)?.commands.test).toBe("current");
   });
 });
+
+it("refreshes old workspace hints that skipped a Makefile test after an empty target", async () => {
+  const { root, dataDir } = await fixture();
+  await writeFile(join(root, "package.json"), "{}");
+  await writeFile(join(root, "Makefile"), "all:\ntest:\n\tnode required.cjs\nbuild:\n\tnode build.cjs\n");
+  const stale = { cwd: root, discoveryVersion: "workspace-entrypoints-v2", commands: { build: "node build.cjs" },
+    verificationCommands: { build: { command: "make", args: ["-f", "Makefile", "build"] } }, discoveredAt: 1 };
+  await writeFile(join(dataDir, "command-hints.jsonl"), JSON.stringify(stale) + "\n");
+  const service = new CommandDiscoveryService({ dataDir });
+  await service.loadPersisted();
+  expect(service.hints(root)).toBeUndefined();
+  const hints = await service.maybeDiscover(root);
+  expect(hints?.verificationCommands?.test).toEqual({ command: "make", args: ["-f", "Makefile", "test"] });
+  const restarted = new CommandDiscoveryService({ dataDir });
+  await restarted.loadPersisted();
+  expect(restarted.hints(root)).toEqual(hints);
+});

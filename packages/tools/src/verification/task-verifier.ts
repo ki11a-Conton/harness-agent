@@ -72,6 +72,9 @@ export class TaskVerifier implements Verifier {
     const checks = await Promise.all(specs.map((spec, index) =>
       commands[index] ?? this.runCheck(spec, context)));
     const passed = checks.length > 0 && checks.every((c) => c.passed);
+    // A final step observer can cancel while the aggregate is settling.
+    // Preserve explicit failures, but never promote a cancelled success.
+    if (passed) context.signal?.throwIfAborted();
 
     return {
       level: checks.length === 0 ? 0 : passed ? 3 : 1,
@@ -94,15 +97,16 @@ export class TaskVerifier implements Verifier {
     // the work, completed carries the outcome. Subagent testsRun references
     // these refs.
     const ref = `verification.step:${spec.kind}:${"command" in spec ? this.commandRef(spec) : "path" in spec ? spec.path : "statement" in spec ? spec.statement : "?"}`;
-    this.onStep?.({
-      ref,
-      phase: "started",
-      kind: spec.kind,
-      description: spec.description ?? spec.kind,
-      sessionId: context.sessionId,
-      turnId: context.turnId,
-    });
     context.signal?.throwIfAborted();
+    const step = {
+      ref, kind: spec.kind, description: spec.description ?? spec.kind,
+      sessionId: context.sessionId, turnId: context.turnId,
+    };
+    this.onStep?.({ ...step, phase: "started" });
+    if (context.signal?.aborted) {
+      this.onStep?.({ ...step, phase: "completed", passed: false, detail: "verification cancelled" });
+      context.signal.throwIfAborted();
+    }
     const check = await (() => {
       switch (spec.kind) {
         case "command":
@@ -115,16 +119,12 @@ export class TaskVerifier implements Verifier {
           return this.checkDiff(spec, context);
       }
     })();
-    this.onStep?.({
-      ref,
-      phase: "completed",
-      kind: spec.kind,
-      description: spec.description ?? spec.kind,
-      passed: check.passed,
-      detail: check.evidence?.description,
-      sessionId: context.sessionId,
-      turnId: context.turnId,
-    });
+    // Even synchronous file checks cross an await before publication.
+    if (check.passed && context.signal?.aborted) {
+      check.passed = false;
+      check.error = this.err("VERIFICATION_FAILED", "verification cancelled");
+    }
+    this.onStep?.({ ...step, phase: "completed", passed: check.passed, detail: check.evidence?.description });
     return check;
   }
 
@@ -201,7 +201,8 @@ export class TaskVerifier implements Verifier {
         return {
           id: `command:${this.commandRef(spec)}`, kind: "command" as const, description, passed,
           ...(result.output !== undefined ? { evidence: { type: "test" as const, description: `exit code ${result.output.exitCode} in ${result.output.durationMs}ms`, source: spec.command, timestamp: Date.now() } } : {}),
-          ...(!passed ? { error: this.err("VERIFICATION_FAILED", result.error?.message ?? `command ${result.status}; no successful exit observed`) } : {}),
+          ...(!passed ? { error: this.err("VERIFICATION_FAILED", result.error?.message ?? (context.signal?.aborted
+            ? "verification cancelled" : `command ${result.status}; no successful exit observed`)) } : {}),
         };
       }
       if (this.executor === undefined) throw new Error("verification command has no authorized execution adapter");

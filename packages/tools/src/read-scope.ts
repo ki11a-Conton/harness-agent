@@ -85,21 +85,23 @@ function identifier(node: Node | null): string | undefined {
   return isScopeName(id) ? id : undefined;
 }
 
-// Receiver types and object bindings qualify members without becoming
-// scopeLine targets. An anonymous object still separates its members from
-// outer names. Track at most three owner segments for a four-part selector.
+// Receiver types, object literals and class expressions qualify members
+// without becoming scopeLine targets. An anonymous container still blocks
+// matches across it. Track at most three owners for a four-part selector.
 function pushOwner(path: Array<string | undefined>, node: Node): void {
   if (node.type === "method_declaration") {
     path.push(goReceiverOwner(node));
     return;
   }
   let owner: Node | null = null;
-  if (node.type === "object") {
+  if (node.type === "object" || node.type === "class") {
     let parent = node.parent;
     while (parent && expressionWrappers.has(parent.type)) parent = parent.parent;
     if (parent && bindings.has(parent.type)) {
       const field = parent.type === "pair" ? "key" : parent.type === "assignment_expression" ? "left" : "name";
       owner = parent.childForFieldName(field) ?? parent.childForFieldName("property");
+    } else if (node.type === "class") {
+      owner = node.childForFieldName("name");
     }
   } else if (node.type === "assignment_expression") {
     const left = node.childForFieldName("left");
@@ -150,7 +152,7 @@ function declarationsAt(root: Node, selector: ScopeSelector, signal: AbortSignal
     if ((remaining -= node.namedChildCount) < 0) throw new Error("Scope traversal limit reached. Use offset/limit.");
     const declaration = describe(node, { startLine: outer.startPosition.row + 1, endLine: lastLine(outer) });
     const pathLength = path.length;
-    if (qualified && (node.type === "object" || declaration)) pushOwner(path, node);
+    if (qualified && (node.type === "object" || node.type === "class" || declaration)) pushOwner(path, node);
     if (declaration) {
       ancestors.push(declaration);
       if (queries.length) {
