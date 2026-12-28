@@ -90,6 +90,8 @@ CLI/Web 产品入口会在加载存储前取得数据目录所有权。同一台
 
 大纲里局部变量太多时，给 `symbol_search` 加上 `"outlineScope":"structure"`，即可跳过函数体，保留外部函数名和类成员。只记得部分名字时，可用 `"outlineQuery":"quote"` 在结果上限之前筛选名称。两项都只用于 `mode:"outline"`，可以单独使用。需要查找嵌套函数或局部变量时，省略 `outlineScope`。[示例、限制及对照结果](../tasks/CODING-OUTLINE-STRUCTURE-20261227.md)
 
+Go 或 Rust 文件里有多个同名方法时，可在结构大纲里查找 `owner`。例如 `owner` 是 `Retail`、`name` 是 `Quote` 时，可用 `read_file` 读取 `{"path":"price.go","scopeSymbol":"Retail.Quote","versioned":true}`。若同一类型上仍有多个匹配，可按大纲行号用 `scopeLine` 查看。[泛型示例和限制](../tasks/CODING-RECEIVER-READ-20261228.md)
+
 多个 JS/TS 文件有同名函数时，可在启动 CLI 或 Web 前设置 `HARNESS_LOCAL_JS_DEFINITION=1`，新建会话后让 `symbol_search` 从调用位置沿相对导入查找定义。这个只读实验默认关闭。[调用示例、限制与离线对照](research/local-js-definition.md)
 
 只需要匹配文件的路径时，可以调用 `grep_search`，例如 `{"pattern":"createSession","literal":true,"outputMode":"files","maxResults":20}`。`files` 中的路径相对于当前工作目录，可直接传给 `read_file`。此模式下，`summary.complete` 表示匹配文件清单是否完整。文件数或输出字节数超限都会保留已找到的完整路径，并将清单标为不完整。

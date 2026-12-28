@@ -5,6 +5,8 @@ import { createHash } from "node:crypto";
 import { dirname, join, relative, resolve } from "node:path";
 import type { LineRange } from "./read-ranges.js";
 import type { Node } from "@vscode/tree-sitter-wasm";
+import { isScopeName } from "./read-source.js";
+import { methodOwner } from "./syntax-receiver.js";
 import { syntaxLanguageForFile, withSyntaxTree } from "./syntax-parser.js";
 import { skipped, inheritIgnoreLayers, ignored, type IgnoreLayer } from "./syntax-scope.js";
 import ignore from "ignore";
@@ -18,6 +20,8 @@ export interface SyntaxTag {
   line: number; endLine: number; column: number; text: string; truncated?: true;
   /** Inclusive read_file lines of the enclosing multiline declaration node, not the identifier. */
   declarationRange?: LineRange;
+  /** Optional Go/Rust owner in the structure projection only. */
+  owner?: string;
 }
 interface ParsedTags { tags: SyntaxTag[]; complete: boolean; bytes: number }
 const cache = new Map<string, ParsedTags>();
@@ -97,6 +101,10 @@ async function parseTags(content: string, language: string, signal: AbortSignal 
           const startLine = parent.startPosition.row + 1;
           const end = parent.endPosition;
           const endLine = end.row + (end.column === 0 ? 0 : 1);
+          if (structure && (language === "go" || language === "rust") && isScopeName(name)) {
+            const owner = methodOwner(parent);
+            if (owner) tag.owner = owner;
+          }
           if (endLine > startLine) tag.declarationRange = { startLine, endLine };
         }
         tags.push(tag);
@@ -263,8 +271,8 @@ export async function syntaxFileOutline(root: string, path: string, signal?: Abo
     if (tag.role !== "definition") continue;
     definitionsObserved++;
     if (query !== undefined && !foldedName(tag.name).includes(query)) continue;
-    const { name, kind, line, column, declarationRange } = tag;
-    hits.push({ name, kind, line, column, ...(declarationRange ? { declarationRange } : {}) });
+    const { name, kind, line, column, declarationRange, owner } = tag;
+    hits.push({ name, kind, line, column, ...(owner ? { owner } : {}), ...(declarationRange ? { declarationRange } : {}) });
   }
   return {
     mode: "outline" as const, indexer: index.indexer, semantic: false,

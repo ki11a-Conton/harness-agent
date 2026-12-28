@@ -311,7 +311,7 @@ const symbolSearchSchema = z.object({
   path: z.string().optional(),
   maxResults: z.number().int().positive().max(5000).optional(),
   mode: z.enum(["lexical", "syntax", "outline"]).optional(),
-  outlineScope: z.enum(["structure"]).optional().describe("Outline only. Keep members, skip function interiors before the tag budget."),
+  outlineScope: z.enum(["structure"]).optional().describe("Outline only. Skip function bodies. Try owner.name as read_file scopeSymbol."),
   outlineQuery: z.string().min(1).max(128).optional().describe("Outline only. Literal name substring (NFKC, lowercase) before maxResults."),
   nameMatch: z.enum(["exact"]).optional().describe("Syntax only. Exact raw parser spelling (case-sensitive, no NFKC), before maxResults; not semantic binding. Omit for existing folded matching."),
   role: z.enum(syntaxRoles).optional().describe("Syntax mode only. Select one AST role before maxResults; complete covers roleFilter only. References are same-name candidates."),

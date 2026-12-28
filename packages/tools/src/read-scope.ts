@@ -4,6 +4,7 @@ import { fileSha256 } from "./file-coordination.js";
 import { mergeOverlaps, type LineRange, type RangedRead } from "./read-ranges.js";
 import { isScopeName, readSourceLines } from "./read-source.js";
 import { DEFAULT_READ_BYTES, DEFAULT_READ_LINES } from "./read-window.js";
+import { goReceiverOwner, rustImplOwner } from "./syntax-receiver.js";
 import { syntaxLanguageForFile, withSyntaxTree } from "./syntax-parser.js";
 
 interface Declaration extends LineRange { kind: string; name?: string }
@@ -84,10 +85,14 @@ function identifier(node: Node | null): string | undefined {
   return isScopeName(id) ? id : undefined;
 }
 
-// An object binding qualifies its members without making the object itself
-// a scopeLine target. An anonymous object still separates its members from
+// Receiver types and object bindings qualify members without becoming
+// scopeLine targets. An anonymous object still separates its members from
 // outer names. Track at most three owner segments for a four-part selector.
 function pushOwner(path: Array<string | undefined>, node: Node): void {
+  if (node.type === "method_declaration") {
+    path.push(goReceiverOwner(node));
+    return;
+  }
   let owner: Node | null = null;
   if (node.type === "object") {
     let parent = node.parent;
@@ -156,6 +161,10 @@ function declarationsAt(root: Node, selector: ScopeSelector, signal: AbortSignal
           if (query.candidates.length === 1) query.selected = ancestors.slice(-5).reverse();
           if (query.candidates.length === 9) saturated++;
         }
+        // A generic impl qualifies its members but is not another declaration
+        // of the struct. Do this after matching the impl itself.
+        if (qualified && node.type === "impl_item" && !declaration.name)
+          path[path.length - 1] = rustImplOwner(node);
       } else {
         // Every declaration on a single line must be nested in the previous
         // one. Siblings on the same line cannot be disambiguated by position.
