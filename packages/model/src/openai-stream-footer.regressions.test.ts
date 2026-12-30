@@ -289,3 +289,80 @@ describe("OpenAI stream footer, cancellation and reader ownership", () => {
     expect(stderr.mock.calls).toEqual([["[degraded] openai.reader.releaseLock: response cleanup failed\n"]]);
   });
 });
+
+describe("completion across partial usage and slow transport cleanup", () => {
+  it.each([{}, [], "pending", { total_tokens: 160 }].map(placeholder => ({ placeholder })))("looks past a placeholder $placeholder on the finish frame", async ({ placeholder }) => {
+    const events = await collect(new Response(text + terminal("stop", { usage: placeholder }) + footer));
+    expect(result(events).usage).toEqual({ inputTokens: 137, outputTokens: 23 });
+  });
+
+  it.each([false, true])("reads actual totals after a cache diagnostic without counts, earlier snapshot=%s", async earlier => {
+    const prefix = earlier ? sse({ choices: [], usage: { prompt_tokens: 7 } }) : "";
+    const issue = { prompt_cache_hit_tokens: null };
+    const ending = earlier ? terminal("stop") + sse({ choices: [], usage: issue }) : terminal("stop", { usage: issue });
+    const events = await collect(new Response(prefix + text + ending + footer));
+    expect(result(events).usage).toEqual({ inputTokens: 137, outputTokens: 23, cacheUsageIssue: "invalid" });
+  });
+
+  it("does not drop a tool call's real footer after an empty usage event", async () => {
+    const events = await collect(new Response(tool + terminal("tool_calls") + sse({ choices: [], usage: {} }) + footer));
+    expect(result(events)).toMatchObject({ finishReason: "tool_calls", usage: { inputTokens: 137, outputTokens: 23 } });
+    expect(events.filter(e => e.type === "tool_call_delta")).toHaveLength(1);
+  });
+
+  it.each(["stop", "abort", "http"])("releases a %s reader without waiting for a stalled cancel promise", async mode => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let cancelling!: () => void;
+    const started = new Promise<void>(resolve => { cancelling = resolve; });
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) { c.enqueue(encode(mode === "http" ? "x".repeat(65536) : text + terminal("stop", { usage }))); },
+      cancel() { cancelling(); return pending; },
+    });
+    const events = collect(new Response(stream, { status: mode === "http" ? 403 : 200 }), {
+      abortAt: event => mode === "abort" && event.type === "text_delta",
+    });
+    await started;
+    try {
+      // A cancellation that needs a second consumer must not block this one.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(stream.locked).toBe(false);
+      const settled = await Promise.race([events, Promise.resolve(null)]);
+      expect(settled).not.toBeNull();
+      if (mode === "http") expect(settled?.at(-1)).toMatchObject({ type: "error", error: { provider: { status: 403 } } });
+      else expect(result(settled!).finishReason).toBe(mode === "abort" ? "cancelled" : "stop");
+    } finally { release(); await events; }
+  });
+});
+
+it("aborts a pending diagnostic read even if the response body ignores the fetch signal", async () => {
+  const controller = new AbortController();
+  let unblock!: ReadableStreamDefaultController<Uint8Array>;
+  let started!: () => void;
+  const reading = new Promise<void>(resolve => { started = resolve; });
+  const cancel = vi.fn();
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) { unblock = c; },
+    pull() { started(); },
+    cancel,
+  }, { highWaterMark: 0 });
+  const fetch = vi.fn(async () => new Response(stream, { status: 429 }));
+  vi.stubGlobal("fetch", fetch);
+  const pending = (async () => {
+    const events: ModelEvent[] = [];
+    for await (const e of client().generate({ messages: [] }, controller.signal)) events.push(e);
+    return events;
+  })();
+  await reading;
+  controller.abort();
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stream.locked).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(result(await pending).finishReason).toBe("cancelled");
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally {
+    if (!cancel.mock.calls.length) unblock.close();
+    await pending;
+  }
+});

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { readMetadataFile } from "./metadata-file.js";
 import { decodeScheduleRecord } from "./schedule-pure/domain.js";
 import type { ScheduleRecord, ScheduleDeliveryRecord } from "./schedule-pure/types.js";
 
@@ -38,11 +39,15 @@ export class ActivityStore {
   }
   private async load(): Promise<ScheduleDocument> {
     let value: unknown;
+    // Only initial absence means a new store. A later ENOENT must not
+    // turn an existing document into an empty successful read or update.
+    let observed = false;
     try {
       const parent = dirname(this.path);
       if ((await lstat(parent)).isSymbolicLink()) throw new Error("Task directory is a symlink");
       const expected = join(await realpath(parent), basename(this.path));
       const stat = await lstat(this.path);
+      observed = true;
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024 * 1024) throw new Error("Invalid task state file");
       const file = await open(this.path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
       try {
@@ -50,19 +55,9 @@ export class ActivityStore {
         const actual = await realpath(this.path);
         const samePath = process.platform === "win32" ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
         if (!opened.isFile() || opened.nlink !== 1 || opened.size > 16 * 1024 * 1024 || !samePath) throw new Error("Invalid opened task state file");
-        // A local writer can grow a regular file after stat. Bound the bytes
-        // read from the same descriptor rather than reopening by pathname.
-        const chunks: Buffer[] = []; let bytes = 0;
-        while (bytes <= 16 * 1024 * 1024) {
-          const buffer = Buffer.alloc(Math.min(64 * 1024, 16 * 1024 * 1024 + 1 - bytes));
-          const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
-          if (bytesRead === 0) break;
-          bytes += bytesRead; chunks.push(buffer.subarray(0, bytesRead));
-        }
-        if (bytes > 16 * 1024 * 1024) throw new Error("Task state exceeds its durable byte budget");
-        value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        value = await readMetadataFile(file, 16 * 1024 * 1024, "Task state");
       } finally { await file.close(); }
-    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, tasks: {} }; throw error; }
+    } catch (error) { if (!observed && (error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, tasks: {} }; throw error; }
     if (!record(value) || value.version !== 1 || !record(value.tasks) || Object.keys(value.tasks).length > 1000) throw new Error("Invalid task state document");
     for (const [id, task] of Object.entries(value.tasks)) {
       if (!record(task) || typeof task.sessionId !== "string" || task.sessionId.length === 0

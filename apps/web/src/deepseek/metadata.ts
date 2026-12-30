@@ -91,9 +91,13 @@ export class SessionMetadataStore {
 
   private async load(): Promise<Document> {
     if (this.path === undefined) return structuredClone(this.memory);
+    // Only initial absence means a new store. A later ENOENT must not
+    // turn an existing document into an empty successful read or update.
+    let observed = false;
     try {
       if ((await lstat(dirname(this.path))).isSymbolicLink()) throw new Error("Session metadata directory is a symlink");
       if ((await lstat(this.path)).isSymbolicLink()) throw new Error("Session metadata file is a symlink");
+      observed = true;
       const file = await open(this.path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
       let raw: unknown;
       try {
@@ -103,7 +107,7 @@ export class SessionMetadataStore {
       for (const value of Object.values(raw.sessions)) validateSession(value);
       return raw as unknown as Document;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, sessions: {} };
+      if (!observed && (error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, sessions: {} };
       throw error;
     }
   }

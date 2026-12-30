@@ -15,5 +15,8 @@ export async function readMetadataFile(file: FileHandle, limit: number, label: s
   }
   signal?.throwIfAborted();
   if (offset !== stat.size) throw new Error(label + " changed size during read");
-  return JSON.parse(bytes.toString("utf8", 0, offset));
+  // A replacement character in a decoded title or prompt could be persisted
+  // by the next unrelated update. Require the original bytes to be valid.
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, offset));
+  return JSON.parse(text);
 }

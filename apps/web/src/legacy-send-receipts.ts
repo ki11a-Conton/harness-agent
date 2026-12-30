@@ -71,8 +71,12 @@ export class LegacySendReceipts {
 
   private async load(): Promise<Document> {
     if (!this.path) return structuredClone(this.memory);
+    // Only initial absence means a new store. A later ENOENT must not
+    // turn an existing document into an empty successful read or update.
+    let observed = false;
     try {
       const info = await lstat(this.path);
+      observed = true;
       if (!info.isFile() || info.size > MAX_BYTES) throw new Error("Legacy receipt ledger is not a bounded regular file");
       const file = await open(this.path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
       try {
@@ -89,7 +93,7 @@ export class LegacySendReceipts {
         return doc;
       } finally { await file.close(); }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty();
+      if (!observed && (error as NodeJS.ErrnoException).code === "ENOENT") return empty();
       throw error;
     }
   }

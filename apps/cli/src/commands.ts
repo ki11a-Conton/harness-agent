@@ -590,16 +590,21 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
     const interaction = new AbortController();
     const handled = new Set<string>();
     let observedSequence = deps.runHost?.event === undefined ? 0 : (await deps.events.list(session.id)).at(-1)?.sequence ?? 0;
+    const publishProgress = (events: AgentEvent[]) => {
+      if (!deps.runHost?.event) return;
+      for (const event of events) {
+        if (event.sequence <= observedSequence) continue;
+        observedSequence = event.sequence;
+        if (event.turnId === turnId) deps.runHost.event(event);
+      }
+    };
     let polling = false;
     const approvePending = async () => {
       if (polling || interaction.signal.aborted || deps.runHost === undefined) return;
       polling = true;
       try {
         if (deps.runHost.event !== undefined) {
-          for (const event of await deps.events.list(session.id, { afterSequence: observedSequence })) {
-            observedSequence = event.sequence;
-            deps.runHost.event(event);
-          }
+          publishProgress(await deps.events.list(session.id, { afterSequence: observedSequence }));
         }
         for (const request of deps.approvalStore.listPending(session.id)) {
           if (interaction.signal.aborted) break;
@@ -683,6 +688,9 @@ export async function runSessionTurn(session: Session, text: string, deps: Comma
     }
 
     const events = (await deps.events.list(session.id)).filter(event => event.turnId === turnId);
+    // Short turns can settle before the first poll. The last in-flight poll
+    // has joined, so the journal cursor can deliver the remaining events once.
+    publishProgress(events);
     const messages = await deps.store.listMessagesByTurn(session.id, turnId as import("@ar/contracts").TurnId);
     // A textless cap has no message. Do not fall back to an earlier failed
     // verification answer or an internal checkpoint from the same turn.

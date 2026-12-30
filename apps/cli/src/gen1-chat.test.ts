@@ -796,3 +796,52 @@ it("labels an explicit provider error as incomplete after reopening", async () =
     expect(provider.calls).toHaveLength(2);
   } finally { await second.close?.(); }
 });
+
+it.each([false, true])("delivers all current CLI progress once even when the turn finishes between polls, durable=%s", async durable => {
+  const cwd = await root(), dataDir = durable ? await root() : undefined;
+  const deps = await createDefaultDeps({ cwd, dataDir, agentPrompt: "coding-v1",
+    provider: new ScriptedModelProvider([ScriptedModelProvider.text("one"), ScriptedModelProvider.text("two")]) });
+  const seen: Array<{ sequence: number; type: string; turnId: string | undefined }> = [];
+  // Hold the CLI polling interval, leaving real RPC, storage and model calls intact.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    deps.runHost = {
+      approve: async () => "deny",
+      event: ({ sequence, type, turnId }) => { seen.push({ sequence, type, turnId }); },
+    };
+    expect((await runCommand(["run", cwd, "first"], deps)).exitCode).toBe(0);
+    const session = (await deps.store.listSessions())[0]!;
+    expect((await runSessionTurn(session, "second", deps)).exitCode).toBe(0);
+    const journal = await deps.events.list(session.id);
+    const progress = (type: string) => ["model.started", "model.completed", "turn.completed"].includes(type);
+    const expected = journal.filter(e => progress(e.type)).map(({ sequence, type, turnId }) => ({ sequence, type, turnId }));
+    expect(expected.filter(e => e.type === "model.started")).toHaveLength(2);
+    expect(seen.filter(e => progress(e.type))).toEqual(expected);
+    expect(new Set(seen.map(e => e.sequence)).size).toBe(seen.length);
+  } finally {
+    vi.useRealTimers();
+    await deps.close?.();
+  }
+});
+
+it("does not repeat live CLI progress when flushing the tail of a settled turn", async () => {
+  const cwd = await root(), seen: string[] = [];
+  let during: string[] = [];
+  async function* reply() {
+    await vi.advanceTimersByTimeAsync(25);
+    during = [...seen];
+    yield* ScriptedModelProvider.text("ok");
+  }
+  const deps = await createDefaultDeps({ cwd, agentPrompt: "coding-v1", provider: new ScriptedModelProvider([reply()]) });
+  deps.runHost = { approve: async () => "deny", event: event => { seen.push(event.type); } };
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    expect((await runCommand(["run", cwd, "short"], deps)).exitCode).toBe(0);
+    expect(during).toContain("model.started");
+    expect(seen.filter(t => t === "model.started" || t === "model.completed" || t === "turn.completed"))
+      .toEqual(["model.started", "model.completed", "turn.completed"]);
+  } finally {
+    vi.useRealTimers();
+    await deps.close?.();
+  }
+});

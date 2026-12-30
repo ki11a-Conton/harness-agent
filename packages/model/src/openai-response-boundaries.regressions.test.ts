@@ -169,3 +169,37 @@ describe("OpenAI error-body and stream protocol boundaries", () => {
     expect(body.locked).toBe(false);
   });
 });
+
+describe("UTF-8 boundaries on the model stream", () => {
+  const corrupted = (source: string) => {
+    const bytes = Buffer.from(source);
+    const at = bytes.indexOf("a.txt");
+    if (at < 0) throw new Error("missing fixture marker");
+    bytes[at] = 0xff;
+    return bytes;
+  };
+  it.each([false, true])("never turns malformed tool argument bytes into a different path, bytewise=%s", async bytewise => {
+    const bytes = corrupted(text + tool + stop + done);
+    const body = new ReadableStream<Uint8Array>({ start(controller) {
+      if (bytewise) for (const b of bytes) controller.enqueue(Uint8Array.of(b));
+      else controller.enqueue(bytes);
+      controller.close();
+    } });
+    const events = await collect(new Response(body));
+    expect(terminal(events)).toMatchObject([{ type: "completed", result: {
+      text: "kept", finishReason: "error", error: { provider: { kind: "protocol" }, safeToRetry: false },
+    } }]);
+    expect(events.some(e => e.type === "tool_call_delta")).toBe(false);
+    expect(JSON.stringify(events)).not.toContain("�.txt");
+  });
+
+  it("distinguishes a valid U+FFFD from a decoding failure", async () => {
+    const events = await collect(new Response(tool.replace("a.txt", "�.txt") + stop + done));
+    expect(terminal(events)).toMatchObject([{ result: { finishReason: "stop", toolCalls: [{ args: { path: "�.txt" } }] } }]);
+  });
+
+  it("keeps an earlier normal finish even with invalid trailing bytes in the same read", async () => {
+    const events = await collect(new Response(corrupted(text + stop + tool + done)));
+    expect(terminal(events)).toMatchObject([{ result: { finishReason: "stop", text: "kept" } }]);
+  });
+});

@@ -1,5 +1,5 @@
 import { RequestPrefixObserver, type RequestPrefixObservation } from "./request-prefix-observer.js";
-import { parseOpenAIUsage } from "./openai-usage.js";
+import { OpenAIUsageAccumulator } from "./openai-usage.js";
 import type {
   FinishReason,
   Message,
@@ -256,11 +256,27 @@ function streamTerminationError(
   );
 }
 
-async function summarizeBody(response: Response): Promise<string> {
+// cancel() closes the reader locally, but the underlying transport may defer
+// acknowledgement (e.g. the other branch of a tee). Don't hold the generator
+// or the reader lock open while waiting for remote cleanup.
+function closeReader(reader: ReadableStreamDefaultReader<Uint8Array>, site: "reader" | "errorBody"): void {
+  const failed = () => { process.stderr.write(`[degraded] openai.${site}.cancel: response cleanup failed\n`); };
+  try { void reader.cancel().catch(failed); } catch { failed(); }
+  try { reader.releaseLock(); } catch {
+    process.stderr.write(`[degraded] openai.${site}.releaseLock: response cleanup failed\n`);
+  }
+}
+
+async function summarizeBody(response: Response, signal: AbortSignal): Promise<string> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const close = () => {
+    if (reader) closeReader(reader, "errorBody");
+    reader = undefined;
+  };
   try {
     reader = response.body?.getReader();
-    if (!reader) return "";
+    if (!reader || signal.aborted) return "";
+    signal.addEventListener("abort", close, { once: true });
     const decoder = new TextDecoder();
     let text = "";
     let bytes = 0;
@@ -281,14 +297,8 @@ async function summarizeBody(response: Response): Promise<string> {
     // whole call; the real response body is not degraded by this summary.
     return "";
   } finally {
-    if (reader) {
-      try { await reader.cancel(); } catch {
-        process.stderr.write("[degraded] openai.errorBody.cancel: response cleanup failed\n");
-      }
-      try { reader.releaseLock(); } catch {
-        process.stderr.write("[degraded] openai.errorBody.releaseLock: response cleanup failed\n");
-      }
-    }
+    signal.removeEventListener("abort", close);
+    close();
   }
 }
 
@@ -616,7 +626,7 @@ async function* streamChatCompletion(
     }
 
     if (!response.ok) {
-      const detail = await summarizeBody(response);
+      const detail = await summarizeBody(response, effectiveSignal);
       // Reading an error body is still part of the request. Native fetch aborts
       // that read on cancellation/deadline; the best-effort summary deliberately
       // swallows its exception, so restore the actual terminal cause here before
@@ -690,12 +700,13 @@ async function* streamChatCompletion(
   }
 
   const decoder = new SseEventDecoder();
-  let payloads: string[] = [];
+  let payloads: Array<string | null> = [];
   let streamEnded = false;
   let text = "";
   /** Accumulated thinking-mode reasoning content (deepseek reasoning_content). */
   let reasoning = "";
   const toolCalls = new Map<number, { id: string; name: string; args: string }>();
+  const counters = new OpenAIUsageAccumulator();
   let usage: Usage | undefined;
   let aborted = false;
   let normalReason: "stop" | "tool_calls" | "length" | undefined;
@@ -735,7 +746,11 @@ async function* streamChatCompletion(
     return events;
   };
 
-  const processData = (payload: string): { events: ModelEvent[]; finished: boolean } => {
+  const processData = (payload: string | null): { events: ModelEvent[]; finished: boolean } => {
+    if (payload === null) {
+      if (normalReason !== undefined) return { events: [], finished: false };
+      return { events: finishEvents("error", streamPayloadError("malformed UTF-8 data"), false), finished: true };
+    }
     if (payload === "[DONE]") {
       // R1: DONE closes the transport; it does not certify model completion.
       // A stored normal reason certifies the output; the transport can close
@@ -774,30 +789,15 @@ async function* streamChatCompletion(
       return { events: !semanticOutputSeen ? [{ type: "error", error: info, timestamp: Date.now() }] : finishEvents("error", info), finished: true };
     }
     const choice = chunk.choices?.[0];
-    if (chunk.usage) {
-      const snapshot = parseOpenAIUsage(chunk.usage);
-      if (snapshot !== undefined) {
-        usage = { ...usage, ...snapshot };
-        if (snapshot.cacheUsageIssue !== undefined) {
-          delete usage.cacheReadTokens;
-          delete usage.cacheUsageSource;
-        } else if (snapshot.cacheReadTokens !== undefined) {
-          delete usage.cacheUsageIssue;
-        }
-        // A later cumulative footer may revise input without repeating cache
-        // details. Revalidate the merged subset instead of retaining stale hits.
-        if (usage.inputTokens !== undefined && usage.cacheReadTokens !== undefined && usage.cacheReadTokens > usage.inputTokens) {
-          usage.cacheUsageIssue = "invalid";
-          delete usage.cacheReadTokens;
-          delete usage.cacheUsageSource;
-        }
-        events.push({ type: "usage", usage, timestamp: Date.now() });
-      }
+    const observation = chunk.usage == null ? undefined : counters.observe(chunk.usage);
+    if (observation !== undefined) {
+      usage = observation.usage;
+      events.push({ type: "usage", usage, timestamp: Date.now() });
     }
     if (normalReason !== undefined) {
       // The output boundary is immutable. Only a final usage snapshot may
       // arrive after it; later choices cannot add output or alter tool intent.
-      return chunk.usage
+      return observation?.hasCounts
         ? { events: [...events, ...finishEvents(normalReason)], finished: true }
         : { events, finished: false };
     }
@@ -834,7 +834,7 @@ async function* streamChatCompletion(
       // An earlier usage snapshot can be partial. Finish immediately only if
       // this normal finish frame itself carries usage; otherwise read the
       // requested standalone footer, DONE, or EOF before completing.
-      return chunk.usage
+      return observation?.hasCounts
         ? { events: [...events, ...finishEvents(reason)], finished: true }
         : { events, finished: false };
     }
@@ -870,9 +870,10 @@ async function* streamChatCompletion(
         }
         if (aborted) break;
         if (streamEnded && payloads.length === 0) continue;
-        const payload = payloads.shift()!.trim();
-        if (!payload) continue;
-        const parsed = processData(payload);
+        const payload = payloads.shift();
+        const data = payload === null ? null : payload?.trim();
+        if (data === undefined || data === "") continue;
+        const parsed = processData(data);
         events = parsed.events;
         finalFrame = parsed.finished;
       }
@@ -906,12 +907,7 @@ async function* streamChatCompletion(
     effectiveSignal.removeEventListener("abort", onAbort);
     // The generator owns the body reader, including when its consumer returns
     // early. Cleanup must never replace the original result or read error.
-    try { await reader.cancel(); } catch {
-      process.stderr.write("[degraded] openai.reader.cancel: response cleanup failed\n");
-    }
-    try { reader.releaseLock(); } catch {
-      process.stderr.write("[degraded] openai.reader.releaseLock: response cleanup failed\n");
-    }
+    closeReader(reader, "reader");
   }
 
   if (aborted && !finished) {

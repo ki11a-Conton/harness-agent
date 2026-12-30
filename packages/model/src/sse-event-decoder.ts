@@ -5,53 +5,60 @@
  */
 export class SseEventDecoder {
   // Keep the BOM visible so exactly one leading BOM is consumed below.
-  private readonly utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+  private readonly utf8 = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
   private line = "";
   private data: string[] = [];
   private skipLf = false;
   private started = false;
 
-  push(bytes: Uint8Array): string[] {
-    return this.consume(this.utf8.decode(bytes, { stream: true }));
+  // Decode at line boundaries. A malformed later event in the same network
+  // chunk must not erase a valid prefix (including a certified completion).
+  // null is a decoding error, distinct from a literal U+FFFD in valid UTF-8.
+  push(bytes: Uint8Array): Array<string | null> {
+    const events: Array<string | null> = [];
+    let start = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      const code = bytes[i]!;
+      if (this.skipLf) {
+        this.skipLf = false;
+        if (code === 10) { start = i + 1; continue; }
+      }
+      if (code !== 10 && code !== 13) continue;
+      this.decodePart(bytes.subarray(start, i), true, events);
+      this.skipLf = code === 13;
+      start = i + 1;
+    }
+    if (start < bytes.length) this.decodePart(bytes.subarray(start), false, events);
+    return events;
   }
 
-  /** Retain Harness's EOF compatibility: a complete final JSON payload is
-   * accepted even if the compatible server omitted the terminating blank line.
-   * JSON validity and normal completion evidence remain the provider's checks.
-   */
-  finish(): string[] {
-    const events = this.consume(this.utf8.decode());
-    if (this.line.length > 0) { this.acceptLine(this.line, events); this.line = ""; }
+  /** Keep EOF compatibility for a complete final JSON event without a blank line. */
+  finish(): Array<string | null> {
+    const events: Array<string | null> = [];
+    this.decodePart(undefined, true, events);
     this.dispatch(events);
     return events;
   }
 
-  private consume(text: string): string[] {
-    const events: string[] = [];
-    if (!text.length) return events;
+  private decodePart(bytes: Uint8Array | undefined, end: boolean, events: Array<string | null>): void {
+    try {
+      this.line += this.utf8.decode(bytes, { stream: !end });
+    } catch {
+      this.data = [];
+      this.line = "";
+      events.push(null);
+      return;
+    }
+    if (!end) return;
     if (!this.started) {
       this.started = true;
-      // The optional leading BOM may itself have spanned network reads.
-      if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      if (this.line.charCodeAt(0) === 0xfeff) this.line = this.line.slice(1);
     }
-    let start = 0;
-    for (let index = 0; index < text.length; index++) {
-      const code = text.charCodeAt(index);
-      if (this.skipLf) {
-        this.skipLf = false;
-        if (code === 10) { start = index + 1; continue; }
-      }
-      if (code !== 10 && code !== 13) continue;
-      this.acceptLine(this.line + text.slice(start, index), events);
-      this.line = "";
-      this.skipLf = code === 13;
-      start = index + 1;
-    }
-    this.line += text.slice(start);
-    return events;
+    this.acceptLine(this.line, events);
+    this.line = "";
   }
 
-  private acceptLine(line: string, events: string[]): void {
+  private acceptLine(line: string, events: Array<string | null>): void {
     if (!line.length) { this.dispatch(events); return; }
     const colon = line.indexOf(":");
     const field = colon < 0 ? line : line.slice(0, colon);
@@ -61,7 +68,7 @@ export class SseEventDecoder {
     this.data.push(value);
   }
 
-  private dispatch(events: string[]): void {
+  private dispatch(events: Array<string | null>): void {
     if (this.data.length > 0) events.push(this.data.join("\n"));
     this.data = [];
   }

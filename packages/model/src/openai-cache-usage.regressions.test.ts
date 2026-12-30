@@ -83,3 +83,29 @@ describe("C1 actual HTTP/SSE cache usage", () => {
     expect(usage?.cacheUsageIssue).toBeUndefined();
   });
 });
+
+describe("coherent cache counts across cumulative SSE snapshots", () => {
+  it.each([
+    [{ prompt_tokens: 200, prompt_cache_hit_tokens: 128 }, { prompt_cache_miss_tokens: 100 }],
+    [{ prompt_cache_hit_tokens: 128, prompt_cache_miss_tokens: 72 }, { prompt_tokens: 180 }],
+    [{ prompt_cache_miss_tokens: 100 }, { prompt_tokens: 200, prompt_tokens_details: { cached_tokens: 128 } }],
+  ])("rejects inconsistent split counts %j then %j", async (a, b) => {
+    const { usage, events } = await receive([a, b, { completion_tokens: 17 }]);
+    expect(usage).toMatchObject({ cacheUsageIssue: "conflict", outputTokens: 17 });
+    expect(usage?.cacheReadTokens).toBeUndefined();
+    expect(usage?.cacheUsageSource).toBeUndefined();
+    expect(events.filter(e => e.type === "usage").at(-1)).toMatchObject({ usage });
+  });
+
+  it("rejects a miss total exceeding a previously observed prompt", async () => {
+    const { usage } = await receive([{ prompt_tokens: 10 }, { prompt_cache_miss_tokens: 15 }]);
+    expect(usage).toEqual({ inputTokens: 10, cacheUsageIssue: "invalid" });
+  });
+
+  it("preserves prior events and accepts corrected matching cache observations", async () => {
+    const { usage, events } = await receive([{ prompt_tokens: 20, prompt_cache_hit_tokens: 8 },
+      { prompt_cache_miss_tokens: 1 }, { prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 20 }]);
+    expect(events.filter(e => e.type === "usage").map(e => e.usage.cacheUsageIssue)).toEqual([undefined, "conflict", undefined]);
+    expect(usage).toEqual({ inputTokens: 20, cacheReadTokens: 0, cacheUsageSource: "deepseek" });
+  });
+});

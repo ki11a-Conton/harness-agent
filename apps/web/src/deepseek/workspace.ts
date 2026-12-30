@@ -49,12 +49,17 @@ export function createWorkspaceMetadataStore(host:WorkspaceHost) {
   }
   async function load(signal:AbortSignal):Promise<WorkspaceDocument> {
     if(host.dataDir===undefined)return structuredClone(memory);
+    // Only initial absence means a new store. A later ENOENT must not
+    // turn an existing document into an empty successful read or update.
+    let observed = false;
     try {
       await directory(signal);
+      if (!(await lstat(path)).isFile()) throw new Error("Workspace metadata is not a regular file");
+      observed = true;
       const file=await open(path,constants.O_RDONLY | (process.platform==="win32" ? 0:constants.O_NOFOLLOW|constants.O_NONBLOCK));
       try { return documentSchema.parse(await readMetadataFile(file, maxWorkspaceBytes, "Workspace metadata", signal)); }
       finally{await file.close();}
-    }catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return empty();throw error;}
+    }catch(error){if(!observed && (error as NodeJS.ErrnoException).code==="ENOENT")return empty();throw error;}
   }
   async function save(document:WorkspaceDocument,signal:AbortSignal) {
     const encoded = JSON.stringify(document);
