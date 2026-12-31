@@ -314,3 +314,52 @@ describe("JsonlMemoryStore (MEMORY-001)", () => {
     expect(await store.list()).toHaveLength(20);
   });
 });
+
+describe("JSONL memory preservation", () => {
+  it.each(["write", "update", "remove", "feedback"] as const)("preserves unrelated original bytes on %s", async operation => {
+    const path = join(dir, MEMORY_FILE_NAME);
+    const good = makeEntry();
+    const prefix = Buffer.from('{"id":"unfinished"\r\n\n{"id":"legacy","content":"kept"}\r\n');
+    const suffix = Buffer.concat([Buffer.from('\n{"id":"damaged","content":"'), Buffer.from([0xff]), Buffer.from('"}\n')]);
+    await writeFile(path, Buffer.concat([prefix, Buffer.from(JSON.stringify(good)), suffix]));
+    if (operation === "remove") await store.remove(good.id);
+    else if (operation === "feedback") await store.recordUsefulnessFeedback(good.id, { kind: "used" });
+    else await store[operation]({ ...good, content: "revised 🧪" });
+    const bytes = await readFile(path);
+    expect(bytes.subarray(0, prefix.length).equals(prefix)).toBe(true);
+    expect(bytes.subarray(-suffix.length).equals(suffix)).toBe(true);
+    const reopened = new JsonlMemoryStore({ dataDir: dir });
+    expect(await reopened.get(good.id)).toMatchObject(operation === "remove" ? { deleted: true }
+      : operation === "feedback" ? { usefulness: { usedCount: 1 } } : { content: "revised 🧪" });
+  });
+
+  it("skips only the broken UTF-8 row on load and migration, retaining a literal replacement character", async () => {
+    const { readJsonlEntries } = await import("./memory-store.js");
+    const damaged = Buffer.from(JSON.stringify(makeEntry({ content: "damaged" })));
+    damaged[damaged.indexOf("damaged")] = 0xff;
+    const good = makeEntry({ content: "literal �" });
+    await writeFile(join(dir, MEMORY_FILE_NAME), Buffer.concat([damaged, Buffer.from("\n" + JSON.stringify(good))]));
+    expect(await store.list()).toEqual([good]);
+    expect(await readJsonlEntries(dir)).toEqual([good]);
+    const fresh = makeEntry();
+    await store.write(fresh);
+    expect(await store.list()).toEqual([good, fresh]);
+  });
+
+  it.each(["write", "update"] as const)("freezes the submitted memory for a pending %s", async op => {
+    const entry = makeEntry({ structured: { when: "a", do: "b", avoid: "c", rootCause: "d", outcome: "e", evidenceRefs: ["f"] } });
+    if (op === "update") await store.write(makeEntry({ id: entry.id }));
+    const expected = structuredClone(entry), pending = store[op](entry);
+    Object.assign(entry, { content: "later" });
+    Object.assign(entry.structured!, { do: "later" });
+    await pending;
+    expect(await store.get(entry.id)).toEqual(expected);
+  });
+
+  it("serializes equivalent data directory spellings", async () => {
+    const other = new JsonlMemoryStore({ dataDir: dir + "/." });
+    const entries = Array.from({ length: 12 }, () => makeEntry());
+    await Promise.all(entries.map((entry, i) => (i % 2 ? store : other).write(entry)));
+    expect((await store.list()).map(e => e.id).sort()).toEqual(entries.map(e => e.id).sort());
+  });
+});

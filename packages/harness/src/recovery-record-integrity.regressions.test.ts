@@ -100,3 +100,26 @@ describe("recovery record integrity before admission and persistence", () => {
     expect(await store.listDue(2000, 1)).toHaveLength(1);
   });
 });
+
+describe("recovery record snapshots", () => {
+  it("uses the submitted identity, attempt and nested lease throughout a queued write", async () => {
+    const { store, record, dataDir } = await fixture();
+    const request = { ...record, attempt: 2, lease: { owner: "writer", expiresAt: 12345 } };
+    const expected = { ...structuredClone(request), version: 2 };
+    const pending = store.putRecord(request);
+    request.attempt = 0;
+    request.lease.owner = "later";
+    await expect(pending).resolves.toEqual(expected);
+    expect(await new DurableRecoveryStore({ dataDir }).getRecord(record.taskId as TurnId)).toEqual(expected);
+  });
+
+  it("quarantines invalid UTF-8 and retains the attempt fence across restarts", async () => {
+    const { store, record, file, dataDir } = await fixture();
+    const bytes = await readFile(file);
+    bytes[bytes.indexOf("transient")] = 0xff;
+    await writeFile(file, bytes);
+    await expect(store.getRecord(record.taskId as TurnId)).rejects.toMatchObject({ code: "CORRUPT_RECORD" });
+    const reopened = new DurableRecoveryStore({ dataDir });
+    await expect(reopened.putRecord({ ...record, version: undefined })).rejects.toMatchObject({ code: "CORRUPT_RECORD" });
+  });
+});

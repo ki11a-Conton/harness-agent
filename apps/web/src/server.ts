@@ -131,6 +131,7 @@ export class WebServer {
   private bootGraph?: Promise<BootGraph>;
   private readonly pendingDeliveries: Array<Promise<void>> = [];
   private server?: ReturnType<typeof createServer>;
+  private stopResult?: Promise<void>;
   private boundPort?: number;
   private messageSeq = 0;
   private readonly legacyReceipts: LegacySendReceipts;
@@ -164,6 +165,7 @@ export class WebServer {
 
   async start(): Promise<{ host: string; port: number }> {
     if (this.server !== undefined) throw new Error("web server already started");
+    this.stopResult = undefined;
     const server = createServer((req, res) => {
       void (async () => {
         try {
@@ -217,18 +219,32 @@ export class WebServer {
     return { host: this.host, port: boundPort };
   }
 
-  async stop(): Promise<void> {
-    await Promise.all([...this.socketBindings.values()].map(binding => binding.close()));
-    this.socketBindings.clear();
-    if (this.socketServer !== undefined) await new Promise<void>(resolve => this.socketServer!.close(() => resolve()));
-    await this.deepseek?.stop();
-    for (const [res, timer] of this.pluginConnections) { clearInterval(timer); res.end(); }
-    this.pluginConnections.clear();
-    for (const conn of [...this.connections.values()]) this.closeConnection(conn);
+  stop(): Promise<void> {
+    return this.stopResult ??= this.shutdown();
+  }
+
+  private async shutdown(): Promise<void> {
+    // Stop admission first. Waiting for HTTP close here would deadlock with
+    // the open streams and sockets that we still have to drain below.
     const server = this.server;
-    this.server = undefined;
-    if (server === undefined) return;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const closed = server && new Promise<void>(resolve => server.close(() => resolve()));
+    try {
+      const sockets = await Promise.allSettled([...this.socketBindings.values()].map(binding => binding.close()));
+      this.socketBindings.clear();
+      if (this.socketServer !== undefined) await new Promise<void>(resolve => this.socketServer!.close(() => resolve()));
+      await this.deepseek?.stop();
+      const failed = sockets.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    } finally {
+      for (const [res, timer] of this.pluginConnections) { clearInterval(timer); res.end(); }
+      this.pluginConnections.clear();
+      for (const conn of [...this.connections]) this.closeConnection(conn);
+      // close() swept idle sockets while SSE responses were still active.
+      // Sweep again after ending the streams, without cutting off busy requests.
+      server?.closeIdleConnections();
+      await closed;
+      if (this.server === server) this.server = undefined;
+    }
   }
 
   // --- routing -------------------------------------------------------------

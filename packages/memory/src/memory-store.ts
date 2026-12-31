@@ -1,5 +1,5 @@
 import { mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type {
   MemoryEntry,
   MemoryId,
@@ -27,19 +27,48 @@ export interface MemoryBackupResult {
  *  JSONL → SQLite migration). Missing file yields []. Corrupt lines are
  *  skipped (best-effort recovery), mirroring the store's read path. */
 export async function readJsonlEntries(dataDir: string): Promise<MemoryEntry[]> {
+  return (await readDocument(dataDir)).entries;
+}
+
+interface MemoryDocument {
+  bytes: Buffer;
+  entries: MemoryEntry[];
+  spans: Array<{ start: number; end: number }>;
+}
+
+async function readDocument(dataDir: string): Promise<MemoryDocument> {
   const path = join(dataDir, MEMORY_FILE_NAME);
-  let raw: string;
+  let bytes: Buffer;
   try {
-    raw = await readFile(path, "utf8");
+    bytes = await readFile(path);
   } catch (err) {
-    if (isNodeError(err, "ENOENT")) return [];
-    throw new AgentError(
-      errorInfo("INTERNAL_ERROR", `memory store read failed: ${path}`, {
-        cause: err,
-      }),
-    );
+    if (isNodeError(err, "ENOENT")) return { bytes: Buffer.alloc(0), entries: [], spans: [] };
+    throw new AgentError(errorInfo("INTERNAL_ERROR", `memory store read failed: ${path}`, { cause: err }));
   }
-  return parseJsonlLines(raw);
+  // Tolerant reads must not turn into destructive rewrites. Keep the raw
+  // boundaries of valid rows so edits can preserve every other byte.
+  const entries: MemoryEntry[] = [], spans: MemoryDocument["spans"] = [];
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let start = 0, lineNumber = 0;
+  while (start < bytes.length) {
+    const lf = bytes.indexOf(10, start);
+    const end = lf < 0 ? bytes.length : lf;
+    lineNumber++;
+    try {
+      const line = decoder.decode(bytes.subarray(start, end));
+      if (line.trim() === "") continue;
+      const entry = JSON.parse(line) as Partial<MemoryEntry> | null;
+      if (typeof entry?.id !== "string" || typeof entry.content !== "string") continue;
+      // Older records without a scope are visible only within the session.
+      entries.push({ ...(entry as MemoryEntry), scope: entry.scope ?? "session" });
+      spans.push({ start, end: bytes[end - 1] === 13 ? end - 1 : end });
+    } catch {
+      process.stderr.write(`[degraded] memory-store.corrupt-line: invalid record at line ${lineNumber}\n`);
+    } finally {
+      start = end + 1;
+    }
+  }
+  return { bytes, entries, spans };
 }
 
 function isNodeError(err: unknown, code: string): boolean {
@@ -76,7 +105,7 @@ export class JsonlMemoryStore implements MemoryStore {
   private readonly onSecurityDenied?: JsonlMemoryStoreOptions["onSecurityDenied"];
 
   constructor(opts: JsonlMemoryStoreOptions) {
-    this.dataDir = opts.dataDir;
+    this.dataDir = resolve(opts.dataDir);
     this.onSecurityDenied = opts.onSecurityDenied;
   }
 
@@ -84,34 +113,20 @@ export class JsonlMemoryStore implements MemoryStore {
     return join(this.dataDir, MEMORY_FILE_NAME);
   }
 
-  private async readAll(): Promise<MemoryEntry[]> {
-    const path = this.filePath();
-    let raw: string;
-    try {
-      raw = await readFile(path, "utf8");
-    } catch (err) {
-      if (isNodeError(err, "ENOENT")) return [];
-      throw new AgentError(
-        errorInfo("INTERNAL_ERROR", `memory store read failed: ${path}`, {
-          cause: err,
-        }),
-      );
-    }
-    return parseJsonlLines(raw);
+  private readAll(): Promise<MemoryEntry[]> {
+    return readJsonlEntries(this.dataDir);
   }
 
-  /**
-   * Atomic, durable rewrite of the whole file: temp file + fsync + rename in
-   * the same dir via [[atomicWriteFile]] (P2-35). A crash never leaves a
-   * half-written line, and an acked write survives power loss.
-   */
-  private async rewrite(entries: MemoryEntry[]): Promise<void> {
+  /** Replace only the selected row, or append one new record. Publish the
+   * whole document via atomic rename so readers never see a partial line. */
+  private async rewrite(doc: MemoryDocument, index: number, entry: MemoryEntry): Promise<void> {
     await mkdir(this.dataDir, { recursive: true });
     const target = this.filePath();
-    const body = entries
-      .map((entry) => JSON.stringify(entry))
-      .join("\n");
-    const content = entries.length === 0 ? "" : `${body}\n`;
+    const { bytes, spans } = doc;
+    const span = spans[index], row = Buffer.from(JSON.stringify(entry));
+    const content = span
+      ? Buffer.concat([bytes.subarray(0, span.start), row, bytes.subarray(span.end)])
+      : Buffer.concat([bytes, Buffer.from(bytes.length && bytes.at(-1) !== 10 ? "\n" : ""), row, Buffer.from("\n")]);
     try {
       await atomicWriteFile(target, content);
     } catch (cause) {
@@ -141,18 +156,17 @@ export class JsonlMemoryStore implements MemoryStore {
   /** Upsert: replaces the entry with the same id, otherwise appends.
    *  P2-35: serialized under a per-store lock so concurrent writes cannot
    *  lose updates on the read-modify-write cycle. */
-  async write(entry: MemoryEntry): Promise<void> {
+  async write(submitted: MemoryEntry): Promise<void> {
+    const entry = structuredClone(submitted);
     const reason = checkUnsafeMemoryEntry(entry, "memory-store");
     if (reason !== null) {
       this.onSecurityDenied?.(reason.event);
       throw new AgentError(errorInfo("SECURITY_DENIED", `memory write blocked: ${reason.message}`));
     }
     await withLock(this.lockKey(), async () => {
-      const all = await this.readAll();
-      const index = all.findIndex((e) => e.id === entry.id);
-      if (index >= 0) all[index] = entry;
-      else all.push(entry);
-      await this.rewrite(all);
+      const doc = await readDocument(this.dataDir);
+      const index = doc.entries.findIndex((e) => e.id === entry.id);
+      await this.rewrite(doc, index, entry);
     });
   }
 
@@ -201,9 +215,9 @@ export class JsonlMemoryStore implements MemoryStore {
    * This capability is optional on external MemoryStore implementations. */
   async recordUsefulnessFeedback(id: MemoryId, feedback: UsefulnessFeedback): Promise<boolean> {
     return withLock(this.lockKey(), async () => {
-      const all = await this.readAll();
-      const index = all.findIndex((entry) => entry.id === id);
-      const current = index >= 0 ? all[index] : undefined;
+      const doc = await readDocument(this.dataDir);
+      const index = doc.entries.findIndex((entry) => entry.id === id);
+      const current = doc.entries[index];
       if (current === undefined || current.deleted) return false;
       const next = recordUsefulness(current, feedback);
       const reason = checkUnsafeMemoryEntry(next, "memory-store");
@@ -211,26 +225,25 @@ export class JsonlMemoryStore implements MemoryStore {
         this.onSecurityDenied?.(reason.event);
         throw new AgentError(errorInfo("SECURITY_DENIED", `memory update blocked: ${reason.message}`));
       }
-      all[index] = next;
-      await this.rewrite(all);
+      await this.rewrite(doc, index, next);
       return true;
     });
   }
 
   /** Replaces an existing entry; unknown id fails explicitly.
    *  P2-35: serialized under the same per-store lock as [[write]]. */
-  async update(entry: MemoryEntry): Promise<void> {
+  async update(submitted: MemoryEntry): Promise<void> {
+    const entry = structuredClone(submitted);
     const reason = checkUnsafeMemoryEntry(entry, "memory-store");
     if (reason !== null) {
       this.onSecurityDenied?.(reason.event);
       throw new AgentError(errorInfo("SECURITY_DENIED", `memory update blocked: ${reason.message}`));
     }
     await withLock(this.lockKey(), async () => {
-      const all = await this.readAll();
-      const index = all.findIndex((e) => e.id === entry.id);
+      const doc = await readDocument(this.dataDir);
+      const index = doc.entries.findIndex((e) => e.id === entry.id);
       if (index < 0) throw JsonlMemoryStore.unknownMemory(entry.id, "update");
-      all[index] = entry;
-      await this.rewrite(all);
+      await this.rewrite(doc, index, entry);
     });
   }
 
@@ -238,12 +251,10 @@ export class JsonlMemoryStore implements MemoryStore {
    *  P2-35: serialized under the same per-store lock as [[write]]. */
   async remove(id: MemoryId): Promise<void> {
     await withLock(this.lockKey(), async () => {
-      const all = await this.readAll();
-      const index = all.findIndex((e) => e.id === id);
+      const doc = await readDocument(this.dataDir);
+      const index = doc.entries.findIndex((e) => e.id === id);
       if (index < 0) throw JsonlMemoryStore.unknownMemory(id, "remove");
-      const entry = all[index]!;
-      all[index] = { ...entry, deleted: true, updatedAt: Date.now() };
-      await this.rewrite(all);
+      await this.rewrite(doc, index, { ...doc.entries[index]!, deleted: true, updatedAt: Date.now() });
     });
   }
 
@@ -256,30 +267,4 @@ export class JsonlMemoryStore implements MemoryStore {
     const result = await backupTree(this.dataDir, { now: opts.now });
     return { path: result.path, files: result.files, bytes: result.bytes };
   }
-}
-
-function parseJsonlLines(raw: string): MemoryEntry[] {
-  const entries: MemoryEntry[] = [];
-  for (const line of raw.split("\n")) {
-    if (line.trim() === "") continue;
-    try {
-      const rec = JSON.parse(line) as unknown;
-      if (typeof rec !== "object" || rec === null) continue;
-      const entry = rec as Partial<MemoryEntry>;
-      if (typeof entry.id !== "string" || typeof entry.content !== "string") {
-        continue;
-      }
-      // Legacy rows (pre-P0-4) have no scope: default to the narrowest,
-      // safest scope so they never leak into other sessions' retrieval.
-      entries.push({
-        ...(entry as MemoryEntry),
-        scope: entry.scope ?? "session",
-      });
-    } catch (err) {
-      // P14-6: corrupt line — skipped so the rest still loads, but reported
-      // (it is data-loss evidence), never silent.
-      process.stderr.write(`[degraded] memory-store.corrupt-line: ${err instanceof Error ? err.message : String(err)}\n`);
-    }
-  }
-  return entries;
 }

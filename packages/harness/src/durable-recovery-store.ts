@@ -20,7 +20,7 @@
 
 import { mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { atomicWriteFile, withLock } from "@ar/store-integrity";
+import { atomicWriteFile, decodeStoredText, withLock } from "@ar/store-integrity";
 import type { TurnId } from "@ar/contracts";
 import type { RecoveryRecord, RecoveryStore } from "@ar/core";
 
@@ -148,9 +148,9 @@ export class DurableRecoveryStore implements RecoveryStore {
 
   private async readEnvelope(taskId: string, writerLocked = false): Promise<RecoveryEnvelope | undefined> {
     const file = this.file(taskId);
-    let raw: string;
+    let raw: Buffer;
     try {
-      raw = await readFile(file, "utf8");
+      raw = await readFile(file);
     } catch (err) {
       if (isNodeError(err, "ENOENT")) {
         // E4-R06 (F14): a quarantined corrupt file leaves a PERSISTENT marker.
@@ -169,7 +169,7 @@ export class DurableRecoveryStore implements RecoveryStore {
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
+      parsed = JSON.parse(decodeStoredText(raw));
     } catch {
       // Quarantine is a write. Re-read under the writer fence so an old
       // corrupt snapshot cannot move a replacement committed by maintenance.
@@ -200,7 +200,10 @@ export class DurableRecoveryStore implements RecoveryStore {
     });
   }
 
-  async putRecord(record: RecoveryRecord): Promise<RecoveryRecord> {
+  async putRecord(submitted: RecoveryRecord): Promise<RecoveryRecord> {
+    // The key, lease and CAS version must describe the same submission, even
+    // while the previous writer is still flushing a record.
+    const record = structuredClone(submitted);
     assertSafeId(record.taskId);
     validateRecord(record, this.file(record.taskId), record.taskId);
     return withLock(`recovery:${record.taskId}`, async () => {

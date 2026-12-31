@@ -99,13 +99,30 @@ export async function atomicWriteFile(
 export async function appendDurable(file: string, line: string): Promise<void> {
   const dir = dirname(file);
   await mkdir(dir, { recursive: true });
-  const handle = await open(file, "a");
-  try {
-    await handle.write(line);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  // A complete JSONL record at EOF need not have a trailing LF. Serialize
+  // the tail check and every partial write together for local appenders.
+  await withLock(`append:${resolve(file)}`, async () => {
+    const handle = await open(file, "a+");
+    try {
+      const { size } = await handle.stat();
+      let separator = "";
+      if (size > 0 && line.length > 0) {
+        const last = Buffer.alloc(1);
+        if ((await handle.read(last, 0, 1, size - 1)).bytesRead !== 1)
+          throw new Error("Journal changed during append");
+        if (last[0] !== 10) separator = "\n";
+      }
+      const bytes = Buffer.from(separator + line);
+      for (let offset = 0; offset < bytes.length;) {
+        const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
+        if (!bytesWritten) throw new Error("Journal append made no progress");
+        offset += bytesWritten;
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  });
 }
 
 const locks = new Map<string, Promise<unknown>>();
@@ -120,10 +137,12 @@ export async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T>
   const prev = locks.get(key) ?? Promise.resolve();
   const run = prev.then(fn, fn);
   // Keep the chain alive regardless of individual success/failure.
-  const tail = run.then(
-    () => undefined,
-    () => undefined,
-  );
+  // Do not retain a lock for every completed session, turn or path. A
+  // newer waiter may already have installed its own tail.
+  const retire = () => {
+    if (locks.get(key) === tail) locks.delete(key);
+  };
+  const tail = run.then(retire, retire);
   locks.set(key, tail);
   return run;
 }
@@ -212,6 +231,16 @@ function toPortablePath(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
+/** Invalid UTF-8 inside a JSON string is otherwise silently replaced before
+ * JSON.parse, so a later save could acknowledge different contents. */
+export function decodeStoredText(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error("Invalid UTF-8 in persisted record");
+  }
+}
+
 /**
  * Strict JSONL parse used by verifyJsonlFile. Line records are expected to be
  * objects; any invalid JSON or non-object line throws with the line number so a
@@ -226,7 +255,7 @@ export function parseJsonl(raw: string, opts: { tolerant?: boolean } = {}): unkn
     if (line === undefined || line.trim() === "") continue;
     try {
       const parsed = JSON.parse(line) as unknown;
-      if (typeof parsed !== "object" || parsed === null) {
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         throw new Error("record is not an object");
       }
       records.push(parsed);
@@ -244,7 +273,7 @@ export function parseJsonl(raw: string, opts: { tolerant?: boolean } = {}): unkn
  * semantics.
  */
 export async function verifyJsonlFile(file: string): Promise<{ records: number }> {
-  const raw = await readFile(file, "utf8");
+  const raw = decodeStoredText(await readFile(file));
   return { records: parseJsonl(raw).length };
 }
 

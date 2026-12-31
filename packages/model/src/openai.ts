@@ -383,12 +383,24 @@ export function parseRetryAfter(header: string | null, now: number = Date.now())
     const ms = Number(trimmed) * 1000;
     return ms > 0 ? ms : undefined;
   }
-  const date = Date.parse(trimmed);
-  if (!Number.isNaN(date)) {
-    const ms = date - now;
-    return ms > 0 ? ms : undefined;
+  // Date.parse accepts signed and fractional numbers as years and rolls
+  // impossible calendar dates forward. Neither can set a retry deadline.
+  // Normalize both legacy HTTP-date forms to IMF-fixdate in UTC (RFC 9110).
+  let date = trimmed;
+  const legacy = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(trimmed);
+  const asctime = /^([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ( [1-9]|\d{2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(trimmed);
+  if (legacy) {
+    const latest = new Date(now).getUTCFullYear() + 50;
+    const year = Math.floor((latest - Number(legacy[4])) / 100) * 100 + Number(legacy[4]);
+    date = `${legacy[1]!.slice(0, 3)}, ${legacy[2]} ${legacy[3]} ${year} ${legacy[5]} GMT`;
+  } else if (asctime) {
+    date = `${asctime[1]}, ${asctime[3]!.replace(" ", "0")} ${asctime[2]} ${asctime[5]} ${asctime[4]} GMT`;
   }
-  return undefined;
+  if (date.length !== 29) return undefined;
+  const parsed = new Date(date);
+  if (parsed.toUTCString() !== date) return undefined;
+  const ms = parsed.getTime() - now;
+  return ms > 0 ? ms : undefined;
 }
 
 /** Node timers overflow above 2^31-1ms into a 1ms wait. Preserve the full

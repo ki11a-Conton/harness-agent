@@ -191,3 +191,27 @@ describe("OpenAI retry wait deadline, cancellation and native listener ownership
     expect(nextBackoffDelayMs(1000, 1, undefined, () => 1)).toBe(2500);
   });
 });
+
+describe("Retry-After HTTP syntax", () => {
+  it.each(["-45", "+45", "45.5", "2045-01-01", "Wed, 31 Feb 2044 00:00:00 GMT"])("ignores a non-HTTP date %s", header => {
+    expect(parseRetryAfter(header, Date.UTC(2026, 0, 1))).toBeUndefined();
+  });
+  it.each(["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"])("accepts HTTP date %s in UTC", header => {
+    expect(parseRetryAfter(header, Date.UTC(1994, 10, 6, 8, 49, 35))).toBe(2000);
+  });
+  it("uses the HTTP 50-year rule for an obsolete two-digit year", () => {
+    const now = Date.UTC(2026, 0, 1);
+    expect(parseRetryAfter("Saturday, 06-Nov-60 08:49:37 GMT", now)).toBe(Date.UTC(2060, 10, 6, 8, 49, 37) - now);
+  });
+  it("keeps malformed negative delays from stalling a real retry", async () => {
+    vi.setSystemTime(Date.UTC(2026, 0, 1));
+    const fetch = transport(bad(429, "-45"));
+    const c = new AbortController(), result = run(c, { delay: 100 });
+    await vi.advanceTimersByTimeAsync(100);
+    const finished = result.finishedAt();
+    c.abort();
+    await result.pending;
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(finished).toBe(100);
+  });
+});

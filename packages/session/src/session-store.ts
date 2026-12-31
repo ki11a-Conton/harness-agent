@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import type { Message, Session, SessionId, SessionStore, Turn, TurnId } from "@ar/contracts";
-import { appendDurable, atomicWriteFile, backupTree } from "@ar/store-integrity";
+import { appendDurable, atomicWriteFile, backupTree, decodeStoredText } from "@ar/store-integrity";
 
 /**
  * JSONL session store (SESSION-001).
@@ -128,15 +128,15 @@ export class JSONLSessionStore implements SessionStore {
   }
 
   private async readJson<T>(file: string): Promise<T | undefined> {
-    let raw: string;
+    let bytes: Buffer;
     try {
-      raw = await readFile(file, "utf8");
+      bytes = await readFile(file);
     } catch (err) {
       if (isNodeError(err, "ENOENT")) return undefined;
       throw new SessionStoreError("IO_ERROR", `read failed for ${file}: ${String(err)}`);
     }
     try {
-      const parsed = JSON.parse(raw) as unknown;
+      const parsed = JSON.parse(decodeStoredText(bytes)) as unknown;
       if (typeof parsed !== "object" || parsed === null) {
         throw new Error("record is not an object");
       }
@@ -150,21 +150,31 @@ export class JSONLSessionStore implements SessionStore {
     }
   }
 
-  private async writeJsonAtomic(file: string, payload: Record<string, unknown>): Promise<void> {
+  // Capture the actual persisted representation before the first await.
+  // structuredClone would change values with a JSON encoding (e.g. Buffer).
+  private encode(payload: Record<string, unknown>, pretty = true): string {
+    try {
+      return JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload }, null, pretty ? 2 : 0);
+    } catch (err) {
+      throw new SessionStoreError("IO_ERROR", `cannot serialize session record: ${String(err)}`);
+    }
+  }
+
+  private async writeJsonAtomic(file: string, encoded: string): Promise<void> {
     // P2-35: durable atomic write (temp + fsync + rename over target) via the
     // shared primitive. The previous tmp -> rm(target) -> rename left a window
     // where the target was absent between rm and rename; rename-over is atomic.
     try {
-      await atomicWriteFile(file, JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload }, null, 2));
+      await atomicWriteFile(file, encoded);
     } catch (err) {
       throw new SessionStoreError("IO_ERROR", `write failed for ${file}: ${String(err)}`);
     }
   }
 
-  private async appendJsonLine(file: string, payload: Record<string, unknown>): Promise<void> {
+  private async appendJsonLine(file: string, encoded: string): Promise<void> {
     // P2-35: durable append (write + fsync) so an acked message survives a crash.
     try {
-      await appendDurable(file, `${JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload })}\n`);
+      await appendDurable(file, `${encoded}\n`);
     } catch (err) {
       throw new SessionStoreError("IO_ERROR", `append failed for ${file}: ${String(err)}`);
     }
@@ -185,14 +195,17 @@ export class JSONLSessionStore implements SessionStore {
   }
 
   private async readMessages(sessionId: SessionId): Promise<Message[]> {
-    let raw: string;
+    let bytes: Buffer;
     try {
-      raw = await readFile(this.messageFile(sessionId), "utf8");
+      bytes = await readFile(this.messageFile(sessionId));
     } catch (err) {
       if (isNodeError(err, "ENOENT")) return [];
       throw new SessionStoreError("IO_ERROR", `read failed for ${this.messageFile(sessionId)}: ${String(err)}`);
     }
     const messages: Message[] = [];
+    let raw: string;
+    try { raw = decodeStoredText(bytes); }
+    catch { throw new SessionStoreError("CORRUPT_RECORD", `invalid UTF-8 in ${this.messageFile(sessionId)}`); }
     const lines = raw.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -217,8 +230,10 @@ export class JSONLSessionStore implements SessionStore {
 
   async createSession(session: Session): Promise<void> {
     assertSafeId(session.id, "session");
+    const { id } = session;
+    const encoded = this.encode({ session });
     await this.ensureDirs();
-    await this.writeJsonAtomic(this.sessionFile(session.id), { session });
+    await this.writeJsonAtomic(this.sessionFile(id), encoded);
   }
 
   async getSession(id: SessionId): Promise<Session | undefined> {
@@ -228,11 +243,13 @@ export class JSONLSessionStore implements SessionStore {
 
   async updateSession(session: Session): Promise<void> {
     assertSafeId(session.id, "session");
-    const existing = await this.readSessionDoc(session.id);
+    const { id } = session;
+    const encoded = this.encode({ session });
+    const existing = await this.readSessionDoc(id);
     if (!existing) {
-      throw new SessionStoreError("UNKNOWN_SESSION", `cannot update unknown session ${session.id}`);
+      throw new SessionStoreError("UNKNOWN_SESSION", `cannot update unknown session ${id}`);
     }
-    await this.writeJsonAtomic(this.sessionFile(session.id), { session });
+    await this.writeJsonAtomic(this.sessionFile(id), encoded);
   }
 
   async listSessions(opts?: { parentId?: SessionId; status?: Session["status"] }): Promise<Session[]> {
@@ -260,12 +277,14 @@ export class JSONLSessionStore implements SessionStore {
   async createTurn(turn: Turn): Promise<void> {
     assertSafeId(turn.id, "turn");
     assertSafeId(turn.sessionId, "session");
+    const { id, sessionId } = turn;
+    const encoded = this.encode({ turn });
     await this.ensureDirs();
-    const session = await this.readSessionDoc(turn.sessionId);
+    const session = await this.readSessionDoc(sessionId);
     if (!session) {
-      throw new SessionStoreError("UNKNOWN_SESSION", `cannot create turn for unknown session ${turn.sessionId}`);
+      throw new SessionStoreError("UNKNOWN_SESSION", `cannot create turn for unknown session ${sessionId}`);
     }
-    await this.writeJsonAtomic(this.turnFile(turn.id), { turn });
+    await this.writeJsonAtomic(this.turnFile(id), encoded);
   }
 
   async getTurn(id: TurnId): Promise<Turn | undefined> {
@@ -276,11 +295,13 @@ export class JSONLSessionStore implements SessionStore {
 
   async updateTurn(turn: Turn): Promise<void> {
     assertSafeId(turn.id, "turn");
-    const existing = await this.getTurn(turn.id);
+    const { id } = turn;
+    const encoded = this.encode({ turn });
+    const existing = await this.getTurn(id);
     if (!existing) {
-      throw new SessionStoreError("UNKNOWN_TURN", `cannot update unknown turn ${turn.id}`);
+      throw new SessionStoreError("UNKNOWN_TURN", `cannot update unknown turn ${id}`);
     }
-    await this.writeJsonAtomic(this.turnFile(turn.id), { turn });
+    await this.writeJsonAtomic(this.turnFile(id), encoded);
   }
 
   async listTurns(sessionId: SessionId): Promise<Turn[]> {
@@ -307,12 +328,14 @@ export class JSONLSessionStore implements SessionStore {
     assertSafeId(message.id, "message");
     assertSafeId(message.sessionId, "session");
     if (message.turnId !== undefined) assertSafeId(message.turnId, "turn");
+    const { sessionId } = message;
+    const encoded = this.encode({ message }, false);
     await this.ensureDirs();
-    const session = await this.readSessionDoc(message.sessionId);
+    const session = await this.readSessionDoc(sessionId);
     if (!session) {
-      throw new SessionStoreError("UNKNOWN_SESSION", `cannot append message for unknown session ${message.sessionId}`);
+      throw new SessionStoreError("UNKNOWN_SESSION", `cannot append message for unknown session ${sessionId}`);
     }
-    await this.appendJsonLine(this.messageFile(message.sessionId), { message });
+    await this.appendJsonLine(this.messageFile(sessionId), encoded);
   }
 
   async listMessages(sessionId: SessionId): Promise<Message[]> {
@@ -331,12 +354,13 @@ export class JSONLSessionStore implements SessionStore {
 
   async saveStateSnapshot(sessionId: SessionId, snapshot: Record<string, unknown>): Promise<void> {
     assertSafeId(sessionId, "session");
+    const encoded = this.encode({ snapshot });
     await this.ensureDirs();
     const session = await this.readSessionDoc(sessionId);
     if (!session) {
       throw new SessionStoreError("UNKNOWN_SESSION", `cannot save snapshot for unknown session ${sessionId}`);
     }
-    await this.writeJsonAtomic(this.stateFile(sessionId), { snapshot });
+    await this.writeJsonAtomic(this.stateFile(sessionId), encoded);
   }
 
   async loadStateSnapshot(sessionId: SessionId): Promise<Record<string, unknown> | undefined> {

@@ -101,9 +101,18 @@ export class DeepseekTransport {
   stop(): Promise<void> {
     if (this.stopResult !== undefined) return this.stopResult;
     this.stopping = true;
+    // Publish the shared result before abort callbacks can re-enter stop().
+    // A failed close must not skip other owners or report completion early.
+    this.stopResult = Promise.resolve().then(async () => {
+      if (this.options.closeServices === false) return;
+      const owners = [...new Set(this.services.values())];
+      const results = await Promise.allSettled(owners.map(async service => service.close?.()));
+      const failures = results.filter(result => result.status === "rejected");
+      if (failures.length === 1) throw failures[0]!.reason;
+      if (failures.length > 1) throw new AggregateError(failures.map(f => f.reason), "DeepSeek services failed to close");
+    });
     for (const active of this.active.values()) { active.controller.abort(); active.uplink?.end(); }
-    return this.stopResult = this.options.closeServices === false ? Promise.resolve()
-      : Promise.all([...new Set(this.services.values())].map(service => service.close?.())).then(() => undefined);
+    return this.stopResult;
   }
   async handle(route: string, body: Record<string, unknown>, req: TransportRequest, res: TransportResponse): Promise<void> {
     if (!ROUTES.has(route)) { this.json(res, 404, { ok: false, error: { code: "gateway/not-found", message: "Unknown transport route", details: {} } }); return; }

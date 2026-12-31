@@ -309,3 +309,56 @@ describe("JSONLSessionStore (SESSION-001)", () => {
     expect(first.path).not.toBe(second.path);
   });
 });
+
+describe("durable session snapshots", () => {
+  it("captures the original session, turn, message and state before asynchronous I/O", async () => {
+    const store = makeStore(), session = makeSession();
+    const turn = makeTurn(session.id), message = makeMessage(session.id, turn.id), state = { step: { count: 2 } };
+    const expected = structuredClone({ session, turn, message, state });
+    const creating = store.createSession(session);
+    session.model.modelId = "later";
+    await creating;
+    const operations = [store.createTurn(turn), store.appendMessage(message), store.saveStateSnapshot(session.id, state)];
+    Object.assign(turn.input, { text: "later" });
+    Object.assign(message, { content: "later" });
+    state.step.count = 3;
+    await Promise.all(operations);
+    const reopened = makeStore();
+    expect({ session: await reopened.getSession(session.id), turn: await reopened.getTurn(turn.id),
+      message: (await reopened.listMessages(session.id))[0], state: await reopened.loadStateSnapshot(session.id) }).toEqual(expected);
+  });
+
+  it("keeps JSON encodings such as Buffer.toJSON in state snapshots", async () => {
+    const store = makeStore(), session = makeSession();
+    await store.createSession(session);
+    const value = Buffer.from([42, 222]);
+    await store.saveStateSnapshot(session.id, { value });
+    expect(await makeStore().loadStateSnapshot(session.id)).toEqual({ value: value.toJSON() });
+  });
+
+  it("keeps prior messages readable when the last complete line had no newline", async () => {
+    const store = makeStore(), session = makeSession();
+    const first = makeMessage(session.id), second = makeMessage(session.id);
+    await store.createSession(session);
+    await store.appendMessage(first);
+    const file = path.join(dataDir, "messages", session.id + ".jsonl");
+    await writeFile(file, (await readFile(file)).subarray(0, -1));
+    await store.appendMessage(second);
+    expect(await makeStore().listMessages(session.id)).toEqual([first, second]);
+  });
+
+  it.each(["messages", "state"])("reports broken UTF-8 in %s instead of changing the conversation", async area => {
+    const store = makeStore(), session = makeSession();
+    await store.createSession(session);
+    const content = "saved fixture";
+    await store.appendMessage(makeMessage(session.id, undefined, { content }));
+    await store.saveStateSnapshot(session.id, { content });
+    const file = path.join(dataDir, area, session.id + (area === "messages" ? ".jsonl" : ".json"));
+    const bytes = await readFile(file);
+    bytes[bytes.indexOf(content)] = 0xff;
+    await writeFile(file, bytes);
+    const reopened = makeStore();
+    await expect(area === "messages" ? reopened.listMessages(session.id) : reopened.loadStateSnapshot(session.id))
+      .rejects.toMatchObject({ code: "CORRUPT_RECORD" });
+  });
+});

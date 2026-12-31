@@ -742,3 +742,37 @@ function localTestToolCatalog() {
     specs: () => names.map((name) => ({ name, description: `stub ${name}`, inputSchema: {} as never })),
   };
 }
+
+describe("Web shutdown completion", () => {
+  it.each([true, false])("stops accepting connections before awaiting a service, failure=%s", async fail => {
+    const h = await makeHarness();
+    let release!: () => void, started!: () => void;
+    const closing = new Promise<void>(done => { started = done; });
+    const wait = new Promise<void>(done => { release = done; });
+    const error = new Error("fixture close failure");
+    const web = new WebServer({ ...h, host: "127.0.0.1", port: 0, deepseekServices: [
+      { endpoints: ["test"], async call() {}, async close() { started(); await wait; if (fail) throw error; } },
+    ] });
+    const { port } = await web.start();
+    const { createConnection } = await import("node:net");
+    const accepts = () => new Promise<boolean>((resolve, reject) => {
+      const probe = createConnection({ host: "127.0.0.1", port });
+      probe.once("connect", () => { probe.destroy(); resolve(true); });
+      probe.once("error", (e: NodeJS.ErrnoException) => e.code === "ECONNREFUSED" ? resolve(false) : reject(e));
+    });
+    const stopped = web.stop().then(() => undefined, e => e);
+    try {
+      await closing;
+      const during = await accepts();
+      release();
+      expect(await stopped).toBe(fail ? error : undefined);
+      const after = await accepts();
+      expect({ during, after }).toEqual({ during: false, after: false });
+    } finally {
+      release();
+      await stopped;
+      // A failing implementation may still hold the actual listener.
+      (web as unknown as { server?: import("node:http").Server }).server?.close();
+    }
+  });
+});

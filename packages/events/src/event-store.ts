@@ -2,7 +2,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentEvent, DurabilityLevel, EventStore, SessionId } from "@ar/contracts";
 import { EVENT_ABI_VERSION } from "@ar/contracts";
-import { appendDurable, backupTree } from "@ar/store-integrity";
+import { appendDurable, backupTree, decodeStoredText } from "@ar/store-integrity";
 
 const SCHEMA_VERSION = 1;
 
@@ -125,13 +125,16 @@ export class JSONLEventStore implements EventStore {
 
   private async readEvents(sessionId: SessionId): Promise<AgentEvent[]> {
     const path = this.filePath(sessionId);
-    let content: string;
+    let bytes: Buffer;
     try {
-      content = await readFile(path, "utf8");
+      bytes = await readFile(path);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw err;
     }
+    let content: string;
+    try { content = decodeStoredText(bytes); }
+    catch { throw new Error(`corrupt event file ${path}: invalid UTF-8`); }
     // P5-1: count the parsed lines for the linearity proof.
     if (content.length > 0) {
       this.linesReadTotal += content.split("\n").length;
@@ -192,6 +195,9 @@ export class JSONLEventStore implements EventStore {
         `unsupported event ABI version for ${event.id}: ${event.schemaVersion} (expected ${EVENT_ABI_VERSION})`,
       );
     }
+    // Take the wire snapshot before queueing. Caller-owned objects must not
+    // mutate the cached prefix or the sequence used by the next appender.
+    event = JSON.parse(JSON.stringify(event)) as AgentEvent;
     return this.enqueue(async () => {
       const loaded = this.load(event.sessionId);
       const existing = await loaded;
@@ -217,7 +223,7 @@ export class JSONLEventStore implements EventStore {
       // A reader after clearCache may have loaded the prefix before this write
       // reached disk. Its snapshot cannot allocate the next sequence.
       if (this.cache.get(event.sessionId) !== loaded) this.cache.delete(event.sessionId);
-      return stored;
+      return structuredClone(stored);
     });
   }
 
@@ -235,7 +241,7 @@ export class JSONLEventStore implements EventStore {
       if (events[middle]!.sequence <= afterSequence) low = middle + 1;
       else high = middle;
     }
-    return events.slice(low, opts.limit === undefined ? undefined : low + opts.limit);
+    return structuredClone(events.slice(low, opts.limit === undefined ? undefined : low + opts.limit));
   }
 
   async *stream(
@@ -245,7 +251,7 @@ export class JSONLEventStore implements EventStore {
     const events = await this.load(sessionId);
     const afterSequence = opts.afterSequence ?? -1;
     for (const event of events) {
-      if (event.sequence > afterSequence) yield event;
+      if (event.sequence > afterSequence) yield structuredClone(event);
     }
   }
 

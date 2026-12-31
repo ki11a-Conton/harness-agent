@@ -136,3 +136,30 @@ describe("DeepSeek host wire codec and error safety", () => {
     expect(remoteError(new RemoteFailure("gateway/unavailable", "Host failed", { toJSON: () => "invalid details" }))).toEqual({ code: "gateway/unavailable", message: "Host failed", details: {} });
   });
 });
+
+describe("Web shutdown completion", () => {
+  it.each(["throw", "reject"])("waits for every service once despite a close failure via %s", async mode => {
+    let release!: () => void;
+    const barrier = new Promise<void>(done => { release = done; });
+    const calls: string[] = [];
+    const error = new Error("service close failed");
+    const transport = new DeepseekTransport([
+      { endpoints: ["a", "b"], async call() {}, close() {
+        calls.push("first");
+        if (mode === "throw") throw error;
+        return Promise.reject(error);
+      } },
+      { endpoints: ["c"], async call() {}, async close() { calls.push("second"); await barrier; calls.push("finished"); } },
+    ]);
+    let settled = false;
+    const stop = async () => { try { await transport.stop(); } catch (e) { return e; } };
+    const one = stop().finally(() => { settled = true; });
+    const two = stop();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const premature = settled;
+    release();
+    expect(await Promise.all([one, two])).toEqual([error, error]);
+    expect(calls).toEqual(["first", "second", "finished"]);
+    expect(premature).toBe(false);
+  });
+});
