@@ -44,16 +44,25 @@ export class RealTimer implements Timer {
   }
 
   schedule(fn: () => void, delayMs: number): TimerHandle {
-    const id = setTimeout(fn, Math.max(0, delayMs));
-    let cancelled = false;
-    return {
-      cancel: () => {
-        if (!cancelled) {
-          cancelled = true;
-          clearTimeout(id);
-        }
-      },
+    // Node converts delays above the signed 32-bit limit to 1ms. Keep
+    // the active chunk cancellable, even after one or more rollovers.
+    const maxDelay = 2_147_483_647;
+    let remaining = Math.max(0, delayMs);
+    let id: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      const chunk = Math.min(maxDelay, remaining);
+      remaining -= chunk;
+      id = setTimeout(() => {
+        id = undefined;
+        if (remaining > 0) arm();
+        else fn();
+      }, chunk);
     };
+    arm();
+    return { cancel() {
+      if (id !== undefined) clearTimeout(id);
+      id = undefined;
+    } };
   }
 }
 
@@ -61,7 +70,6 @@ interface ScheduledCallback {
   id: number;
   at: number;
   fn: () => void;
-  cancelled: boolean;
 }
 
 /**
@@ -73,7 +81,7 @@ interface ScheduledCallback {
 export class ManualTimer implements Timer {
   private clock = 0;
   private nextId = 1;
-  private pending: ScheduledCallback[] = [];
+  private readonly pending = new Map<number, ScheduledCallback>();
 
   now(): number {
     return this.clock;
@@ -84,12 +92,11 @@ export class ManualTimer implements Timer {
       id: this.nextId++,
       at: this.clock + Math.max(0, delayMs),
       fn,
-      cancelled: false,
     };
-    this.pending.push(entry);
+    this.pending.set(entry.id, entry);
     return {
       cancel: () => {
-        entry.cancelled = true;
+        this.pending.delete(entry.id);
       },
     };
   }
@@ -103,20 +110,19 @@ export class ManualTimer implements Timer {
   advance(ms: number): void {
     const target = this.clock + Math.max(0, ms);
     for (;;) {
-      const due = this.pending
-        .filter((e) => !e.cancelled && e.at <= target)
-        .sort((a, b) => a.at - b.at || a.id - b.id);
-      if (due.length === 0) break;
-      // Jump the clock only as far as the soonest due deadline.
-      this.clock = Math.max(this.clock, due[0]!.at);
-      for (const e of due) {
-        if (e.cancelled) continue;
-        e.cancelled = true;
-        this.pending = this.pending.filter((p) => p !== e);
-        e.fn();
+      // Re-select after every callback. It may cancel a future deadline
+      // or schedule another callback between two already pending entries.
+      // Map iteration preserves insertion order when deadlines are tied.
+      let next: ScheduledCallback | undefined;
+      for (const entry of this.pending.values()) {
+        if (entry.at <= target && (!next || entry.at < next.at)) next = entry;
       }
+      if (!next) break;
+      this.pending.delete(next.id);
+      this.clock = Math.max(this.clock, next.at);
+      next.fn();
     }
-    this.clock = target;
+    this.clock = Math.max(this.clock, target);
   }
 
   /** Fire callbacks due at the current instant (a zero-duration advance). */
@@ -126,7 +132,7 @@ export class ManualTimer implements Timer {
 
   /** Number of still-pending, non-cancelled callbacks (for leak assertions). */
   pendingCount(): number {
-    return this.pending.filter((e) => !e.cancelled).length;
+    return this.pending.size;
   }
 }
 

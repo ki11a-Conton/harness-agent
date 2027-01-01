@@ -232,7 +232,7 @@ export class Delegator {
 
     // P1-10: a dead-on-arrival signal must not leave an orphan child session
     // behind — short-circuit before the session is created.
-    if (signal.aborted) {
+    if (signal.aborted || token?.signal.aborted) {
       token?.release();
       return {
         status: "cancelled",
@@ -295,15 +295,23 @@ export class Delegator {
 
     const startedAt = this.now();
     const internal = new AbortController();
-    const onCallerAbort = () => internal.abort();
-    if (signal.aborted) internal.abort();
+    // Share the abort listener and deadline with the race. A separate timer
+    // or listener for the losing branch would survive every successful child.
+    let interrupt!: (reason: RaceSettle) => void;
+    const interrupted = new Promise<RaceSettle>(resolve => { interrupt = resolve; });
+    const onCallerAbort = () => {
+      internal.abort();
+      interrupt({ kind: "cancel" });
+    };
+    if (signal.aborted) onCallerAbort();
     else signal.addEventListener("abort", onCallerAbort, { once: true });
     // P1-6: the scheduler's wall-clock / subtree cancellation aborts the same
     // internal controller, so a scheduler cancel lands as a turn.cancelled.
     let onTokenAbort: (() => void) | undefined;
     if (token !== undefined) {
       onTokenAbort = () => internal.abort();
-      token.signal.addEventListener("abort", onTokenAbort, { once: true });
+      if (token.signal.aborted) onTokenAbort();
+      else token.signal.addEventListener("abort", onTokenAbort, { once: true });
     }
     let timedOut = false;
     const timerHandle =
@@ -311,20 +319,24 @@ export class Delegator {
         ? this.timer.schedule(() => {
             timedOut = true;
             internal.abort();
+            interrupt({ kind: "timeout" });
           }, limits.timeoutMs)
         : undefined;
 
     let result: DelegationResult | undefined;
     try {
-      const turn = await this.runtime.startTurn(child.id, req.goal);
-      const run = this.runtime.runTurn(child.id, turn.id, internal.signal);
-      const settled = await Promise.race<RaceSettle>([
-        run.then((outcome) => ({ kind: "outcome" as const, outcome })),
-        cancelWaiter(signal).then(() => ({ kind: "cancel" as const })),
-        ...(limits.timeoutMs > 0
-          ? [timeoutWaiter(this.timer, limits.timeoutMs).then(() => ({ kind: "timeout" as const }))]
-          : []),
-      ]);
+      let settled: RaceSettle;
+      if (internal.signal.aborted) {
+        await this.store.updateSession({ ...child, status: "cancelled" });
+        settled = { kind: "cancel" };
+      } else {
+        const turn = await this.runtime.startTurn(child.id, req.goal);
+        const run = this.runtime.runTurn(child.id, turn.id, internal.signal);
+        settled = await Promise.race<RaceSettle>([
+          run.then(outcome => ({ kind: "outcome" as const, outcome })),
+          interrupted,
+        ]);
+      }
       result = await this.settleToResult(child.id, settled, startedAt, limits.timeoutMs, timedOut);
     } catch (err) {
       result = {
@@ -834,19 +846,6 @@ export function restrictToolPolicy(base: ToolPolicy, restrict: ToolPolicy): Tool
       ? undefined
       : [...new Set([...(base.deny ?? []), ...(restrict.deny ?? [])])];
   return { ...(allow !== undefined ? { allow } : {}), ...(deny !== undefined ? { deny } : {}) };
-}
-
-function cancelWaiter(signal: AbortSignal): Promise<"cancel"> {
-  if (signal.aborted) return Promise.resolve("cancel" as const);
-  return new Promise((resolve) => {
-    signal.addEventListener("abort", () => resolve("cancel" as const), { once: true });
-  });
-}
-
-function timeoutWaiter(timer: Timer, ms: number): Promise<"timeout"> {
-  return new Promise((resolve) => {
-    timer.schedule(() => resolve("timeout" as const), ms);
-  });
 }
 
 function truncate(text: string, max: number): string {

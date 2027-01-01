@@ -50,11 +50,20 @@ export class InMemoryTransport {
 
   /** Client side: send a request; resolves with the result, rejects with a
    *  structured AgentError carrying only { code, message }. */
-  request(method: string, params?: unknown, ctx?: RpcContext): Promise<unknown> {
+  request(method: string, params?: unknown, ctx?: RpcContext, stopWaiting?: AbortSignal): Promise<unknown> {
+    // A read-only subscriber can detach without waiting for the peer. This
+    // is distinct from cancelling server work and awaiting its disposition.
+    if (stopWaiting?.aborted) return Promise.reject(stopWaiting.reason);
     const id = this.nextId;
     this.nextId += 1;
     return new Promise((resolve, reject) => {
+      const detach = () => {
+        this.pending.delete(id);
+        reject(stopWaiting?.reason);
+      };
+      stopWaiting?.addEventListener("abort", detach, { once: true });
       this.pending.set(id, (response) => {
+        stopWaiting?.removeEventListener("abort", detach);
         if (response.error !== undefined) {
           reject(new AgentError(errorInfo(response.error.code, response.error.message)));
         } else {

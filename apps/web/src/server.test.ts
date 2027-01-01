@@ -548,6 +548,18 @@ describe("WebServer SSE", () => {
     await expect(h.adapter.send("nobody_here", "hello?")).resolves.toBeUndefined();
   });
 
+  it("zero-based SSE streams include the first session event", async () => {
+    const h = await makeHarness();
+    const response = await postJson(h, "/api/messages", { from: USER, text: "first" });
+    expect(response.status).toBe(200);
+    // This fixture normally assigns one-based sequences. Both durable stores
+    // use zero for the first event.
+    h.events.events[0]!.sequence = 0;
+    const reader = await openSse(h);
+    const first = await waitForFrame(reader, frame => frame.type === "event");
+    expect(first.event).toMatchObject({ sequence: 0, type: "session.created" });
+  });
+
   it("streams a full turn as raw events and assistant text", async () => {
     const h = await makeHarness();
     const reader = await openSse(h);

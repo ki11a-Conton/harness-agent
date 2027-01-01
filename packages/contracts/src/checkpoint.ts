@@ -146,6 +146,32 @@ export function buildCheckpoint(
   return { ...payload, checksum: computeCheckpointChecksum(payload) };
 }
 
+/** Validate the persisted representation, including its owning journal and
+ * record key. Invalid rows are ineligible for resume on either backend. */
+export function parseCheckpointRecord(
+  raw: string,
+  sessionId: SessionId,
+  checkpointId?: string,
+): CheckpointData | undefined {
+  try {
+    const value = JSON.parse(raw) as CheckpointData | null;
+    if (!value || value.schemaVersion !== CHECKPOINT_SCHEMA_VERSION ||
+        value.sessionId !== sessionId || typeof value.checkpointId !== "string" || !value.checkpointId ||
+        (checkpointId !== undefined && value.checkpointId !== checkpointId) ||
+        typeof value.agentId !== "string" || !Number.isFinite(value.createdAt) ||
+        typeof value.reason !== "string" || typeof value.phase !== "string" ||
+        !Number.isSafeInteger(value.iteration) || !Number.isSafeInteger(value.lastEventSequence) ||
+        typeof value.state?.goal !== "string" || !Array.isArray(value.toolLedger) ||
+        !Array.isArray(value.childSessions) || !Array.isArray(value.contextRefs) ||
+        typeof value.effectiveAgentConfigRef !== "string" || typeof value.checksum !== "string") return;
+    const { checksum, ...payload } = value;
+    if (computeCheckpointChecksum(payload) === checksum) return value;
+  } catch {
+    // A torn record must not prevent recovery of an older valid checkpoint.
+    return;
+  }
+}
+
 /** P1-3: durable checkpoint persistence. Implementations must write
  *  atomically and never let a bad/torn checkpoint displace the last good one
  *  (see DurableCheckpointStore). */

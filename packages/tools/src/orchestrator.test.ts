@@ -427,6 +427,23 @@ describe("ToolOrchestrator pipeline (TOOL-002)", () => {
     expect(result.error?.code).toBe("APPROVAL_DENIED");
   });
 
+  it("long command timeout preserves the full tool execution window", async () => {
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "probe", description: "timing probe", inputSchema: z.object({}), risk: "readonly",
+      metadata: { name: "probe", version: "1", sideEffect: false, network: false, filesystem: false, process: false, interactive: false },
+      async execute() {
+        await new Promise(done => setTimeout(done, 30));
+        return { status: "success", output: "finished" };
+      },
+    });
+    const orch = new ToolOrchestrator({ registry, workspaceRoot: ws });
+    const result = await orch.execute(req("probe", {}), ctx({
+      sandboxPolicy: { ...sandbox, process: { timeoutMs: 2_147_483_648 } },
+    }));
+    expect(result).toMatchObject({ status: "success", output: "finished" });
+  });
+
   it("timeout returns PROCESS_TIMEOUT", async () => {
     const slow: ToolDefinition = {
       name: "slow",

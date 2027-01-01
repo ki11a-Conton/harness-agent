@@ -1,4 +1,5 @@
-﻿import { describe, expect, it } from "vitest";
+﻿import { describe, expect, it, vi } from "vitest";
+import { getEventListeners } from "node:events";
 import type {
   AgentDefinition,
   AgentEvent,
@@ -16,7 +17,7 @@ import type {
   TurnId,
   Verifier,
 } from "@ar/contracts";
-import { newAgentId, newSessionId } from "@ar/contracts";
+import { ManualTimer, newAgentId, newSessionId } from "@ar/contracts";
 import { ScriptedModelProvider } from "@ar/model";
 import type { Script } from "@ar/model";
 import { AgentRuntime } from "@ar/core";
@@ -608,3 +609,123 @@ function localTestToolCatalog() {
     specs: () => names.map((name) => ({ name, description: `stub ${name}`, inputSchema: {} as never })),
   };
 }
+
+describe("scheduler reservation lifecycle", () => {
+  async function fixture(maxDurationMs?: number) {
+    const store = new MemorySessionStore(), root = await sessionIn(store);
+    const timer = new ManualTimer();
+    const scheduler = new AgentExecutionScheduler({
+      store, timer, now: () => timer.now(),
+      limits: { maxGlobalAgents: 1, maxQueued: 1, maxDurationMs: 1000 },
+    });
+    scheduler.setRootBudget(root.id, { maxTokens: 100, maxToolCalls: 100,
+      ...(maxDurationMs === undefined ? {} : { maxDurationMs }) });
+    const acquire = (signal = new AbortController().signal) => scheduler.acquire(
+      { parentSessionId: root.id, agentId: SUBAGENT.id, toolBudget: 10, tokenBudget: 20 }, signal);
+    const remaining = () => [scheduler.treeBudgetRemaining(root.id)!.remaining, scheduler.tokenBudgetRemaining(root.id)!.remaining];
+    return { scheduler, root, timer, acquire, remaining };
+  }
+
+  it("returns unused tokens and charges measured usage only", async () => {
+    const { acquire, remaining } = await fixture();
+    const token = await acquire();
+    token.reportUsage({ inputTokens: 5, outputTokens: 3, source: "measured" });
+    token.release(2);
+    expect(remaining()).toEqual([78, 72]);
+  });
+
+  it("charges a released slot once and leaves sibling reservations alone", async () => {
+    const { acquire, remaining } = await fixture();
+    const first = await acquire();
+    first.release(2);
+    const second = await acquire();
+    const snapshot = remaining();
+    first.release(2);
+    expect(remaining()).toEqual(snapshot);
+    second.release();
+  });
+
+  it("does not start a slot if the caller cancels during parent lookup", async () => {
+    const { acquire, scheduler, remaining, timer } = await fixture();
+    const controller = new AbortController();
+    const pending = acquire(controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ info: { code: "USER_CANCELLED" } });
+    expect(scheduler.snapshot()).toEqual([]);
+    expect(remaining()).toEqual([80, 80]);
+    expect(timer.pendingCount()).toBe(0);
+  });
+
+  it.each(["caller", "subtree", "queue full"])("refunds both reservations on %s rejection", async mode => {
+    const { acquire, remaining, scheduler, root } = await fixture();
+    const first = await acquire(), controller = new AbortController();
+    const queued = acquire(controller.signal);
+    await vi.waitFor(() => expect(scheduler.snapshot()).toHaveLength(2));
+    if (mode === "queue full") {
+      await expect(acquire()).rejects.toMatchObject({ info: { code: "RESOURCE_LIMIT" } });
+      expect(remaining()).toEqual([60, 40]);
+    }
+    if (mode === "subtree") scheduler.cancelSubtree(root.id);
+    else controller.abort();
+    await expect(queued).rejects.toMatchObject({ info: { code: "USER_CANCELLED" } });
+    expect(remaining()).toEqual([70, 60]);
+    first.release();
+    expect(remaining()).toEqual([80, 80]);
+  });
+
+  it("cleans up per-agent timers on normal release without aborting a successful slot", async () => {
+    const { acquire, timer } = await fixture();
+    const token = await acquire();
+    token.release();
+    expect(timer.pendingCount()).toBe(0);
+    expect(token.signal.aborted).toBe(false);
+  });
+
+  it("preserves the first tree deadline across idle intervals and rejects late work", async () => {
+    const { acquire, timer } = await fixture(100);
+    const first = await acquire();
+    timer.advance(10);
+    first.release();
+    expect(timer.pendingCount()).toBe(0);
+    timer.advance(40);
+    const next = await acquire();
+    timer.advance(29);
+    expect(next.signal.aborted).toBe(false);
+    timer.advance(1);
+    expect(next.signal.aborted).toBe(true);
+    next.release();
+    await expect(acquire()).rejects.toMatchObject({ info: { code: "RESOURCE_LIMIT" } });
+  });
+
+  it("rejects new children once the root clock fired", async () => {
+    const { acquire, timer } = await fixture(100);
+    const token = await acquire();
+    timer.advance(80);
+    token.release();
+    await expect(acquire()).rejects.toMatchObject({ info: { code: "RESOURCE_LIMIT" } });
+  });
+
+  it("drops the losing timer and caller listener after successful delegation", async () => {
+    const h = makeHarness(), timer = new ManualTimer(), controller = new AbortController();
+    const parent = await sessionIn(h.store);
+    const delegator = new Delegator({ runtime: h.runtime, store: h.store, events: h.events, agentId: SUBAGENT.id,
+      timer, limits: { timeoutMs: 10000 } });
+    const result = await delegator.delegate({ parentSessionId: parent.id, goal: "finish" }, controller.signal);
+    expect(result.status).toBe("success");
+    expect([timer.pendingCount(), getEventListeners(controller.signal, "abort").length]).toEqual([0, 0]);
+  });
+
+  it("observes subtree cancellation during asynchronous child creation", async () => {
+    const h = makeHarness({ schedulerLimits: { maxDurationMs: 0 } });
+    const parent = await sessionIn(h.store);
+    const create = h.runtime.createSession.bind(h.runtime);
+    vi.spyOn(h.runtime, "createSession").mockImplementationOnce(async input => {
+      const session = await create(input);
+      h.scheduler!.cancelSubtree(parent.id);
+      return session;
+    });
+    const result = await h.delegator.delegate({ parentSessionId: parent.id, goal: "cancelled" }, new AbortController().signal);
+    expect(result.status).toBe("cancelled");
+    expect(h.scheduler!.snapshot()).toEqual([]);
+  });
+});

@@ -1,3 +1,4 @@
+import { RealTimer } from "@ar/contracts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -416,7 +417,7 @@ function collect(
     const done = (status: ExecStatus, exitCode: number | null, error?: string) => {
       if (settled || terminating) return;
       const o = forced === undefined ? finish(status, exitCode, error) : finish(forced.status, null, forced.error);
-      clearTimeout(timer);
+      timer?.cancel();
       clearTimeout(drainTimer);
       for (const l of listeners) l();
       if (cleanupError !== undefined) o.cleanupFailed = true;
@@ -448,7 +449,7 @@ function collect(
       if (settled || cleanupStarted) return;
       cleanupStarted = true;
       terminating = true;
-      clearTimeout(timer);
+      timer?.cancel();
       try {
         // On Windows this waits for taskkill, not the target. Either process
         // can emit close first; do not publish an outcome until both finish.
@@ -486,7 +487,7 @@ function collect(
 
     const timer =
       opts.timeoutMs > 0
-        ? setTimeout(() => { void terminate("timeout", `timed out after ${opts.timeoutMs}ms`); }, opts.timeoutMs)
+        ? new RealTimer().schedule(() => { void terminate("timeout", `timed out after ${opts.timeoutMs}ms`); }, opts.timeoutMs)
         : undefined;
 
     child.on("error", (err) => {

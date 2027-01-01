@@ -16,7 +16,7 @@ import type {
   ToolResult,
   ToolRisk,
 } from "@ar/contracts";
-import { computeArgsHash, errorInfo, isPermissionOrSandboxDenied, isTimeoutErrorCode, mayHaveSideEffect, newApprovalId, toToolSemantics, turnTimeLimitRefusal } from "@ar/contracts";
+import { RealTimer, type TimerHandle, computeArgsHash, errorInfo, isPermissionOrSandboxDenied, isTimeoutErrorCode, mayHaveSideEffect, newApprovalId, toToolSemantics, turnTimeLimitRefusal } from "@ar/contracts";
 import {
   classifySupplyChain,
   DeterministicPermissionEngine,
@@ -626,9 +626,9 @@ export class ToolOrchestrator {
     const link = () => { output.close(); ac.abort(); };
     context.signal.addEventListener("abort", link, { once: true });
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: TimerHandle | undefined;
     const timeout = new Promise<ToolResult>((resolve) => {
-      timer = setTimeout(() => {
+      timer = new RealTimer().schedule(() => {
         output.close();
         ac.abort();
         resolve({ status: "timeout", error: errorInfo("PROCESS_TIMEOUT", `tool ${tool.name} exceeded ${timeoutMs}ms`) });
@@ -657,7 +657,7 @@ export class ToolOrchestrator {
       return await Promise.race([exec, timeout]);
     } finally {
       output.close();
-      if (timer !== undefined) clearTimeout(timer);
+      timer?.cancel();
       context.signal.removeEventListener("abort", link);
     }
   }

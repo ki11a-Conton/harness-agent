@@ -256,7 +256,7 @@ describe("SqliteRuntimeStore (P5-3)", () => {
     const store = trackStore(new SqliteRuntimeStore({ dataDir: await freshDir() }));
     const sid = newSessionId();
     const cp = (id: string, at: number): CheckpointData =>
-      ({
+      buildCheckpoint({
         checkpointId: newCheckpointId(),
         sessionId: sid,
         createdAt: at,
@@ -264,19 +264,18 @@ describe("SqliteRuntimeStore (P5-3)", () => {
         reason: "test",
         phase: "idle",
         iteration: 1,
-        state: { goal: `g${id}` },
+        state: newWorkingState(`g${id}`),
         toolLedger: [],
         childSessions: [],
         lastEventSequence: 0,
         effectiveAgentConfigRef: "cfg-1",
         contextRefs: [],
-        checksum: "test",
         schemaVersion: 1,
-      }) as unknown as CheckpointData;
+      });
     await store.checkpoints.save(cp("a", 1));
     await store.checkpoints.save(cp("b", 2));
     const latest = await store.checkpoints.loadLatest(sid);
-    expect(latest?.state).toEqual({ goal: "gb" });
+    expect(latest?.state).toEqual(newWorkingState("gb"));
     expect(await store.checkpoints.list(sid)).toHaveLength(2);
   });
 

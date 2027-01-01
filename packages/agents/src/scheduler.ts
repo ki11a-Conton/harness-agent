@@ -7,6 +7,7 @@ import {
   errorInfo,
   type SchedulerLimits,
   type TreeBudget,
+  type TimerHandle,
 } from "@ar/contracts";
 
 /**
@@ -87,7 +88,9 @@ interface RootAccount {
   tokenUsed: number;
   /** Token allocations currently reserved (pre-deducted). */
   tokenReserved: number;
-  rootStartedAt?: number;
+  deadline?: number;
+  treeTimer?: TimerHandle;
+  expired?: boolean;
 }
 
 /** P13-5 (promoted): adaptive concurrency — only grow when there is budget
@@ -118,6 +121,7 @@ export class AgentExecutionScheduler {
   private readonly active = new Map<number, SchedulerEntry>();
   private readonly queued: SchedulerEntry[] = [];
   private readonly controllers = new Map<number, AbortController>();
+  private readonly agentTimers = new Map<number, TimerHandle>();
   private readonly gateResolvers = new Map<number, (token: SchedulerToken) => void>();
   private readonly gateRejecters = new Map<number, (err: unknown) => void>();
   private readonly rootAccounts = new Map<SessionId, RootAccount>();
@@ -184,6 +188,7 @@ export class AgentExecutionScheduler {
       throw this.reject("cancelled before scheduling");
     }
     const { rootId, depth } = await this.treeOf(req.parentSessionId);
+    if (callerSignal.aborted) throw this.reject("cancelled during parent lookup");
     if (this.limits.maxDepth > 0 && depth + 1 > this.limits.maxDepth) {
       throw new AgentError(
         errorInfo(
@@ -197,6 +202,9 @@ export class AgentExecutionScheduler {
     // it; without one, it draws a minimal unit from the pool. Exhaustion
     // rejects BEFORE anything starts (structured RESOURCE_LIMIT).
     const account = this.rootAccountFor(rootId);
+    if (this.deadlinePassed(account)) {
+      throw new AgentError(errorInfo("RESOURCE_LIMIT", "tree duration budget exhausted"));
+    }
     const allocation = req.toolBudget;
     const reserve = allocation ?? 1;
     if (account?.budget.maxToolCalls !== undefined) {
@@ -257,20 +265,20 @@ export class AgentExecutionScheduler {
     });
 
     const onCallerAbort = () => {
-      this.dequeue(entry);
-      this.cleanupGate(entry.id, this.reject(`cancelled before start (queued at ${entry.enteredAt})`));
+      this.cleanupGate(entry, this.reject(`cancelled before start (queued at ${entry.enteredAt})`));
     };
-    if (callerSignal.aborted) onCallerAbort();
-    else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
 
-    if (this.canStart(entry)) {
+    if (callerSignal.aborted) {
+      onCallerAbort();
+    } else if (this.canStart(entry)) {
       this.start(entry);
     } else {
       // P15-3: bound the WAITING queue — a request that would overflow is a
       // typed RESOURCE_LIMIT reject (never unbounded queuing, never silent).
       if (this.limits.maxQueued > 0 && this.queued.length >= this.limits.maxQueued) {
         this.cleanupGate(
-          entry.id,
+          entry,
           new AgentError(
             errorInfo(
               "RESOURCE_LIMIT",
@@ -330,12 +338,7 @@ export class AgentExecutionScheduler {
     entry.startedAt = this.now();
     entry.signal = controller.signal;
     if (this.limits.maxDurationMs > 0) {
-      const timerHandle = this.timer.schedule(() => this.cancelEntry(entry), this.limits.maxDurationMs);
-      const onAbort = () => {
-        timerHandle.cancel();
-        controller.signal.removeEventListener("abort", onAbort);
-      };
-      controller.signal.addEventListener("abort", onAbort, { once: true });
+      this.agentTimers.set(entry.id, this.timer.schedule(() => this.cancelEntry(entry), this.limits.maxDurationMs));
     }
     this.startTreeClock(entry.rootSessionId);
     this.active.set(entry.id, entry);
@@ -354,19 +357,33 @@ export class AgentExecutionScheduler {
     }
   }
 
-  /** P1-7: the first scheduled child of a root arms the tree wall-clock
-   *  budget. Root keeps its headroom (completion/verification); the subtree
-   *  is cancelled once the children budget (total × headroom share) elapses.
-   *  The timer runs until the root budget is reached; entries cancelled by it
-   *  are released by their owners as usual. */
+  private deadlinePassed(account: RootAccount | undefined): boolean {
+    return account?.expired === true || (account?.deadline !== undefined && this.timer.now() >= account.deadline);
+  }
+
+  /** Keep the original root deadline across idle intervals. Only an active
+   * or queued child needs a live timer to interrupt its work. */
   private startTreeClock(rootSessionId: SessionId): void {
     const account = this.rootAccounts.get(rootSessionId);
-    if (account?.budget.maxDurationMs === undefined || account.rootStartedAt !== undefined) return;
-    account.rootStartedAt = this.now();
+    if (account?.budget.maxDurationMs === undefined || account.treeTimer) return;
     const allowMs = Math.round(account.budget.maxDurationMs * (1 - TREE_BUDGET_HEADROOM_RATIO));
-    if (allowMs > 0) {
-      this.timer.schedule(() => this.cancelSubtree(rootSessionId), allowMs);
-    }
+    if (allowMs <= 0) return;
+    const now = this.timer.now();
+    account.deadline ??= now + allowMs;
+    account.treeTimer = this.timer.schedule(() => {
+      delete account.treeTimer;
+      account.expired = true;
+      this.cancelSubtree(rootSessionId);
+    }, Math.max(0, account.deadline - now));
+  }
+
+  private disarmIdleRoot(rootSessionId: SessionId): void {
+    const account = this.rootAccounts.get(rootSessionId);
+    if (!account?.treeTimer) return;
+    if (this.queued.some(entry => entry.rootSessionId === rootSessionId)) return;
+    for (const entry of this.active.values()) if (entry.rootSessionId === rootSessionId) return;
+    account.treeTimer.cancel();
+    delete account.treeTimer;
   }
 
   /** P0-11: report token usage from a model.completed for tree accounting. */
@@ -402,12 +419,14 @@ export class AgentExecutionScheduler {
   }
 
   private finish(entry: SchedulerEntry, usedToolCalls: number): void {
+    if (!this.active.delete(entry.id)) return;
+    this.agentTimers.get(entry.id)?.cancel();
+    this.agentTimers.delete(entry.id);
     this.settleTreeBudget(entry, usedToolCalls);
-    if (this.active.delete(entry.id)) {
-      entry.state = "done";
-      entry.finishedAt = this.now();
-      this.controllers.delete(entry.id);
-    }
+    entry.state = "done";
+    entry.finishedAt = this.now();
+    this.controllers.delete(entry.id);
+    this.disarmIdleRoot(entry.rootSessionId);
     this.drain();
   }
 
@@ -422,9 +441,8 @@ export class AgentExecutionScheduler {
       account.toolReserved = Math.max(0, account.toolReserved - entry.allocation);
     }
     account.toolUsed += usedToolCalls;
-    // P0-11: token reservation refund (token budget is not pre-reserved
-    // in the entry; the reservation was a minimal 1-unit gate. The actual
-    // usage is tracked via reportUsage, so the refund here is a no-op).
+    // Actual tokens have already been recorded by reportUsage.
+    account.tokenReserved = Math.max(0, account.tokenReserved - (entry.tokenAllocation ?? 0));
   }
 
   private rootAccountFor(rootSessionId: SessionId): RootAccount | undefined {
@@ -445,22 +463,26 @@ this.rootAccounts.set(rootSessionId, { budget, toolUsed: 0, toolReserved: 0, tok
    *  queued → its gate rejects, so no session is ever created for it. */
   private cancelEntry(entry: SchedulerEntry): void {
     if (this.queued.includes(entry)) {
-      this.dequeue(entry);
-      entry.state = "cancelled";
-      this.cleanupGate(entry.id, this.reject("cancelled before start (subtree cancelled)"));
+      this.cleanupGate(entry, this.reject("cancelled before start (subtree cancelled)"));
       return;
     }
     if (this.active.has(entry.id)) {
+      this.agentTimers.get(entry.id)?.cancel();
+      this.agentTimers.delete(entry.id);
       const controller = this.controllers.get(entry.id);
       if (controller !== undefined && !controller.signal.aborted) controller.abort();
     }
   }
 
-  private cleanupGate(id: number, reason: unknown): void {
-    const reject = this.gateRejecters.get(id);
+  private cleanupGate(entry: SchedulerEntry, reason: unknown): void {
+    const reject = this.gateRejecters.get(entry.id);
     if (reject !== undefined) {
-      this.gateRejecters.delete(id);
-      this.gateResolvers.delete(id);
+      this.gateRejecters.delete(entry.id);
+      this.gateResolvers.delete(entry.id);
+      this.dequeue(entry);
+      entry.state = "cancelled";
+      this.settleTreeBudget(entry, 0);
+      this.disarmIdleRoot(entry.rootSessionId);
       reject(reason);
     }
   }
@@ -472,7 +494,9 @@ this.rootAccounts.set(rootSessionId, { budget, toolUsed: 0, toolReserved: 0, tok
     let index = 0;
     while (index < this.queued.length) {
       const entry = this.queued[index]!;
-      if (this.canStart(entry)) {
+      if (this.deadlinePassed(this.rootAccounts.get(entry.rootSessionId))) {
+        this.cleanupGate(entry, this.reject("tree duration budget exhausted while queued"));
+      } else if (this.canStart(entry)) {
         this.start(entry);
       } else {
         index += 1;

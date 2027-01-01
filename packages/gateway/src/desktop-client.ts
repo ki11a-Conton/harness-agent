@@ -1,5 +1,5 @@
 import type { AgentEvent, ApprovalStore } from "@ar/contracts";
-import { AgentError, errorInfo } from "@ar/contracts";
+import { AgentError, errorInfo, RealTimer, sleep } from "@ar/contracts";
 import type { InMemoryTransport } from "./transport.js";
 
 /** Constructor options for the §85 desktop client. */
@@ -23,10 +23,7 @@ approvalStore?: ApprovalStore;
   pollDelayMs?: number;
 }
 
-/** Paces event polling; resolves when a poll tick is due. */
-function delay(ms: number): Promise<"tick"> {
-  return new Promise((resolve) => setTimeout(() => resolve("tick"), ms));
-}
+const pollTimer = new RealTimer();
 
 /**
  * Desktop client (§85): the desktop owns rendering, interaction, approval
@@ -84,44 +81,22 @@ export class DesktopClient {
     onEvent?: (e: AgentEvent) => void,
   ): Promise<{ status: string; toolCalls: number; iterations: number }> {
     const runPromise = this.#transport.request("session.run", { sessionId, turnId });
-    if (onEvent === undefined) {
-      const outcome = (await runPromise) as {
-        status: string;
-        toolCalls: number;
-        iterations: number;
-      };
-      return {
-        status: outcome.status,
-        toolCalls: outcome.toolCalls,
-        iterations: outcome.iterations,
-      };
+    if (onEvent !== undefined) {
+      const done = new AbortController();
+      const stop = () => done.abort();
+      // One listener for the lifetime of the run. Settlement cancels the
+      // outstanding poll delay, even when the first RPC completes immediately.
+      void runPromise.then(stop, stop);
+      let after = -1;
+      while (!done.signal.aborted) {
+        await sleep(pollTimer, Math.max(1, this.#pollDelayMs), done.signal);
+        if (done.signal.aborted) break;
+        after = await this.#deliverEvents(sessionId, after, onEvent);
+      }
+      await this.#deliverEvents(sessionId, after, onEvent);
     }
-    let settled = false;
-    let outcome: unknown;
-    let runError: unknown;
-    const runSettled = runPromise.then(
-      (value) => {
-        settled = true;
-        outcome = value;
-      },
-      (err) => {
-        settled = true;
-        runError = err;
-      },
-    );
-    let after = 0;
-    while (!settled) {
-      const winner = await Promise.race([
-        runSettled.then(() => "run" as const),
-        delay(this.#pollDelayMs),
-      ]);
-      if (winner === "run") break;
-      after = await this.#deliverEvents(sessionId, after, onEvent);
-    }
-    await this.#deliverEvents(sessionId, after, onEvent);
-    if (runError !== undefined) throw runError;
-    const o = outcome as { status: string; toolCalls: number; iterations: number };
-    return { status: o.status, toolCalls: o.toolCalls, iterations: o.iterations };
+    const outcome = await runPromise as { status: string; toolCalls: number; iterations: number };
+    return { status: outcome.status, toolCalls: outcome.toolCalls, iterations: outcome.iterations };
   }
 
   async cancel(sessionId: string, turnId: string): Promise<{ disposition: string }> {
@@ -175,18 +150,24 @@ export class DesktopClient {
     onEvent?: (e: AgentEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
-    let after = afterSequence ?? 0;
-    for (;;) {
-      if (signal?.aborted) return;
-      const events = (await this.#transport.request("session.subscribe", {
-        sessionId,
-        afterSequence: after,
-      })) as AgentEvent[];
+    let after = afterSequence ?? -1;
+    while (!signal?.aborted) {
+      let events: AgentEvent[];
+      try {
+        events = await this.#transport.request("session.subscribe", {
+          sessionId,
+          afterSequence: after,
+        }, signal ? { signal } : undefined, signal) as AgentEvent[];
+      } catch (error) {
+        if (signal?.aborted) return;
+        throw error;
+      }
       for (const ev of events) {
+        if (signal?.aborted) return;
         after = ev.sequence;
         onEvent?.(ev);
       }
-      await delay(this.#pollDelayMs);
+      await sleep(pollTimer, Math.max(1, this.#pollDelayMs), signal);
     }
   }
 

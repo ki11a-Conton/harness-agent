@@ -2,12 +2,12 @@ import { mkdir, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   CHECKPOINT_SCHEMA_VERSION,
-  computeCheckpointChecksum,
+  parseCheckpointRecord,
   type CheckpointData,
   type CheckpointStore,
   type SessionId,
 } from "@ar/contracts";
-import { atomicWriteFile } from "@ar/store-integrity";
+import { atomicWriteFile, withLock } from "@ar/store-integrity";
 
 /**
  * P1-3 Durable Checkpoint Store.
@@ -62,23 +62,6 @@ function isNodeError(err: unknown, code: string): boolean {
   return err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code === code;
 }
 
-function parseCheckpoint(raw: string, label: string): CheckpointData | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed !== "object" || parsed === null) return undefined;
-  const record = parsed as Record<string, unknown>;
-  if (record.schemaVersion !== CHECKPOINT_SCHEMA_VERSION) return undefined;
-  const checkpoint = record as unknown as CheckpointData;
-  if (typeof checkpoint.checksum !== "string") return undefined;
-  const { checksum: _sentinel, ...payload } = checkpoint;
-  if (computeCheckpointChecksum(payload) !== checkpoint.checksum) return undefined;
-  return checkpoint;
-}
-
 export interface DurableCheckpointStoreOptions {
   dataDir: string;
 }
@@ -102,23 +85,31 @@ export class DurableCheckpointStore implements CheckpointStore {
     return join(this.sessionDir(sessionId), LATEST_FILE);
   }
 
-  private async readValidated(file: string): Promise<CheckpointData | undefined> {
-    let raw: string;
+  private async readValidated(
+    file: string, sessionId: SessionId, checkpointId?: string,
+  ): Promise<CheckpointData | undefined> {
+    let bytes: Buffer;
     try {
-      raw = await readFile(file, "utf8");
+      bytes = await readFile(file);
     } catch (err) {
       if (isNodeError(err, "ENOENT")) return undefined;
       throw new CheckpointStoreError("IO_ERROR", `read failed for ${file}: ${String(err)}`);
     }
-    return parseCheckpoint(raw, file);
+    let raw: string;
+    try {
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return undefined;
+    }
+    return parseCheckpointRecord(raw, sessionId, checkpointId);
   }
 
-  private async writeAtomic(file: string, checkpoint: CheckpointData): Promise<void> {
+  private async writeAtomic(file: string, raw: string): Promise<void> {
     // P2-35: durable atomic write (temp + fsync + rename over target) via the
     // shared primitive. The previous rm(target) before rename opened a window
     // where the target was momentarily absent; rename-over is atomic.
     try {
-      await atomicWriteFile(file, JSON.stringify(checkpoint, null, 2));
+      await atomicWriteFile(file, raw);
     } catch (err) {
       throw new CheckpointStoreError("IO_ERROR", `write failed for ${file}: ${String(err)}`);
     }
@@ -131,40 +122,42 @@ export class DurableCheckpointStore implements CheckpointStore {
         `unsupported checkpoint schemaVersion ${String(checkpoint.schemaVersion)}`,
       );
     }
-    assertSafeId(checkpoint.sessionId);
-
-    // Integrity gate BEFORE writing: reject a checkpoint whose checksum does
-    // not match its payload (host build bug or mid-flight tampering).
-    const { checksum: sentinel, ...payload } = checkpoint;
-    if (computeCheckpointChecksum(payload) !== checkpoint.checksum) {
-      throw new CheckpointStoreError(
-        "CORRUPT_RECORD",
-        `checkpoint ${checkpoint.checkpointId} checksum mismatch before write`,
-      );
+    const { sessionId, checkpointId } = checkpoint;
+    assertSafeId(sessionId);
+    assertSafeId(checkpointId);
+    if (checkpointId.toLowerCase() === "latest") {
+      throw new CheckpointStoreError("UNSAFE_ID", "reserved checkpoint id");
+    }
+    // Serialize before yielding to either the file lock or the filesystem.
+    // The caller may immediately reuse the mutable working state.
+    const raw = JSON.stringify(checkpoint, null, 2);
+    const snapshot = parseCheckpointRecord(raw, sessionId, checkpointId);
+    if (!snapshot) {
+      throw new CheckpointStoreError("CORRUPT_RECORD", `checkpoint ${checkpointId} checksum mismatch before write`);
     }
 
-    const dir = this.sessionDir(checkpoint.sessionId);
-    const file = this.checkpointFile(checkpoint.sessionId, checkpoint.checkpointId);
-    await mkdir(dir, { recursive: true });
-    await this.writeAtomic(file, checkpoint);
-
-    // Verify-by-read: only a checkpoint that parses AND validates may become
-    // the latest pointer. A torn write leaves latest.json untouched, so the
-    // last good checkpoint always survives.
-    const verified = await this.readValidated(file);
-    if (verified === undefined) {
-      throw new CheckpointStoreError(
-        "CORRUPT_RECORD",
-        `checkpoint ${checkpoint.checkpointId} did not validate on read-back; latest pointer left untouched`,
-      );
-    }
-    await this.writeAtomic(this.latestFile(checkpoint.sessionId), verified);
+    const dir = this.sessionDir(sessionId);
+    const file = this.checkpointFile(sessionId, checkpointId);
+    await withLock("checkpoint:" + dir, async () => {
+      await mkdir(dir, { recursive: true });
+      const existing = await this.readValidated(file, sessionId, checkpointId);
+      if (existing) {
+        if (existing.checksum === snapshot.checksum) return;
+        throw new CheckpointStoreError("CORRUPT_RECORD", `conflicting checkpoint ${checkpointId}`);
+      }
+      await this.writeAtomic(file, raw);
+      const verified = await this.readValidated(file, sessionId, checkpointId);
+      if (verified?.checksum !== snapshot.checksum) {
+        throw new CheckpointStoreError("CORRUPT_RECORD", `checkpoint ${checkpointId} did not validate on read-back`);
+      }
+      await this.writeAtomic(this.latestFile(sessionId), raw);
+    });
   }
 
   async loadLatest(sessionId: SessionId): Promise<CheckpointData | undefined> {
     assertSafeId(sessionId);
 
-    const latest = await this.readValidated(this.latestFile(sessionId));
+    const latest = await this.readValidated(this.latestFile(sessionId), sessionId);
     if (latest !== undefined) return latest;
 
     return (await this.list(sessionId))[0];
@@ -183,7 +176,7 @@ export class DurableCheckpointStore implements CheckpointStore {
     const checkpoints: CheckpointData[] = [];
     for (const entry of entries) {
       if (entry === LATEST_FILE || !entry.endsWith(".json")) continue;
-      const checkpoint = await this.readValidated(join(dir, entry));
+      const checkpoint = await this.readValidated(join(dir, entry), sessionId, entry.slice(0, -5));
       if (checkpoint !== undefined) checkpoints.push(checkpoint);
     }
     // Journal progress survives wall-clock rollback. The timestamp breaks

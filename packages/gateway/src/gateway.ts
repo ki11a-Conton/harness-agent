@@ -110,7 +110,7 @@ export class Gateway {
       await channel.connect();
       channel.onMessage((msg) => this.handleMessage(msg));
     }
-    for (const binding of restored.values()) this.startPoller(binding.sessionId);
+    for (const sessionId of this.recipientBySession.keys()) this.startPoller(sessionId);
   }
 
   async stop(): Promise<void> {
@@ -301,32 +301,35 @@ export class Gateway {
   // --- event push ----------------------------------------------------------
 
   private startPoller(sessionId: SessionId): void {
-    if (this.pollers.has(sessionId)) return;
+    if (!this.started || this.pollers.has(sessionId)) return;
+    let busy = false;
     const timer = setInterval(() => {
-      void this.poll(sessionId);
+      if (busy) return;
+      busy = true;
+      void this.poll(sessionId, timer).finally(() => { busy = false; });
     }, this.pollDelayMs);
     this.pollers.set(sessionId, timer);
   }
 
-  private async poll(sessionId: SessionId): Promise<void> {
+  private async poll(sessionId: SessionId, owner: ReturnType<typeof setInterval>): Promise<void> {
     try {
-      const afterSequence = this.lastSequenceBySession.get(sessionId) ?? 0;
+      const afterSequence = this.lastSequenceBySession.get(sessionId) ?? -1;
       const events = await this.events.list(sessionId, { afterSequence });
-      let last = afterSequence;
       for (const ev of events) {
-        last = ev.sequence;
+        // A stop and restart can occur during either the read or a send.
+        if (this.pollers.get(sessionId) !== owner) return;
         const text = this.eventToMessage(ev);
-        if (text === undefined) continue;
-        const recipient = this.recipientBySession.get(sessionId);
-        const channel =
-          recipient === undefined
-            ? undefined
-            : this.channels.find((c) => c.id === recipient.channelId);
-        if (channel !== undefined && recipient !== undefined) {
+        if (text !== undefined) {
+          const recipient = this.recipientBySession.get(sessionId);
+          if (!recipient) return;
+          const channel = this.channels.find(c => c.id === recipient.channelId);
+          if (!channel) return;
           await channel.send(recipient.from, text);
+          if (this.pollers.get(sessionId) !== owner) return;
         }
+        // A failure later in the batch only retries the undelivered suffix.
+        this.lastSequenceBySession.set(sessionId, ev.sequence);
       }
-      this.lastSequenceBySession.set(sessionId, last);
     } catch (err) {
       // P14-6: a transient store error must not kill the push loop (the next
       // tick retries) — but it is reported, never silent.

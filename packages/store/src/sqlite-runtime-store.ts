@@ -22,7 +22,7 @@ import type {
   Turn,
   TurnId,
 } from "@ar/contracts";
-import { CHECKPOINT_SCHEMA_VERSION, EVENT_ABI_VERSION } from "@ar/contracts";
+import { parseCheckpointRecord, EVENT_ABI_VERSION } from "@ar/contracts";
 import type { AskUserStore } from "@ar/contracts";
 
 /**
@@ -423,6 +423,9 @@ export class SqliteRuntimeStore
     }
     assertEventAbi(outcomeEvent, outcomeEvent.id, true);
     const sessionId = toolMessage.sessionId;
+    if (outcomeEvent.sessionId !== sessionId || (checkpoint && checkpoint.sessionId !== sessionId)) {
+      throw new Error("store: inconsistent tool outcome session");
+    }
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // 1. transcript message
@@ -457,18 +460,7 @@ export class SqliteRuntimeStore
         .prepare("INSERT INTO events (session_id, sequence, doc) VALUES (?, ?, ?)")
         .run(sessionId, sequence, docOf(stored));
       // 3. optional checkpoint in the SAME transaction
-      if (checkpoint !== undefined) {
-        this.db
-          .prepare(
-            "INSERT INTO checkpoints (checkpoint_id, session_id, created_at, doc) VALUES (?, ?, ?, ?)",
-          )
-          .run(
-            checkpoint.checkpointId,
-            checkpoint.sessionId,
-            checkpoint.createdAt,
-            docOf(checkpoint),
-          );
-      }
+      if (checkpoint !== undefined) this.insertCheckpoint(checkpoint);
       this.db.exec("COMMIT");
       return { event: stored };
     } catch (cause) {
@@ -714,33 +706,38 @@ export class SqliteRuntimeStore
 
   // --- CheckpointStore -----------------------------------------------------
 
-  private async checkpointSave(checkpoint: CheckpointData): Promise<void> {
+  private insertCheckpoint(checkpoint: CheckpointData): void {
+    const doc = docOf(checkpoint);
+    const snapshot = parseCheckpointRecord(doc, checkpoint.sessionId, checkpoint.checkpointId);
+    if (!snapshot) throw new Error("store: invalid checkpoint");
     this.db
-      .prepare(
-        `INSERT INTO checkpoints (checkpoint_id, session_id, created_at, doc) VALUES (?, ?, ?, ?)`,
-      )
-      .run(checkpoint.checkpointId, checkpoint.sessionId, checkpoint.createdAt, docOf(checkpoint));
+      .prepare("INSERT INTO checkpoints (checkpoint_id, session_id, created_at, doc) VALUES (?, ?, ?, ?)")
+      .run(snapshot.checkpointId, snapshot.sessionId, snapshot.createdAt, doc);
+  }
+
+  private async checkpointSave(checkpoint: CheckpointData): Promise<void> {
+    this.insertCheckpoint(checkpoint);
+  }
+
+  private *validCheckpoints(sessionId: SessionId): Generator<CheckpointData> {
+    // Preserve insertion order across clock rollback. An invalid tail must
+    // not hide the previous good row or require materializing the whole log.
+    const rows = this.db.prepare(
+      "SELECT checkpoint_id, doc FROM checkpoints WHERE session_id = ? ORDER BY rowid DESC",
+    ).iterate(sessionId);
+    for (const row of rows) {
+      if (typeof row.doc !== "string" || typeof row.checkpoint_id !== "string") continue;
+      const checkpoint = parseCheckpointRecord(row.doc, sessionId, row.checkpoint_id);
+      if (checkpoint) yield checkpoint;
+    }
   }
 
   private async checkpointLoadLatest(sessionId: SessionId): Promise<CheckpointData | undefined> {
-    // The later saved row carries the newer state and consumed budget even
-    // when the wall clock moves backwards between safe boundaries.
-    const row = this.db
-      .prepare("SELECT doc FROM checkpoints WHERE session_id = ? ORDER BY rowid DESC LIMIT 1")
-      .get(sessionId);
-    if (row === undefined) return undefined;
-    const checkpoint = parseDoc<CheckpointData>(row.doc, "checkpoint");
-    if (checkpoint.schemaVersion !== CHECKPOINT_SCHEMA_VERSION) return undefined;
-    return checkpoint;
+    for (const checkpoint of this.validCheckpoints(sessionId)) return checkpoint;
+    return undefined;
   }
 
   private async checkpointList(sessionId: SessionId): Promise<CheckpointData[]> {
-    const rows = this.db
-      .prepare("SELECT doc FROM checkpoints WHERE session_id = ? ORDER BY rowid DESC")
-      .all(sessionId);
-    return rows
-      .map((row) => parseDoc<CheckpointData>(row.doc, "checkpoint"))
-      .filter((checkpoint) => checkpoint.schemaVersion === CHECKPOINT_SCHEMA_VERSION);
+    return [...this.validCheckpoints(sessionId)];
   }
 }
-

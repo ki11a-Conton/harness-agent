@@ -423,7 +423,7 @@ export class WebServer {
     const conn: SseConnection = {
       from,
       res,
-      seq: 0,
+      seq: -1, // afterSequence is exclusive and the first durable event is zero.
       assistantCount: 0,
       polling: false,
       closed: false,
@@ -572,13 +572,11 @@ export class WebServer {
     conn.polling = true;
     try {
       const events = await this.events.list(sessionId, { afterSequence: conn.seq });
-      let last = conn.seq;
       for (const ev of events) {
-        last = ev.sequence;
         if (conn.closed) return;
         this.writeFrame(conn, { type: "event", event: this.enrich(ev) });
+        conn.seq = ev.sequence;
       }
-      conn.seq = last;
       await this.pushAssistantText(conn, sessionId);
     } catch (err) {
       // P14-6: transient store errors must not kill the stream (the next tick
