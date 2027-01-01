@@ -74,10 +74,15 @@ it("leaves noise, visible lines, oversized excerpts and sensitive output alone",
   }
 });
 
+// Three sequential verification rounds each run two child processes in
+// parallel. Budget an additional round for harness startup and teardown.
+const verificationRounds = 3;
+const commandTimeoutMs = 15_000;
+
 it("real failed checks retain protected head, middle and process tail without changing the gate", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "verification-excerpt-"));
   const dataDir = join(cwd, "data");
-  const provider = new ScriptedModelProvider(Array.from({ length: 3 }, () => ScriptedModelProvider.text("done")));
+  const provider = new ScriptedModelProvider(Array.from({ length: verificationRounds }, () => ScriptedModelProvider.text("done")));
   const cap = 72 * 1024;
   const marker = "AssertionError [ERR_ASSERTION]: actual 7, expected 8";
   const next = "AssertionError [ERR_ASSERTION]: actual 3, expected 4";
@@ -94,7 +99,7 @@ it("real failed checks retain protected head, middle and process tail without ch
       { ...check, command: process.execPath, args: ["check.cjs", "unsafe"] },
     ] },
     sandboxPolicy: { filesystem: { mode: "workspace-write", allowedPaths: [cwd] }, network: { mode: "deny" },
-      process: { maxOutputBytes: cap, timeoutMs: 15000 } },
+      process: { maxOutputBytes: cap, timeoutMs: commandTimeoutMs } },
   });
   try {
     const session = await harness.runtime.createSession({ cwd, agent: harness.agents[0]! });
@@ -126,7 +131,7 @@ it("real failed checks retain protected head, middle and process tail without ch
     await harness.close();
     await rm(cwd, { recursive: true, force: true, maxRetries: 5 });
   }
-}, 30000);
+}, (verificationRounds + 1) * commandTimeoutMs);
 
 it("retains multiple distinct incomplete-preview diagnostics within the original aggregate 512-byte budget", async () => {
   const other = "main.cpp:6:4: error: undefined name";
