@@ -29,10 +29,10 @@ import type { AskUserStore } from "@ar/contracts";
  * P38.3-1: inbox lineage errors raised by this store. The `@ar/store` package
  * deliberately does NOT depend on `@ar/session` (where SessionStoreError
  * lives), so inbox invariant violations surface as plain Error objects carrying
- * the same stable `code` ("PROMOTION_CONFLICT" / "CONSUME_NOT_PROMOTED") that
+ * the same stable error codes that
  * the session inbox stores use — fail-closed, typed enough to assert on.
  */
-function inboxLineageError(code: "PROMOTION_CONFLICT" | "CONSUME_NOT_PROMOTED", message: string): Error {
+function inboxLineageError(code: "PROMOTION_CONFLICT" | "CONSUME_NOT_PROMOTED" | "UNKNOWN_PROMPT", message: string): Error {
   const err = new Error(message);
   (err as { code?: string }).code = code;
   return err;
@@ -591,61 +591,75 @@ export class SqliteRuntimeStore
     return rows.map((row) => parseDoc<AdmittedPrompt>(row.doc, "inbox prompt"));
   }
 
-  private markInbox(id: PromptId, status: string): Promise<void> {
-    const row = this.db.prepare("SELECT doc FROM inbox WHERE id = ?").get(id);
-    if (row === undefined) return Promise.resolve();
-    const prompt = parseDoc<AdmittedPrompt>(row.doc, "inbox prompt");
-    const updated: AdmittedPrompt = {
-      ...prompt,
-      status: status as AdmittedPrompt["status"],
-      ...(status === "promoted" ? { promotedAt: Date.now() } : {}),
-      ...(status === "consumed" ? { consumedAt: Date.now() } : {}),
-    };
-    this.db.prepare("UPDATE inbox SET status = ?, doc = ? WHERE id = ?").run(status, docOf(updated), id);
-    return Promise.resolve();
+  // A synchronous transaction spans selection, lineage checks and promotion.
+  // Independent SQLite connections must not claim the same pending row.
+  private changeInbox(
+    read: () => Record<string, SQLInputValue> | undefined,
+    change: (p: AdmittedPrompt) => AdmittedPrompt | undefined,
+  ): AdmittedPrompt | undefined {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = read();
+      let next: AdmittedPrompt | undefined;
+      if (row !== undefined) {
+        const prompt = parseDoc<AdmittedPrompt>(row.doc, "inbox prompt");
+        if (prompt.id !== row.id) throw new Error("store: inconsistent inbox prompt id");
+        next = change(prompt);
+        if (next) {
+          this.db.prepare("UPDATE inbox SET status = ?, doc = ? WHERE id = ?").run(next.status, docOf(next), row.id);
+        }
+      }
+      this.db.exec("COMMIT");
+      return next;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async claimNextFollowup(sessionId: SessionId): Promise<AdmittedPrompt | undefined> {
+    return this.changeInbox(
+      () => this.db.prepare(`SELECT id, doc FROM inbox WHERE session_id = ? AND status = 'pending'
+        AND json_extract(doc, '$.kind') = 'followup' ORDER BY rowid LIMIT 1`).get(sessionId),
+      prompt => ({ ...prompt, status: "promoted", promotedAt: Date.now() }),
+    );
+  }
+
+  private inboxRow(id: PromptId) {
+    const row = this.db.prepare("SELECT id, doc FROM inbox WHERE id = ?").get(id);
+    if (!row) throw inboxLineageError("UNKNOWN_PROMPT", "unknown prompt " + id);
+    return row;
   }
 
   async bindPromotion(id: PromptId, turnId: TurnId): Promise<void> {
-    const row = this.db.prepare("SELECT doc FROM inbox WHERE id = ?").get(id);
-    if (row === undefined) return Promise.resolve();
-    const prompt = parseDoc<AdmittedPrompt>(row.doc, "inbox prompt");
-    if (prompt.promotedTurnId !== undefined && prompt.promotedTurnId !== turnId) {
-      throw inboxLineageError(
-        "PROMOTION_CONFLICT",
-        `prompt ${id} already bound to turn ${prompt.promotedTurnId}; refusing lineage rewrite to ${turnId}`,
-      );
-    }
-    const updated: AdmittedPrompt = {
-      ...prompt,
-      status: "promoted",
-      promotedAt: Date.now(),
-      promotedTurnId: turnId,
-    };
-    this.db.prepare("UPDATE inbox SET status = 'promoted', doc = ? WHERE id = ?").run(docOf(updated), id);
-    return Promise.resolve();
+    this.changeInbox(() => this.inboxRow(id), prompt => {
+      if (prompt.promotedTurnId !== undefined && prompt.promotedTurnId !== turnId) {
+        throw inboxLineageError(
+          "PROMOTION_CONFLICT",
+          `prompt ${id} already bound to turn ${prompt.promotedTurnId}; refusing lineage rewrite to ${turnId}`,
+        );
+      }
+      if (prompt.status === "consumed" || (prompt.status === "promoted" && prompt.promotedTurnId === turnId)) return;
+      return { ...prompt, status: "promoted", promotedAt: prompt.promotedAt ?? Date.now(), promotedTurnId: turnId };
+    });
   }
 
   async markPromoted(id: PromptId): Promise<void> {
-    return this.markInbox(id, "promoted");
+    this.changeInbox(() => this.inboxRow(id), prompt => {
+      if (prompt.status === "pending") return { ...prompt, status: "promoted", promotedAt: Date.now() };
+    });
   }
 
   async markConsumed(id: PromptId): Promise<void> {
-    const row = this.db.prepare("SELECT doc FROM inbox WHERE id = ?").get(id);
-    if (row === undefined) return Promise.resolve();
-    const prompt = parseDoc<AdmittedPrompt>(row.doc, "inbox prompt");
-    if (prompt.status === "pending") {
-      throw inboxLineageError(
-        "CONSUME_NOT_PROMOTED",
-        `prompt ${id} is pending and unbound; cannot consume before promotion`,
-      );
-    }
-    const updated: AdmittedPrompt = {
-      ...prompt,
-      status: "consumed",
-      consumedAt: Date.now(),
-    };
-    this.db.prepare("UPDATE inbox SET status = 'consumed', doc = ? WHERE id = ?").run(docOf(updated), id);
-    return Promise.resolve();
+    this.changeInbox(() => this.inboxRow(id), prompt => {
+      if (prompt.status === "pending") {
+        throw inboxLineageError(
+          "CONSUME_NOT_PROMOTED",
+          `prompt ${id} is pending and unbound; cannot consume before promotion`,
+        );
+      }
+      if (prompt.status === "promoted") return { ...prompt, status: "consumed", consumedAt: Date.now() };
+    });
   }
 
   // --- AskUserStore --------------------------------------------------------
@@ -673,6 +687,9 @@ export class SqliteRuntimeStore
   }
 
   private async askUserMarkAnswered(id: AskId, reply: AskUserReply): Promise<void> {
+    if (id !== reply.requestId) {
+      throw Object.assign(new Error("reply does not match ask " + id), { code: "ASK_REPLY_MISMATCH" });
+    }
     const row = this.db.prepare("SELECT doc FROM ask_user WHERE id = ?").get(id);
     if (row === undefined) return;
     const request = parseDoc<AskUserRequest>(row.doc, "ask");
@@ -680,18 +697,19 @@ export class SqliteRuntimeStore
     const updated: AskUserRequest = {
       ...request,
       status: "answered",
-      answeredAt: Date.now(),
+      answeredAt: reply.answeredAt,
       answerText: reply.text,
     };
-    this.db.prepare("UPDATE ask_user SET status = ?, doc = ? WHERE id = ?").run("answered", docOf(updated), id);
+    this.db.prepare("UPDATE ask_user SET status = ?, doc = ? WHERE id = ? AND status = 'pending'").run("answered", docOf(updated), id);
   }
 
   private async askUserMarkWithdrawn(id: AskId): Promise<void> {
     const row = this.db.prepare("SELECT doc FROM ask_user WHERE id = ?").get(id);
     if (row === undefined) return;
     const request = parseDoc<AskUserRequest>(row.doc, "ask");
+    if (request.status !== "pending") return;
     const updated: AskUserRequest = { ...request, status: "withdrawn" };
-    this.db.prepare("UPDATE ask_user SET status = ?, doc = ? WHERE id = ?").run("withdrawn", docOf(updated), id);
+    this.db.prepare("UPDATE ask_user SET status = ?, doc = ? WHERE id = ? AND status = 'pending'").run("withdrawn", docOf(updated), id);
   }
 
   // --- CheckpointStore -----------------------------------------------------

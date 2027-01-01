@@ -35,21 +35,22 @@ function createPendingEntry(request: ApprovalRequest, now: () => number, timer: 
   });
 
   function preview(value: ApprovalDecisionValue, decidedBy?: string): ApprovalDecision {
-    if (settled && decision !== undefined) return decision;
-    const expired = now() > request.expiresAt;
+    if (settled && decision !== undefined) return { ...decision };
+    const decidedAt = now();
+    const expired = decidedAt > request.expiresAt;
     return {
       id: request.id,
       value: expired && value === "allow" ? "expired" : value,
-      decidedAt: now(),
+      decidedAt,
       ...(decidedBy !== undefined ? { decidedBy } : {}),
     };
   }
   function commit(prepared: ApprovalDecision): ApprovalDecision {
-    if (settled && decision !== undefined) return decision;
-    decision = prepared;
+    if (settled && decision !== undefined) return { ...decision };
+    decision = { ...prepared };
     settled = true;
     resolveWait(decision);
-    return decision;
+    return { ...decision };
   }
   function settle(value: ApprovalDecisionValue, decidedBy?: string): ApprovalDecision {
     return commit(preview(value, decidedBy));
@@ -57,20 +58,19 @@ function createPendingEntry(request: ApprovalRequest, now: () => number, timer: 
 
   function wait(signal: AbortSignal): Promise<ApprovalDecision> {
     if (signal.aborted) {
-      settle("cancelled");
-      return Promise.resolve(decision!);
+      return Promise.resolve(settle("cancelled"));
     }
     const onAbort = () => settle("cancelled");
     signal.addEventListener("abort", onAbort, { once: true });
     const delay = request.expiresAt - now();
     const expiry = timer.schedule(() => settle("expired"), Math.max(0, delay));
-    return waitPromise.finally(() => {
+    return waitPromise.then(result => ({ ...result })).finally(() => {
       expiry.cancel();
       signal.removeEventListener("abort", onAbort);
     });
   }
 
-  return { request, settle, wait, preview, commit };
+  return { get request() { return structuredClone(request); }, settle, wait, preview, commit };
 }
 
 export class InMemoryApprovalStore implements ApprovalStore {
@@ -90,10 +90,10 @@ export class InMemoryApprovalStore implements ApprovalStore {
   }
 
   create(request: ApprovalRequest): PendingEntry {
-    if (this.pending.has(request.id)) {
+    if (this.pending.has(request.id) || this.decisions.some(d => d.id === request.id)) {
       throw new Error(`approval already exists: ${request.id}`);
     }
-    const entry = createPendingEntry(request, this.now, this.timer);
+    const entry = createPendingEntry(structuredClone(request), this.now, this.timer);
     this.pending.set(request.id, entry);
     return entry;
   }
@@ -138,7 +138,7 @@ export class InMemoryApprovalStore implements ApprovalStore {
   listDecisions(sessionId?: SessionId): ApprovalDecisionRecord[] {
     return this.decisions.filter(
       (d) => sessionId === undefined || d.sessionId === sessionId,
-    );
+    ).map(row => structuredClone(row));
   }
 }
 
@@ -185,13 +185,14 @@ export class StoreApprovalResolver implements ApprovalResolver {
   }
 
   async resolve(request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalDecision> {
+    const { id, sessionId } = request;
     const entry = this.store.create(request);
     const decision = await entry.wait(signal);
     // Abort and expiry settle the waiter itself. Commit those outcomes through
     // the store too, so a disconnected browser cannot leave an orphan pending
     // approval (and its decision survives a host restart).
-    if (this.store.listPending(request.sessionId).some(pending => pending.id === request.id)) {
-      return this.store.resolve(request.id, decision.value, decision.decidedBy);
+    if (this.store.listPending(sessionId).some(pending => pending.id === id)) {
+      return this.store.resolve(id, decision.value, decision.decidedBy);
     }
     return decision;
   }
@@ -299,7 +300,10 @@ export class DurableApprovalStore implements ApprovalStore {
 
   /** Full stop: append the pending request to durable state and start waiting. */
   create(request: ApprovalRequest): PendingEntry {
-    if (this.pending.has(request.id)) throw new Error(`approval already exists: ${request.id}`);
+    if (this.pending.has(request.id) || this.decisions.some(d => d.id === request.id)) {
+      throw new Error(`approval already exists: ${request.id}`);
+    }
+    request = structuredClone(request);
     this.persist({ version: 1, pending: [...this.pending.values(), request], decisions: this.decisions });
     const entry = this.inner.create(request);
     this.pending.set(request.id, request);
@@ -330,14 +334,14 @@ export class DurableApprovalStore implements ApprovalStore {
   listPending(sessionId?: SessionId): ApprovalRequest[] {
     return [...this.pending.values()].filter(
       (r) => sessionId === undefined || r.sessionId === sessionId,
-    );
+    ).map(row => structuredClone(row));
   }
 
   /** P2-44 audit: append-only decision log, optionally filtered by session. */
   listDecisions(sessionId?: SessionId): ApprovalDecisionRecord[] {
     return this.decisions.filter(
       (d) => sessionId === undefined || d.sessionId === sessionId,
-    );
+    ).map(row => structuredClone(row));
   }
 
   private persist(data: DurableApprovalFile = {

@@ -64,6 +64,8 @@ export interface InboxStore {
    */
   listRecoverable(sessionId: SessionId): Promise<AdmittedPrompt[]>;
   listAll(sessionId: SessionId): Promise<AdmittedPrompt[]>;
+  /** Atomically select and promote the oldest pending followup. Optional for legacy adapters. */
+  claimNextFollowup?(sessionId: SessionId): Promise<AdmittedPrompt | undefined>;
   markPromoted(id: PromptId): Promise<void>;
   bindPromotion(id: PromptId, turnId: TurnId): Promise<void>;
   markConsumed(id: PromptId): Promise<void>;
